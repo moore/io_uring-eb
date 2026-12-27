@@ -1,0 +1,388 @@
+{
+  "utc": "2026-12-26T23:59:11.785725+00:00",
+  "kernel": "7.0.0-44-generic",
+  "clocksource": "hpet",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "cpus": [
+    4,
+    8,
+    10,
+    12,
+    14
+  ],
+  "uid": 1000,
+  "filesystem": "ext4",
+  "repeats": 3,
+  "suite": "pressure",
+  "connections": 8,
+  "miss_every": 20,
+  "sample_ms": 100,
+  "definitions": [
+    {
+      "path": "splice",
+      "case": {
+        "suite": "admission",
+        "name": "open",
+        "loads": [
+          300000,
+          300000,
+          300000,
+          300000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        {
+          "name": "per4",
+          "peer": 4,
+          "cap": 0,
+          "target": 0,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "early4",
+          "peer": 4,
+          "cap": 128,
+          "target": 0,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "fixed32",
+          "peer": 16,
+          "cap": 32,
+          "target": 0,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "adaptive",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "receive",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "receive",
+          "reject": false
+        },
+        {
+          "name": "sampled",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "sampled",
+          "reject": false
+        }
+      ],
+      "live": 0,
+      "paths": [
+        "splice",
+        "batch"
+      ]
+    },
+    {
+      "path": "batch",
+      "case": {
+        "suite": "admission",
+        "name": "open",
+        "loads": [
+          300000,
+          300000,
+          300000,
+          300000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        {
+          "name": "per4",
+          "peer": 4,
+          "cap": 0,
+          "target": 0,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "early4",
+          "peer": 4,
+          "cap": 128,
+          "target": 0,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "fixed32",
+          "peer": 16,
+          "cap": 32,
+          "target": 0,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "adaptive",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "receive",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "receive",
+          "reject": false
+        },
+        {
+          "name": "sampled",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "sampled",
+          "reject": false
+        }
+      ],
+      "live": 0,
+      "paths": [
+        "splice",
+        "batch"
+      ]
+    },
+    {
+      "path": "splice",
+      "case": {
+        "suite": "admission",
+        "name": "live4",
+        "loads": [
+          300000,
+          300000,
+          300000,
+          300000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        {
+          "name": "per4",
+          "peer": 4,
+          "cap": 0,
+          "target": 0,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "early4",
+          "peer": 4,
+          "cap": 128,
+          "target": 0,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "fixed32",
+          "peer": 16,
+          "cap": 32,
+          "target": 0,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "adaptive",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "receive",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "receive",
+          "reject": false
+        },
+        {
+          "name": "sampled",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "sampled",
+          "reject": false
+        }
+      ],
+      "live": 4,
+      "paths": [
+        "splice",
+        "batch"
+      ]
+    },
+    {
+      "path": "batch",
+      "case": {
+        "suite": "admission",
+        "name": "live4",
+        "loads": [
+          300000,
+          300000,
+          300000,
+          300000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        {
+          "name": "per4",
+          "peer": 4,
+          "cap": 0,
+          "target": 0,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "early4",
+          "peer": 4,
+          "cap": 128,
+          "target": 0,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "fixed32",
+          "peer": 16,
+          "cap": 32,
+          "target": 0,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "adaptive",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "receive",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "receive",
+          "reject": false
+        },
+        {
+          "name": "sampled",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "sampled",
+          "reject": false
+        }
+      ],
+      "live": 4,
+      "paths": [
+        "splice",
+        "batch"
+      ]
+    }
+  ],
+  "paths": {
+    "splice": [],
+    "batch": [
+      "--transfer",
+      "buffer",
+      "--write-mode",
+      "direct",
+      "--writes",
+      "batch",
+      "--no-pipe-probe"
+    ]
+  },
+  "binary_sha256": "ac2ffff0c64e5b1e19bed3b3bd72beecc2441bc8f6c07c8076ab194b21b4e31c",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)"
+}

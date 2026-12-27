@@ -1,0 +1,5 @@
+case,interval,policy,server,baseline,pairs,wins,ties,losses,delta_s,delta_pct,low_s,high_s,delta_p99_us,delta_cpu_us,delta_clocks
+rate300,steady,auto16,admission-shared,admission-isolated,6,3,0,3,83.75,0.027984,-527.833333,536.166667,-14.4085,-0.003957,0.0
+rate300,steady,auto16,admission-isolated,admission-shared,6,3,0,3,-83.75,-0.027968,-536.166667,527.833333,14.4085,0.003957,0.0
+rate450,steady,auto16,admission-shared,admission-isolated,6,6,0,0,2945.75,0.666611,999.0,7167.0,7.6165,-0.012428,0.0
+rate450,steady,auto16,admission-isolated,admission-shared,6,0,0,6,-2945.75,-0.661309,-7167.0,-999.0,-7.6165,0.012428,0.0

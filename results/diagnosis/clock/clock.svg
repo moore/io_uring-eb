@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="935" viewBox="0 0 1080 935" font-family="DejaVu Sans, sans-serif">
+<title>The cost of checking time on this host</title>
+<rect width="100%" height="100%" fill="white"/>
+<text x="36.0" y="48.0" font-size="32" font-weight="700" fill="#142938" text-anchor="start">The cost of checking time on this host</text>
+<text x="38.0" y="83.0" font-size="18" font-weight="400" fill="#485f6c" text-anchor="start">Resident 4 KiB values   ·   300k scheduled GETs/s   ·   2 ms deadline   ·   Median of 5 runs</text>
+<text x="36.0" y="135.0" font-size="22" font-weight="700" fill="#142938" text-anchor="start">1   Add unused clock reads to a simple in-memory TCP server</text>
+<text x="92.0" y="177.0" font-size="17" font-weight="700" fill="#142938" text-anchor="start">Server CPU per completed reply</text>
+<line x1="106.0" y1="372.0" x2="486.0" y2="372.0" stroke="#d5e1e6" stroke-width="1"/>
+<text x="96.0" y="377.0" font-size="14" font-weight="400" fill="#485f6c" text-anchor="end">0</text>
+<line x1="106.0" y1="334.5" x2="486.0" y2="334.5" stroke="#d5e1e6" stroke-width="1"/>
+<text x="96.0" y="339.5" font-size="14" font-weight="400" fill="#485f6c" text-anchor="end">5 µs</text>
+<line x1="106.0" y1="297.0" x2="486.0" y2="297.0" stroke="#d5e1e6" stroke-width="1"/>
+<text x="96.0" y="302.0" font-size="14" font-weight="400" fill="#485f6c" text-anchor="end">10 µs</text>
+<line x1="106.0" y1="259.5" x2="486.0" y2="259.5" stroke="#d5e1e6" stroke-width="1"/>
+<text x="96.0" y="264.5" font-size="14" font-weight="400" fill="#485f6c" text-anchor="end">15 µs</text>
+<line x1="106.0" y1="222.0" x2="486.0" y2="222.0" stroke="#d5e1e6" stroke-width="1"/>
+<text x="96.0" y="227.0" font-size="14" font-weight="400" fill="#485f6c" text-anchor="end">20 µs</text>
+<polyline points="144.0,305.6 245.0,283.2 346.0,262.7 447.0,239.4" stroke="#345b98" stroke-width="3.5" stroke-linejoin="round" fill="none"/>
+<circle cx="144.0" cy="305.6" r="5" fill="white" stroke="#345b98" stroke-width="3"/>
+<circle cx="245.0" cy="283.2" r="5" fill="white" stroke="#345b98" stroke-width="3"/>
+<circle cx="346.0" cy="262.7" r="5" fill="white" stroke="#345b98" stroke-width="3"/>
+<circle cx="447.0" cy="239.4" r="5" fill="white" stroke="#345b98" stroke-width="3"/>
+<text x="144.0" y="290.6" font-size="15" font-weight="700" fill="#345b98" text-anchor="middle">8.86 µs</text>
+<text x="144.0" y="397.0" font-size="16" font-weight="400" fill="#142938" text-anchor="middle">0</text>
+<text x="245.0" y="268.2" font-size="15" font-weight="700" fill="#345b98" text-anchor="middle">11.84 µs</text>
+<text x="245.0" y="397.0" font-size="16" font-weight="400" fill="#142938" text-anchor="middle">2</text>
+<text x="346.0" y="247.7" font-size="15" font-weight="700" fill="#345b98" text-anchor="middle">14.58 µs</text>
+<text x="346.0" y="397.0" font-size="16" font-weight="400" fill="#142938" text-anchor="middle">4</text>
+<text x="447.0" y="224.4" font-size="15" font-weight="700" fill="#345b98" text-anchor="middle">17.68 µs</text>
+<text x="447.0" y="397.0" font-size="16" font-weight="400" fill="#142938" text-anchor="middle">6</text>
+<text x="296.0" y="427.0" font-size="16" font-weight="400" fill="#485f6c" text-anchor="middle">Extra time reads per GET</text>
+<text x="618.0" y="177.0" font-size="17" font-weight="700" fill="#142938" text-anchor="start">Correct on-time GETs per second</text>
+<line x1="632.0" y1="372.0" x2="1012.0" y2="372.0" stroke="#d5e1e6" stroke-width="1"/>
+<text x="622.0" y="377.0" font-size="14" font-weight="400" fill="#485f6c" text-anchor="end">0</text>
+<line x1="632.0" y1="334.5" x2="1012.0" y2="334.5" stroke="#d5e1e6" stroke-width="1"/>
+<text x="622.0" y="339.5" font-size="14" font-weight="400" fill="#485f6c" text-anchor="end">30k</text>
+<line x1="632.0" y1="297.0" x2="1012.0" y2="297.0" stroke="#d5e1e6" stroke-width="1"/>
+<text x="622.0" y="302.0" font-size="14" font-weight="400" fill="#485f6c" text-anchor="end">60k</text>
+<line x1="632.0" y1="259.5" x2="1012.0" y2="259.5" stroke="#d5e1e6" stroke-width="1"/>
+<text x="622.0" y="264.5" font-size="14" font-weight="400" fill="#485f6c" text-anchor="end">90k</text>
+<line x1="632.0" y1="222.0" x2="1012.0" y2="222.0" stroke="#d5e1e6" stroke-width="1"/>
+<text x="622.0" y="227.0" font-size="14" font-weight="400" fill="#485f6c" text-anchor="end">120k</text>
+<polyline points="670.0,230.1 771.0,265.8 872.0,285.5 973.0,300.8" stroke="#007570" stroke-width="3.5" stroke-linejoin="round" fill="none"/>
+<circle cx="670.0" cy="230.1" r="5" fill="white" stroke="#007570" stroke-width="3"/>
+<circle cx="771.0" cy="265.8" r="5" fill="white" stroke="#007570" stroke-width="3"/>
+<circle cx="872.0" cy="285.5" r="5" fill="white" stroke="#007570" stroke-width="3"/>
+<circle cx="973.0" cy="300.8" r="5" fill="white" stroke="#007570" stroke-width="3"/>
+<text x="670.0" y="215.1" font-size="15" font-weight="700" fill="#007570" text-anchor="middle">113,522</text>
+<text x="670.0" y="397.0" font-size="16" font-weight="400" fill="#142938" text-anchor="middle">0</text>
+<text x="771.0" y="250.8" font-size="15" font-weight="700" fill="#007570" text-anchor="middle">84,987</text>
+<text x="771.0" y="397.0" font-size="16" font-weight="400" fill="#142938" text-anchor="middle">2</text>
+<text x="872.0" y="270.5" font-size="15" font-weight="700" fill="#007570" text-anchor="middle">69,203</text>
+<text x="872.0" y="397.0" font-size="16" font-weight="400" fill="#142938" text-anchor="middle">4</text>
+<text x="973.0" y="285.8" font-size="15" font-weight="700" fill="#007570" text-anchor="middle">56,926</text>
+<text x="973.0" y="397.0" font-size="16" font-weight="400" fill="#142938" text-anchor="middle">6</text>
+<text x="822.0" y="427.0" font-size="16" font-weight="400" fill="#485f6c" text-anchor="middle">Extra time reads per GET</text>
+<text x="36.0" y="488.0" font-size="22" font-weight="700" fill="#142938" text-anchor="start">2   Reduce clock reads in the prototype</text>
+<text x="38.0" y="523.0" font-size="17" font-weight="400" fill="#485f6c" text-anchor="start">Correct on-time GETs/s under the same client limit of four live requests per stream</text>
+<line x1="40.0" y1="564.0" x2="69.0" y2="564.0" stroke="#345b98" stroke-width="15"/>
+<text x="81.0" y="570.0" font-size="16" font-weight="700" fill="#345b98" text-anchor="start">All timestamps</text>
+<line x1="331.0" y1="564.0" x2="360.0" y2="564.0" stroke="#007570" stroke-width="15"/>
+<text x="372.0" y="570.0" font-size="16" font-weight="700" fill="#007570" text-anchor="start">Deadline checks only</text>
+<line x1="675.0" y1="564.0" x2="704.0" y2="564.0" stroke="#b3441f" stroke-width="15"/>
+<text x="716.0" y="570.0" font-size="16" font-weight="700" fill="#b3441f" text-anchor="start">One time per poll cycle*</text>
+<text x="40.0" y="628.0" font-size="17" font-weight="700" fill="#142938" text-anchor="start">Original splices</text>
+<line x1="230.0" y1="604.0" x2="437.0" y2="604.0" stroke="#345b98" stroke-width="13"/>
+<text x="447.0" y="609.0" font-size="15" font-weight="700" fill="#345b98" text-anchor="start">49,015</text>
+<line x1="230.0" y1="622.0" x2="468.8" y2="622.0" stroke="#007570" stroke-width="13"/>
+<text x="478.8" y="627.0" font-size="15" font-weight="700" fill="#007570" text-anchor="start">56,535</text>
+<line x1="230.0" y1="640.0" x2="557.7" y2="640.0" stroke="#b3441f" stroke-width="13"/>
+<text x="567.7" y="645.0" font-size="15" font-weight="700" fill="#b3441f" text-anchor="start">77,567</text>
+<text x="40.0" y="696.0" font-size="17" font-weight="700" fill="#142938" text-anchor="start">Buffered send</text>
+<line x1="230.0" y1="672.0" x2="480.8" y2="672.0" stroke="#345b98" stroke-width="13"/>
+<text x="490.8" y="677.0" font-size="15" font-weight="700" fill="#345b98" text-anchor="start">59,371</text>
+<line x1="230.0" y1="690.0" x2="528.5" y2="690.0" stroke="#007570" stroke-width="13"/>
+<text x="538.5" y="695.0" font-size="15" font-weight="700" fill="#007570" text-anchor="start">70,658</text>
+<line x1="230.0" y1="708.0" x2="718.1" y2="708.0" stroke="#b3441f" stroke-width="13"/>
+<text x="728.1" y="713.0" font-size="15" font-weight="700" fill="#b3441f" text-anchor="start">115,552</text>
+<text x="40.0" y="764.0" font-size="17" font-weight="700" fill="#142938" text-anchor="start">RAM + writev</text>
+<line x1="230.0" y1="740.0" x2="497.4" y2="740.0" stroke="#345b98" stroke-width="13"/>
+<text x="507.4" y="745.0" font-size="15" font-weight="700" fill="#345b98" text-anchor="start">63,307</text>
+<line x1="230.0" y1="758.0" x2="554.6" y2="758.0" stroke="#007570" stroke-width="13"/>
+<text x="564.6" y="763.0" font-size="15" font-weight="700" fill="#007570" text-anchor="start">76,855</text>
+<line x1="230.0" y1="776.0" x2="758.5" y2="776.0" stroke="#b3441f" stroke-width="13"/>
+<text x="768.5" y="781.0" font-size="15" font-weight="700" fill="#b3441f" text-anchor="start">125,105</text>
+<text x="40.0" y="832.0" font-size="17" font-weight="700" fill="#142938" text-anchor="start">Buffered batch</text>
+<line x1="230.0" y1="808.0" x2="531.7" y2="808.0" stroke="#345b98" stroke-width="13"/>
+<text x="541.7" y="813.0" font-size="15" font-weight="700" fill="#345b98" text-anchor="start">71,424</text>
+<line x1="230.0" y1="826.0" x2="602.6" y2="826.0" stroke="#007570" stroke-width="13"/>
+<text x="612.6" y="831.0" font-size="15" font-weight="700" fill="#007570" text-anchor="start">88,211</text>
+<line x1="230.0" y1="844.0" x2="916.3" y2="844.0" stroke="#b3441f" stroke-width="13"/>
+<text x="926.3" y="849.0" font-size="15" font-weight="700" fill="#b3441f" text-anchor="start">162,480</text>
+<text x="36.0" y="879.0" font-size="16" font-weight="400" fill="#485f6c" text-anchor="start">* Diagnostic only. A timestamp reused across the poll cycle can miss a deadline that expires during I/O.</text>
+<text x="36.0" y="907.0" font-size="16" font-weight="400" fill="#485f6c" text-anchor="start">The client keeps its own precise deadline in every run. Skipped, dropped and late requests earn no credit.</text>
+</svg>

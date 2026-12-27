@@ -1,0 +1,64 @@
+{
+  "binary_sha256": "267ef86864ecb97d21d715641b2cf4de1a167eeba098a31b38331b9738383419",
+  "cpus": [
+    4,
+    8
+  ],
+  "trials": [
+    {
+      "clock": "receive",
+      "server_batch": "off",
+      "verified_replies": 7357,
+      "reactor_syscalls": 23490,
+      "reported_reactor_reads": 23488,
+      "helper_syscalls": 0,
+      "ticks": 0,
+      "intervals_us": []
+    },
+    {
+      "clock": "admission",
+      "server_batch": "off",
+      "verified_replies": 30237,
+      "reactor_syscalls": 0,
+      "reported_reactor_reads": 0,
+      "helper_syscalls": 12,
+      "ticks": 11,
+      "intervals_us": [
+        100185,
+        100207,
+        100215,
+        100223,
+        100238,
+        100214,
+        100216,
+        100226,
+        100226,
+        100247,
+        100215
+      ]
+    },
+    {
+      "clock": "admission",
+      "server_batch": "full",
+      "verified_replies": 30172,
+      "reactor_syscalls": 0,
+      "reported_reactor_reads": 0,
+      "helper_syscalls": 12,
+      "ticks": 11,
+      "intervals_us": [
+        100207,
+        100213,
+        100208,
+        100140,
+        100204,
+        100214,
+        100226,
+        100230,
+        100241,
+        100217,
+        100223
+      ]
+    }
+  ],
+  "clocksource": "hpet"
+}

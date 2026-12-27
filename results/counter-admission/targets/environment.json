@@ -1,0 +1,183 @@
+{
+  "utc": "2026-12-27T17:10:08.604725+00:00",
+  "suite": "admission-targets",
+  "tests": {
+    "cases": [
+      {
+        "suite": "server-batch",
+        "name": "rate450",
+        "loads": [
+          450000,
+          450000,
+          450000,
+          450000,
+          450000,
+          450000,
+          450000,
+          450000,
+          450000,
+          450000,
+          450000
+        ],
+        "cap": 16,
+        "ms": 1000,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      }
+    ],
+    "variants": [
+      "admission",
+      "admission-open",
+      "admission-us250",
+      "admission-us125",
+      "admission-us75",
+      "admission-us40"
+    ],
+    "clients": {
+      "auto16": [
+        "--max-live",
+        "16",
+        "--max-live-total",
+        "256",
+        "--backlog",
+        "16",
+        "--batch-size",
+        "16",
+        "--batch-wait-us",
+        "1000",
+        "--adaptive-client",
+        "--client-trace"
+      ]
+    },
+    "generators": 4,
+    "control_period_ns": 20000000,
+    "transfer": [
+      "--transfer",
+      "buffer",
+      "--write-mode",
+      "direct",
+      "--writes",
+      "batch",
+      "--no-pipe-probe"
+    ],
+    "servers": {
+      "rate450": {
+        "admission": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "admission",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "700",
+          "--initial-limit",
+          "32",
+          "--control-us",
+          "100000",
+          "--control-trace"
+        ],
+        "admission-open": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "admission",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "700",
+          "--initial-limit",
+          "128",
+          "--control-us",
+          "100000",
+          "--control-trace"
+        ],
+        "admission-us250": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "admission",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "250",
+          "--initial-limit",
+          "128",
+          "--control-us",
+          "100000",
+          "--control-trace"
+        ],
+        "admission-us125": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "admission",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "125",
+          "--initial-limit",
+          "128",
+          "--control-us",
+          "100000",
+          "--control-trace"
+        ],
+        "admission-us75": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "admission",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "75",
+          "--initial-limit",
+          "128",
+          "--control-us",
+          "100000",
+          "--control-trace"
+        ],
+        "admission-us40": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "admission",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "40",
+          "--initial-limit",
+          "128",
+          "--control-us",
+          "100000",
+          "--control-trace"
+        ]
+      }
+    }
+  },
+  "backends": [
+    "uring"
+  ],
+  "repeats": 6,
+  "seed": 6400,
+  "connections": 8,
+  "cpus": [
+    4,
+    8,
+    10,
+    12,
+    14
+  ],
+  "miss_every": 20,
+  "sample_ms": 100,
+  "kernel": "7.0.0-44-generic",
+  "uid": 1000,
+  "binary_sha256": "267ef86864ecb97d21d715641b2cf4de1a167eeba098a31b38331b9738383419",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "clocksource": "hpet"
+}

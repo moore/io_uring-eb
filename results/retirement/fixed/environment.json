@@ -1,0 +1,194 @@
+{
+  "utc": "2026-12-27T18:18:20.983227+00:00",
+  "suite": "retire-fixed",
+  "tests": {
+    "cases": [
+      {
+        "suite": "server-batch",
+        "name": "short100",
+        "loads": [
+          100000,
+          100000,
+          100000,
+          100000,
+          100000,
+          100000,
+          100000
+        ],
+        "cap": 16,
+        "ms": 1000,
+        "deadline": 125,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      {
+        "suite": "server-batch",
+        "name": "short300",
+        "loads": [
+          300000,
+          300000,
+          300000,
+          300000,
+          300000,
+          300000,
+          300000
+        ],
+        "cap": 16,
+        "ms": 1000,
+        "deadline": 125,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      }
+    ],
+    "variants": [
+      "retire",
+      "retire-predict-long",
+      "retire-predict"
+    ],
+    "clients": {
+      "pin4_q4": [
+        "--max-live",
+        "8",
+        "--max-live-total",
+        "256",
+        "--backlog",
+        "4",
+        "--batch-size",
+        "4",
+        "--batch-wait-us",
+        "1000",
+        "--full-refill"
+      ]
+    },
+    "generators": 4,
+    "control_period_ns": 20000000,
+    "transfer": [
+      "--transfer",
+      "buffer",
+      "--write-mode",
+      "direct",
+      "--writes",
+      "batch",
+      "--no-pipe-probe"
+    ],
+    "servers": {
+      "short100": {
+        "retire": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "44",
+          "--initial-limit",
+          "32",
+          "--control-trace"
+        ],
+        "retire-predict-long": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "44",
+          "--initial-limit",
+          "32",
+          "--control-trace",
+          "--predict-budget",
+          "--idle-reset-us",
+          "100000"
+        ],
+        "retire-predict": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "44",
+          "--initial-limit",
+          "32",
+          "--control-trace",
+          "--predict-budget"
+        ]
+      },
+      "short300": {
+        "retire": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "44",
+          "--initial-limit",
+          "32",
+          "--control-trace"
+        ],
+        "retire-predict-long": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "44",
+          "--initial-limit",
+          "32",
+          "--control-trace",
+          "--predict-budget",
+          "--idle-reset-us",
+          "100000"
+        ],
+        "retire-predict": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "44",
+          "--initial-limit",
+          "32",
+          "--control-trace",
+          "--predict-budget"
+        ]
+      }
+    }
+  },
+  "backends": [
+    "uring"
+  ],
+  "repeats": 6,
+  "seed": 8500,
+  "connections": 8,
+  "cpus": [
+    4,
+    8,
+    10,
+    12,
+    14
+  ],
+  "miss_every": 20,
+  "sample_ms": 100,
+  "kernel": "7.0.0-44-generic",
+  "uid": 1000,
+  "binary_sha256": "c49a0e2d2618d6758a70e882ce2aadb037800404b78146c72a6e8fba7f037ecb",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "clocksource": "hpet"
+}

@@ -1,0 +1,7 @@
+case,policy,interval,server,repeats,offered,on_time,skipped,unsent,late,unanswered_sent,rejections
+rate450,auto16,steady,admission,6,27000000,26118282,860079,0,212,21427,0
+rate450,auto16,steady,admission-open,6,27000000,25832255,1167745,0,0,0,0
+rate450,auto16,steady,admission-us125,6,27000000,24824176,1956676,0,2497,216651,0
+rate450,auto16,steady,admission-us250,6,27000000,26107022,871914,0,591,20473,0
+rate450,auto16,steady,admission-us40,6,27000000,6973259,16851288,0,437,3175016,0
+rate450,auto16,steady,admission-us75,6,27000000,11445832,13579844,0,1315,1973009,0

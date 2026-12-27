@@ -1,0 +1,177 @@
+{
+  "utc": "2026-12-27T17:55:50.577636+00:00",
+  "suite": "retire-burst",
+  "tests": {
+    "cases": [
+      {
+        "suite": "server-batch",
+        "name": "burst",
+        "loads": [
+          20000,
+          20000,
+          450000,
+          450000,
+          20000,
+          20000
+        ],
+        "cap": 16,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      }
+    ],
+    "variants": [
+      "admission",
+      "admission-predict",
+      "hybrid",
+      "hybrid-predict",
+      "retire",
+      "retire-predict"
+    ],
+    "clients": {
+      "auto16": [
+        "--max-live",
+        "16",
+        "--max-live-total",
+        "256",
+        "--backlog",
+        "16",
+        "--batch-size",
+        "16",
+        "--batch-wait-us",
+        "1000",
+        "--adaptive-client",
+        "--client-trace"
+      ]
+    },
+    "generators": 4,
+    "control_period_ns": 20000000,
+    "transfer": [
+      "--transfer",
+      "buffer",
+      "--write-mode",
+      "direct",
+      "--writes",
+      "batch",
+      "--no-pipe-probe"
+    ],
+    "servers": {
+      "burst": {
+        "admission": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "admission",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "700",
+          "--initial-limit",
+          "32",
+          "--control-us",
+          "100000",
+          "--control-trace"
+        ],
+        "admission-predict": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "admission",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "700",
+          "--initial-limit",
+          "32",
+          "--control-us",
+          "100000",
+          "--control-trace",
+          "--predict-budget"
+        ],
+        "hybrid": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "hybrid",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "700",
+          "--initial-limit",
+          "32",
+          "--control-us",
+          "100000",
+          "--control-trace"
+        ],
+        "hybrid-predict": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "hybrid",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "700",
+          "--initial-limit",
+          "32",
+          "--control-us",
+          "100000",
+          "--control-trace",
+          "--predict-budget"
+        ],
+        "retire": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "700",
+          "--initial-limit",
+          "32",
+          "--control-trace"
+        ],
+        "retire-predict": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "700",
+          "--initial-limit",
+          "32",
+          "--control-trace",
+          "--predict-budget"
+        ]
+      }
+    }
+  },
+  "backends": [
+    "uring"
+  ],
+  "repeats": 6,
+  "seed": 7500,
+  "connections": 8,
+  "cpus": [
+    4,
+    8,
+    10,
+    12,
+    14
+  ],
+  "miss_every": 20,
+  "sample_ms": 100,
+  "kernel": "7.0.0-44-generic",
+  "uid": 1000,
+  "binary_sha256": "62da230384b1e75d8ee9649679627cd15b01099c59426f7ee2170aba218ce317",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "clocksource": "hpet"
+}

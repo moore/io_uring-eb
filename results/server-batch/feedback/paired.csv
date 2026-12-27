@@ -1,0 +1,13 @@
+case,interval,policy,server,baseline,pairs,wins,ties,losses,delta_s,delta_pct,low_s,high_s,delta_p99_us,delta_cpu_us,delta_clocks
+rate200,steady,auto16,feedback-clock,feedback-off,4,4,0,0,26210.0,15.087886,23566.5,30186.1,-888.8525,-2.636338,-1.901553
+rate200,steady,auto16,feedback-full,feedback-off,4,4,0,0,26125.5,15.039256,23567.7,30376.0,-836.893,-2.595134,-1.894874
+rate200,steady,auto16,feedback-full,feedback-clock,4,2,0,2,-40.9,-0.020452,-86.0,189.9,35.1285,0.068381,0.002089
+rate200,steady,auto16,feedback-full,full,4,1,0,3,-36.2,-0.018103,-100.3,120.5,-32.8205,0.229852,-0.02239
+rate300,steady,auto16,feedback-clock,feedback-off,4,4,0,0,125953.25,73.025949,123462.5,127165.2,-742.968,-2.72307,-1.893006
+rate300,steady,auto16,feedback-full,feedback-off,4,4,0,0,125245.0,72.978231,122266.3,128824.4,-747.328,-2.783747,-1.888245
+rate300,steady,auto16,feedback-full,feedback-clock,4,2,0,2,70.0,0.023767,-2752.7,1659.2,-29.6185,-0.030936,0.006748
+rate300,steady,auto16,feedback-full,full,4,2,0,2,511.25,0.174266,-2267.0,3681.5,6.35,0.094877,0.002545
+rate450,steady,auto16,feedback-clock,feedback-off,4,4,0,0,159309.35,90.329933,143452.8,164315.7,-719.314,-2.695491,-1.798726
+rate450,steady,auto16,feedback-full,feedback-off,4,4,0,0,158221.5,89.943615,148900.7,166474.7,-778.31,-2.697203,-1.798773
+rate450,steady,auto16,feedback-full,feedback-clock,4,2,0,2,-3771.65,-1.119924,-10047.4,23021.9,-59.3095,0.031055,-4.7e-05
+rate450,steady,auto16,feedback-full,full,4,1,0,3,-10697.0,-3.108909,-21426.2,5760.1,2.2585,0.091649,-7.4e-05

@@ -1,0 +1,3 @@
+case,interval,policy,server,pairs,wins,ties,losses,pct_of_redis,delta_s,low_s,high_s,delta_p99_us
+long300,steady,auto16,fixed,6,0,0,6,83.386229,-35971.65,-40599.2,-33417.5,166.4
+long300,steady,auto16,feedback,6,0,0,6,81.77039,-39918.15,-41534.5,-37295.0,122.2055

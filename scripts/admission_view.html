@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>On-time GETs and admission limits</title>
+<style>
+:root{font:16px/1.5 system-ui,sans-serif;color:#163043;background:#f1f5f7}
+body{max-width:1240px;margin:auto;padding:clamp(14px,3vw,42px)}
+h1{font-size:clamp(1.7rem,4vw,2.5rem);letter-spacing:-.035em;margin:0;line-height:1.2}
+p{margin:.45rem 0 .9rem;color:#4b6272}
+header small{color:#006c66;font-weight:700;letter-spacing:.11em;display:block;margin-bottom:.4rem}
+section{background:white;border:1px solid #d2dfe6;border-radius:13px;overflow:hidden}
+form{display:grid;grid-template-columns:1.5fr 1fr 1fr 1fr;gap:14px;margin:1.4rem 0}
+label{font-size:.83rem;font-weight:650;color:#455b6d;display:grid;gap:5px}
+select{border:1px solid #abc0ca;background:white;color:#17394c;font:500 .94rem system-ui;
+ padding:10px;border-radius:6px;min-width:0;width:100%}
+:focus-visible{outline:3px solid #cf7300;outline-offset:2px}
+#context{padding:16px 20px;margin:0;font-weight:600;color:#17394c}
+.frame{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:.92rem;white-space:nowrap}
+td,th{border-top:1px solid #dee7eb;text-align:right;padding:10px 14px}
+th{font-weight:630}
+th:first-child{text-align:left}
+thead{color:#476174;font-size:.82rem;background:#f5f8fa}
+td:nth-child(2){color:#006c66;font-weight:700}
+tbody tr:hover{background:#f1f9f8}
+tbody tr.chosen{background:#e4f3f1}
+button{font:inherit;color:#204e79;cursor:pointer;text-align:left;background:none;padding:0;border:none;
+ text-decoration:underline;text-decoration-color:#bdcdd8;text-underline-offset:3px}
+.rail{min-width:115px;height:10px;background:#e7edf1;position:relative;border-radius:3px}
+.bar{height:100%;background:#08796e;border-radius:3px}
+.range{position:absolute;top:-2px;height:14px;border-left:2px solid #17384c;border-right:2px solid #17384c;
+ box-sizing:border-box;min-width:2px}
+#detail{padding:13px 20px 17px;background:#edf6f5;font-size:.93rem;border-top:1px solid #d5e5e3;
+ min-height:3.1rem;overflow-wrap:anywhere}
+code{display:block;margin-top:.3rem;font-size:.86rem;color:#28575a;white-space:normal}
+footer{font-size:.87rem}
+footer b{color:#213c51}
+footer p{margin:.85rem 0}
+@media(max-width:800px){form{grid-template-columns:1fr 1fr}td,th{padding:9px 10px}#context{padding:12px}}
+@media(max-width:430px){form{grid-template-columns:1fr}table{font-size:.85rem}}
+</style>
+<header>
+<small>IO_URING &nbsp; / &nbsp; ADMISSION EXPERIMENT</small>
+<h1>Which GETs made the deadline?</h1>
+<p>One reactor CPU · Eight persistent TCP connections · 4 KiB values · One scheduled miss in twenty</p>
+</header>
+<form>
+<label>Workload<select id="work"></select></label>
+<label>Transfer<select id="path"></select></label>
+<label>Scheduled GETs/s<select id="rate"></select></label>
+<label>Order by<select id="sort">
+<option value="4">Most on time</option><option value="6">Lowest timely p99</option>
+<option value="7">Fewest timeouts</option></select></label>
+</form>
+<section>
+<p id="context" aria-live="polite"></p>
+<div class="frame" role="region" aria-label="Results by policy" tabindex="0">
+<table>
+<thead><tr><th scope="col">Select a policy</th><th>On time/s</th><th>Share of load</th><th>p99 µs</th>
+<th>Timeout</th><th>Skipped</th><th>Refused</th><th>Mean cap</th><th>Mean µs</th></tr></thead>
+<tbody id="rows"></tbody></table>
+</div>
+<div id="detail" aria-live="polite"></div>
+</section>
+<footer>
+<p><b>Bars</b> show the share of scheduled GETs verified on time. Dark ticks bound the observed range.
+Select a policy for its exact range and server settings. Each value is a median across trials.</p>
+<p><b>Timely p99</b> uses the highest phase p99 in each trial among on-time GETs. <b>Timeout</b> includes
+late, unanswered and unsent work. <b>Skipped</b> means the client hit its live limit. <b>Refused</b> means an
+explicit refusal arrived on time. Each loss percentage uses all scheduled starts.</p>
+<p><b>Mean cap</b> is the adaptive limit on queued and active GETs. <b>Mean µs</b> estimates their time
+from admission to exit. A short GET can finish between two samples. A dash means unavailable.
+The client measures its own deadline independently. Only the placement experiment uses a spare CPU.</p>
+</footer>
+<noscript>Open the summary CSVs to see these measurements without JavaScript.</noscript>
+<script>
+"use strict";
+const cases=/*MEASUREMENTS*/;
+const byId=id=>document.getElementById(id);
+const [work,path,rate,sort,body,detail]=["work","path","rate","sort","rows","detail"].map(byId);
+const names={batch:"Buffered, grouped",splice:"Splice",all:"All servers"};
+const fmt=(n,d=0)=>n==null?"—":n.toLocaleString("en-US",{maximumFractionDigits:d});
+const pct=n=>!n?"0%":n<.01?"<0.01%":fmt(n,2)+"%";
+function select(el,items,preferred) {
+  el.replaceChildren(...items.map(([k,v])=>new Option(v,k)));
+  if(items.some(([k])=>k===preferred)) el.value=preferred;
+  el.disabled=items.length===1;
+}
+function line(parent,tag,value) {
+  const el=document.createElement(tag);
+  if(value!=null) el.textContent=value;
+  parent.append(el);
+  return el;
+}
+function show(row) {
+  const [load,label,,low,mid,hi,,,,,,,target,flags,cost]=row;
+  for(const tr of body.children) {
+    const button=tr.querySelector("button"), chosen=button.textContent===label;
+    button.setAttribute("aria-pressed",chosen);
+    tr.classList.toggle("chosen",chosen);
+  }
+  detail.replaceChildren();
+  line(detail,"strong",label+" · "+fmt(low)+"–"+fmt(hi)+" timely GETs/s · "+pct(100*mid/load)+" on time"
+    +(target?" · "+fmt(target)+" µs target":""));
+  if(cost) {
+    const [estimated,observed,queue,helper]=cost;
+    const parts=["Whole run","Queue "+fmt(queue,1)+" µs"];
+    if(estimated!=null) parts.push("Estimated total "+fmt(estimated,1)+" µs");
+    if(observed!=null) parts.push("Timed total "+fmt(observed,1)+" µs");
+    if(target) parts.push("Helper "+pct(helper)+" of one CPU");
+    line(detail,"div",parts.join(" · "));
+  }
+  if(flags.includes("--clock sampled")) line(detail,"div","A stale tick shortens the budget. The queue timer includes the tick’s age, so it can exceed the estimate.");
+  line(detail,"code",flags);
+}
+function render() {
+  const test=cases[work.value], load=Number(rate.value), col=Number(sort.value);
+  const rows=test.paths[path.value].filter(r=>r[0]===load);
+  rows.sort((a,b)=>col===4?b[col]-a[col]:(a[col]??Infinity)-(b[col]??Infinity)||b[4]-a[4]);
+  byId("context").textContent=fmt(test.deadline)+" µs client deadline · "+fmt(load)+" scheduled GETs/s · "+
+    rows[0][2]+" trials per policy";
+  body.replaceChildren();
+  for(const row of rows) {
+    const [,label,,low,mid,hi,p99,timeout,limited,rejected,cap,mean]=row;
+    const tr=line(body,"tr"), head=line(tr,"th");
+    head.scope="row";
+    line(head,"button",label).onclick=()=>show(row);
+    line(tr,"td",fmt(mid));
+    const rail=line(line(tr,"td"),"div");
+    rail.className="rail";
+    rail.title=pct(100*mid/load);
+    const bar=line(rail,"div"), range=line(rail,"div");
+    bar.className="bar";
+    bar.style.width=100*mid/load+"%";
+    range.className="range";
+    range.style.left="min(calc(100% - 2px),"+100*low/load+"%)";
+    range.style.width=100*(hi-low)/load+"%";
+    for(const val of [fmt(p99,1),pct(timeout),pct(limited),pct(rejected),fmt(cap,1),fmt(mean,1)]) line(tr,"td",val);
+  }
+  show(rows[0]);
+}
+function rates() {
+  const loads=[...new Set(cases[work.value].paths[path.value].map(r=>r[0]))].sort((a,b)=>b-a);
+  select(rate,loads.map(n=>[String(n),fmt(n)]),rate.value);
+  render();
+}
+function paths() {
+  const choices=Object.keys(cases[work.value].paths).map(k=>[k,names[k]]);
+  select(path,choices,path.value||"batch");
+  rate.replaceChildren();
+  rates();
+}
+select(work,cases.map((t,i)=>[String(i),t.title]));
+work.onchange=paths;
+path.onchange=rates;
+rate.onchange=sort.onchange=render;
+paths();
+</script>
+</html>

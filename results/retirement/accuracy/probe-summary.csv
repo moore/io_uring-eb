@@ -1,0 +1,6 @@
+case,server,repeats,windows,direct_windows,carried_windows,empty_endpoints,zero_estimates,endpoint_us,chosen_us,reference_us,endpoint_mae_us,chosen_mae_us,samples,exits,sampled_exit_pct,disabled_windows,timed_gets,admissions,timed_pct,reads,timely,predicted_refusals,capacity_drops,late_answers,late_refusals
+rate100,retire-audit,4,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,599548.5,599548.5,100.0,569585.5,599488.5,0.0,151.0,60.0,0.0
+rate20,retire-audit,4,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,119897.0,119897.0,100.0,113903.0,119838.0,0.0,93.0,51.0,0.0
+rate300,retire-audit,4,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,1144804.5,1144804.5,100.0,1087854.5,1144264.5,0.0,5998.0,525.5,0.0
+rate450,retire-audit,4,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,1145914.5,1145914.5,100.0,1088713.5,1144926.5,0.0,7730.0,1252.0,0.0
+rate60,retire-audit,4,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,359851.5,359851.5,100.0,341866.5,359829.0,0.0,0.0,22.5,0.0

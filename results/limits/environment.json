@@ -1,0 +1,18 @@
+{
+  "utc": "2026-12-26T21:26:36.476464+00:00",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "cpus": [
+    4,
+    8
+  ],
+  "uid": 1000,
+  "kernel": "7.0.0-44-generic",
+  "suite": "limits",
+  "repeats": 3,
+  "binary_sha256": "d8578f09649dee2036f78c5ecf7ba4647116f1905e8f11e8eddd9242f57ef2f0",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "filesystem": "ext4",
+  "connections": 8,
+  "sample_ms": 100,
+  "miss_every": 20
+}

@@ -1,0 +1,11 @@
+case,interval,comparison,pairs,delta_on_time_s,low,high,positive,delta_p99_us
+cap200,steady,auto16_minus_auto,5,3378.867,2235.667,4169.833,5,250.799
+cap60,steady,auto16_minus_auto,5,0.0,0.0,0.0,0,-6.986
+capsteps,busy,auto16_minus_auto,5,1838.0,970.0,7454.0,5,191.688
+capsteps,idle,auto16_minus_auto,5,0.0,0.0,43.0,2,-1.266
+capsteps,light,auto16_minus_auto,5,0.0,0.0,0.0,0,-4.789
+capsteps,medium,auto16_minus_auto,5,310.0,-44.0,620.0,4,-45.324
+capsteps,overload,auto16_minus_auto,5,2391.0,1045.0,10022.0,5,52.461
+capsteps,ramp,auto16_minus_auto,5,72.0,-5302.0,162.0,3,-118.204
+capsteps,return,auto16_minus_auto,5,24.0,20.0,42.0,5,3.135
+capsteps,settled,auto16_minus_auto,5,0.0,0.0,0.0,0,-28.782

@@ -1,0 +1,7 @@
+case,interval,policy,server,baseline,pairs,wins,ties,losses,delta_s,delta_pct,low_s,high_s,delta_p99_us,delta_cpu_us,delta_clocks
+warm300,steady,auto16,off,redis,4,0,0,4,-7.75,-34.787502,-10.75,-6.0,0.5755,11.757909,
+warm300,steady,auto16,clock,off,4,4,0,0,55.5,420.148148,53.5,72.5,0.822,-0.733099,-0.642066
+warm300,steady,auto16,clock,redis,4,4,0,0,47.0,210.471138,44.25,66.5,1.283,11.02481,
+warm300,steady,auto16,full,off,4,4,0,0,52.75,396.829881,45.5,60.25,0.826,-0.675107,-0.619292
+warm300,steady,auto16,full,clock,4,0,0,4,-6.0,-8.490646,-12.25,-1.5,-0.2475,0.057992,0.022774
+warm300,steady,auto16,full,redis,4,4,0,0,42.75,185.891528,39.25,54.25,1.287,11.091507,

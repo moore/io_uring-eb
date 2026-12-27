@@ -1,0 +1,5 @@
+case,policy,interval,server,repeats,offered,on_time,skipped,unsent,late,unanswered_sent,rejections
+rate300,auto16,steady,admission-isolated,6,10800000,10775898,19706,0,7,4389,0
+rate300,auto16,steady,admission-shared,6,10800000,10777475,18066,0,171,4288,0
+rate450,auto16,steady,admission-isolated,6,16200000,15751277,431390,0,376,16957,0
+rate450,auto16,steady,admission-shared,6,16200000,15886115,297833,0,23,16029,0

@@ -1,0 +1,221 @@
+"""Try retirement feedback on a private loopback port. Run from any directory."""
+
+import argparse
+import json
+import os
+from contextlib import contextmanager
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import tempfile
+from time import monotonic_ns
+from typing import NamedTuple, Optional
+
+
+ROOT = Path(__file__).resolve().parents[1]
+QUERY = struct.Struct("!QQHQ")  # request ID, remaining µs, key length, key
+HEADER = struct.Struct("!QBI")  # request ID, status, body length
+MAX_BODY = 16 * 1024 * 1024
+
+
+def write_snapshot(directory, records):
+    """Build a fresh immutable directory from a mapping of u64 keys to bytes."""
+    for key, value in records.items():
+        if not isinstance(key, int) or not 0 <= key < 2**64:
+            raise ValueError("keys must be unsigned 64-bit integers")
+        if not isinstance(value, bytes) or len(value) > MAX_BODY:
+            raise ValueError("values must be bytes up to 16 MiB")
+    directory = Path(directory)
+    directory.mkdir()
+    index_path = directory / "index.bin"
+    data_path = directory / "records.bin"
+    with index_path.open("xb") as index, data_path.open("xb") as data:
+        index.write(b"UKV1IDX\n")
+        for key, value in records.items():
+            index.write(struct.pack("!QQI", key, data.tell(), len(value)))
+            data.write(value)
+
+
+class Reply(NamedTuple):
+    status: str
+    value: Optional[bytes] = None
+
+
+class Connection:
+    """One synchronous caller, one persistent stream, one batch at a time."""
+
+    def __init__(self, host="127.0.0.1", port=7070):
+        self.stream = socket.create_connection((host, port), timeout=5)
+        try:
+            self.stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            self.stream.close()
+            raise
+        self.next_id = 1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        self.stream.close()
+
+    def get_many(self, keys, deadline_us=2000):
+        """Return replies in input order. A timeout fails the batch and closes the stream."""
+        start = monotonic_ns()
+        if not isinstance(deadline_us, int) or not 1 <= deadline_us < 2**64:
+            raise ValueError("expected a positive integer µs budget")
+        end = start + deadline_us * 1000
+        if not 1 <= len(keys) <= 16:
+            raise ValueError("expected 1–16 keys")
+        if any(not isinstance(k, int) or not 0 <= k < 2**64 for k in keys):
+            raise ValueError("keys must be unsigned 64-bit integers")
+
+        def remaining():
+            ns = end - monotonic_ns()
+            if ns <= 0:
+                raise TimeoutError("batch deadline elapsed, outcome unknown")
+            return ns
+
+        def read_exactly(size):
+            buf = bytearray(size)
+            tail = memoryview(buf)
+            while tail:
+                self.stream.settimeout(remaining() / 1e9)
+                n = self.stream.recv_into(tail)
+                if not n:
+                    raise ConnectionError("stream ended before a complete reply")
+                tail = tail[n:]
+            return bytes(buf)
+
+        first = self.next_id
+        replies = [None] * len(keys)
+        try:
+            budget = remaining() // 1000
+            request = b"".join(QUERY.pack(first + i, budget, 8, key) for i, key in enumerate(keys))
+            self.next_id += len(keys)
+            self.stream.settimeout(remaining() / 1e9)
+            self.stream.sendall(request)
+            for _ in keys:
+                ident, status, size = HEADER.unpack(read_exactly(HEADER.size))
+                i = ident - first
+                if not 0 <= i < len(keys) or replies[i] is not None:
+                    raise ValueError("unknown or duplicate reply ID")
+                if status > 2 or size > MAX_BODY or (status != 0 and size):
+                    raise ValueError("invalid reply status or length")
+                if status == 0:
+                    replies[i] = Reply("hit", read_exactly(size))
+                else:
+                    replies[i] = Reply("miss" if status == 1 else "rejected")
+            remaining()  # A complete but late frame still fails the deadline.
+            return replies
+        except BaseException:
+            # A partial frame or a late reply must never leak into the next call.
+            self.close()
+            raise
+
+
+@contextmanager
+def server(binary, snapshot, clients, target_us=None):
+    """Start a disposable server and collect its counters after the clients close."""
+    args = [binary, "serve", snapshot, "--preset", "retire",
+            "--addr", "127.0.0.1:0", "--clients", str(clients)]
+    if target_us is not None:
+        args.extend(["--target-us", str(target_us)])
+    with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as child:
+        try:
+            ready = child.stdout.readline()
+            if not ready:
+                raise RuntimeError(
+                    "Server failed to start. Use a Linux environment that permits "
+                    "io_uring and loopback TCP."
+                )
+            final = {}
+            yield json.loads(ready)["listen"], final
+            output, _ = child.communicate(timeout=10)
+            if child.returncode:
+                raise subprocess.CalledProcessError(child.returncode, args)
+            final.update(json.loads(output))
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def demo(binary, path, target_us=None):
+    data = path / "data"
+    write_snapshot(data, {7: b"coffee", 42: b"tea", 53: b""})
+    with server(binary, data, 1) as (addr, final):
+        host, port = addr.split(":")
+        with Connection(host, int(port)) as db:
+            # Give the correctness check extra scheduling room on a cold start.
+            first = db.get_many([7, 99, 7], deadline_us=100_000)
+            second = db.get_many([42, 53], deadline_us=100_000)
+    if (first + second != [Reply("hit", b"coffee"), Reply("miss"), Reply("hit", b"coffee"),
+                           Reply("hit", b"tea"), Reply("hit", b"")]
+            or final["stats"]["received"] != 5):
+        raise RuntimeError("incorrect application replies")
+    print("One TCP connection, two batches, five verified GETs (100 ms check)")
+    print("  [7, 99, 7] ", first)
+    print("  [42, 53]   ", second)
+
+    # The Rust benchmark verifies a deterministic pattern, so use its own fixture.
+    fixture = path / "fixture"
+    subprocess.run([binary, "build", fixture], check=True)
+    with server(binary, fixture, 8, target_us) as (addr, final):
+        raw = subprocess.check_output([binary, "bench", "--addr", addr, "--preset", "retire",
+                                       "--rates", "20000,450000,20000"], text=True, timeout=30)
+    phases = [r for r in map(json.loads, raw.splitlines()) if r["kind"] == "phase"]
+    report(phases, final)
+
+
+def report(phases, final):
+    ctrl, retire, stats = final["controller"], final["retirement"], final["stats"]
+    if (not stats["admitted"] or sum(p["sent"] for p in phases) != stats["received"]
+            or ctrl["total_departures"] != stats["admitted"] or final["outstanding"]
+            or final["clock_reads"] != 2 * retire["drains"] + retire["count_windows"]
+            or stats["dropped_dispatch"] or stats["dropped_output"] or stats["io_errors"]):
+        raise RuntimeError("server counters did not reconcile")
+    print("\n4 KiB fixture, 2 ms deadline, one second per phase")
+    print(" offered    timely   timely %   limited   rejected   timeout   timely p99")
+    for p in phases:
+        good = p["hits"] + p["misses"]
+        if good + p["limited"] + p["rejected"] + p["timeouts"] != p["offered"]:
+            raise RuntimeError("client counters did not reconcile")
+        p99 = "—" if p["p99_us"] is None else f'{p["p99_us"]:,.1f} µs'
+        print(f'{p["offered"]:8,d}  {good:8,d}   {good/p["offered"]:8.2%}'
+              f'  {p["limited"]:8,d}   {p["rejected"]:8,d}  {p["timeouts"]:8,d}'
+              f'   {p99:>10}')
+    mean_us = ctrl["total_area_twice_us"] / (2 * ctrl["total_departures"])
+    print(f'Estimated mean server time across all phases {mean_us:,.1f} µs '
+          f'(target {ctrl["target_us"]:,} µs).')
+    print(f'Admission limit started at {ctrl["initial"]}, ranged from {ctrl["lowest"]} to '
+          f'{ctrl["highest"]} and ended at {ctrl["limit"]} GETs '
+          f'({ctrl["increases"]:,} increases, {ctrl["decreases"]:,} decreases).')
+    print(f'{stats["received"]:,} received, {stats["dropped_full"]:,} dropped at capacity, '
+          f'{ctrl["total_departures"]:,} retired.')
+    print(f'{retire["drains"]:,} drains, {retire["count_windows"]:,} windows of '
+          f'{retire["interval_gets"]:,} GETs while busy, '
+          f'{final["clock_reads"]:,} policy clock reads.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target-us", type=int,
+                        help="server mean target for the spike test (default 700 µs)")
+    args = parser.parse_args()
+    if args.target_us is not None and not 1 <= args.target_us <= 60_000_000:
+        parser.error("--target-us must be in 1..60000000")
+    subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT, check=True)
+    target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+    with tempfile.TemporaryDirectory(dir=target) as scratch:
+        demo(target / "release/uring-kv", Path(scratch), args.target_us)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        raise SystemExit(str(error)) from None

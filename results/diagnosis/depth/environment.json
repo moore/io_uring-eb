@@ -1,0 +1,125 @@
+{
+  "utc": "2026-12-26T22:55:14.318678+00:00",
+  "kernel": "7.0.0-44-generic",
+  "clocksource": "hpet",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "filesystem": "ext4",
+  "cpus": [
+    4,
+    8,
+    10,
+    12,
+    14
+  ],
+  "uid": 1000,
+  "repeats": 3,
+  "suite": "depth",
+  "connections": 8,
+  "miss_every": 20,
+  "sample_ms": 100,
+  "tests": [
+    {
+      "case": {
+        "suite": "hot",
+        "name": "depth1",
+        "loads": [
+          300000,
+          300000,
+          300000,
+          300000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        "splice",
+        "buffer",
+        "batch-no-probe",
+        "probe-poll",
+        "probe-poll-batch",
+        "redis",
+        "lmdb"
+      ],
+      "limit": 1
+    },
+    {
+      "case": {
+        "suite": "hot",
+        "name": "depth2",
+        "loads": [
+          300000,
+          300000,
+          300000,
+          300000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        "splice",
+        "buffer",
+        "batch-no-probe",
+        "probe-poll",
+        "probe-poll-batch",
+        "redis",
+        "lmdb"
+      ],
+      "limit": 2
+    },
+    {
+      "case": {
+        "suite": "hot",
+        "name": "depth4",
+        "loads": [
+          300000,
+          300000,
+          300000,
+          300000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        "splice",
+        "buffer",
+        "batch-no-probe",
+        "probe-poll",
+        "probe-poll-batch",
+        "redis",
+        "lmdb"
+      ],
+      "limit": 4
+    }
+  ],
+  "arguments": {
+    "batch-no-probe": "--transfer buffer --write-mode direct --writes batch --no-pipe-probe",
+    "buffer": "--transfer buffer",
+    "lmdb": "",
+    "probe-poll": "--schedule poll",
+    "probe-poll-batch": "--schedule poll --batch",
+    "redis": "",
+    "splice": ""
+  },
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "binary_sha256": "685f3264905d3b93ba16d728d00644f375aeaf50289fe4bc999e3cefb756cd44",
+  "redis": "Redis server v=8.0.5 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=d47fc40702b1fad8",
+  "redis_sha256": "0f3f5d696b7dabd9af484c2d8844dbb0c9bc7722ddf794f63b911a9795509293"
+}

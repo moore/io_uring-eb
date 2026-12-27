@@ -1,0 +1,13 @@
+case,interval,policy,server,baseline,pairs,wins,ties,losses,delta_s,delta_pct,low_s,high_s,delta_p99_us,delta_cpu_us,delta_clocks
+rate100,steady,auto16,admission,hybrid,4,2,0,2,-23.5,-0.023499,-785.5,38.5,4.6725,0.083633,-0.005222
+rate100,steady,auto16,admission,hybrid-predict,4,3,0,1,132.416667,0.132642,-827.166667,158.0,-4.9275,0.104148,-0.005126
+rate100,steady,auto16,hybrid,admission,4,2,0,2,23.5,0.023515,-38.5,785.5,-4.6725,-0.083633,0.005222
+rate100,steady,auto16,hybrid,hybrid-predict,4,3,0,1,120.25,0.120461,-41.666667,190.833333,4.7125,0.003552,-0.000244
+rate100,steady,auto16,hybrid-predict,admission,4,1,0,3,-132.416667,-0.132466,-158.0,827.166667,4.9275,-0.104148,0.005126
+rate100,steady,auto16,hybrid-predict,hybrid,4,1,0,3,-120.25,-0.120316,-190.833333,41.666667,-4.7125,-0.003552,0.000244
+rate20,steady,auto16,admission,hybrid,4,3,0,1,4.083333,0.020421,-22.166667,48.166667,-8.431,0.06247,-0.030442
+rate20,steady,auto16,admission,hybrid-predict,4,2,0,2,3.25,0.016261,-21.666667,30.0,-16.3525,-0.042848,-0.031509
+rate20,steady,auto16,hybrid,admission,4,1,0,3,-4.083333,-0.020417,-48.166667,22.166667,8.431,-0.06247,0.030442
+rate20,steady,auto16,hybrid,hybrid-predict,4,3,0,1,2.75,0.013757,-51.166667,26.333333,-15.8975,-0.105318,-0.001153
+rate20,steady,auto16,hybrid-predict,admission,4,2,0,2,-3.25,-0.016249,-30.0,21.666667,16.3525,0.042848,0.031509
+rate20,steady,auto16,hybrid-predict,hybrid,4,1,0,3,-2.75,-0.013753,-26.333333,51.166667,15.8975,0.105318,0.001153

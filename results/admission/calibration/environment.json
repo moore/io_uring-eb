@@ -1,0 +1,270 @@
+{
+  "utc": "2026-12-26T23:40:59.437493+00:00",
+  "kernel": "7.0.0-44-generic",
+  "clocksource": "hpet",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "cpus": [
+    4,
+    8,
+    10,
+    12,
+    14
+  ],
+  "uid": 1000,
+  "filesystem": "ext4",
+  "repeats": 3,
+  "suite": "calibration",
+  "connections": 8,
+  "miss_every": 20,
+  "sample_ms": 100,
+  "definitions": [
+    {
+      "path": "splice",
+      "case": {
+        "suite": "admission",
+        "name": "steady",
+        "loads": [
+          100000,
+          100000,
+          100000,
+          100000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        {
+          "name": "timed",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "precise",
+          "reject": false
+        },
+        {
+          "name": "adaptive",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "start8",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 8,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "start128",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 128,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "target300",
+          "peer": 16,
+          "cap": 128,
+          "target": 300,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "target1100",
+          "peer": 16,
+          "cap": 128,
+          "target": 1100,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "receive",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "receive",
+          "reject": false
+        },
+        {
+          "name": "sampled",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "sampled",
+          "reject": false
+        },
+        {
+          "name": "faster-tick",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 1000,
+          "clock": "sampled",
+          "reject": false
+        }
+      ],
+      "live": 0,
+      "paths": [
+        "splice"
+      ]
+    },
+    {
+      "path": "batch",
+      "case": {
+        "suite": "admission",
+        "name": "steady",
+        "loads": [
+          150000,
+          150000,
+          150000,
+          150000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        {
+          "name": "timed",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "precise",
+          "reject": false
+        },
+        {
+          "name": "adaptive",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "start8",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 8,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "start128",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 128,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "target300",
+          "peer": 16,
+          "cap": 128,
+          "target": 300,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "target1100",
+          "peer": 16,
+          "cap": 128,
+          "target": 1100,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "policy",
+          "reject": false
+        },
+        {
+          "name": "receive",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "receive",
+          "reject": false
+        },
+        {
+          "name": "sampled",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 4000,
+          "clock": "sampled",
+          "reject": false
+        },
+        {
+          "name": "faster-tick",
+          "peer": 16,
+          "cap": 128,
+          "target": 700,
+          "initial": 32,
+          "interval": 1000,
+          "clock": "sampled",
+          "reject": false
+        }
+      ],
+      "live": 0,
+      "paths": [
+        "batch"
+      ]
+    }
+  ],
+  "paths": {
+    "splice": [],
+    "batch": [
+      "--transfer",
+      "buffer",
+      "--write-mode",
+      "direct",
+      "--writes",
+      "batch",
+      "--no-pipe-probe"
+    ]
+  },
+  "binary_sha256": "eb00c934d3b78c338b51a2899055daea5ae99b145390b840c3948d3d92a28882",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)"
+}

@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Adaptive client and server · io_uring</title>
+<style>
+:root{font:16px/1.5 system-ui,sans-serif;--ink:#172f3c;--sub:#485f6d;--teal:#006b62;--orange:#a54a0b;--line:#d7e1e4;--blue:#4b54aa;--paper:#f2f6f6;color:var(--ink);background:var(--paper)}
+*{box-sizing:border-box}
+body{max-width:1170px;margin:auto;padding:32px}
+header{max-width:860px;margin-bottom:24px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(1.9rem,5vw,2.9rem);letter-spacing:-.045em;line-height:1.13;margin:6px 0 10px}
+h2{font-size:1.2rem;letter-spacing:-.02em}
+p,small{color:var(--sub)}
+.kicker,label{font-size:.75rem;letter-spacing:.08em;text-transform:uppercase;font-weight:720;color:var(--teal)}
+nav{display:grid;grid-template-columns:1.3fr 1fr 1.1fr;gap:16px;align-items:end}
+label{display:block;min-width:0}
+select{display:block;width:100%;min-width:0;margin-top:5px;appearance:auto;font:600 .96rem system-ui;color:var(--ink);padding:10px;background:white;border:1px solid #8ca5ae;border-radius:7px}
+option{color:var(--ink)}
+select:disabled{background:#e6eded;opacity:1}
+select:focus-visible,input:focus-visible,button:focus-visible{outline:3px solid #efb55c;outline-offset:2px}
+article{border:1px solid var(--line);border-radius:14px;background:white;margin-top:17px;padding:22px;font-variant-numeric:tabular-nums}
+.title{display:flex;gap:14px;align-items:center;justify-content:space-between}
+.title select{width:auto;margin:0;font-size:.86rem;padding:7px 9px}
+.legend{display:flex;gap:18px;flex-wrap:wrap;font-size:.86rem;font-weight:600;margin-top:9px}
+.legend span:before{content:"";display:inline-block;width:20px;border-top:3px solid currentColor;vertical-align:middle;margin-right:6px}
+.legend .dashed:before{border-top-style:dashed}
+#chart svg{display:block;width:100%;height:auto;overflow:visible}
+#chart{cursor:crosshair;touch-action:pan-y;padding-top:5px}
+svg text{font:14px system-ui;fill:var(--sub)}
+#readout{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-top:12px;background:#eef6f5;padding:14px;border-radius:9px;color:var(--sub);font-size:.83rem}
+#readout b{display:block;font-size:1.12rem;color:var(--ink)}
+#readout div{display:flex;flex-direction:column;justify-content:space-between}
+#seek{display:block;width:100%;accent-color:var(--teal);cursor:pointer}
+#time{font-size:.85rem;margin:8px 0 4px}
+.note,footer{font-size:.86rem;color:var(--sub);margin-top:12px}
+table{width:100%;border-collapse:collapse;text-align:right;margin-top:12px;font-size:.92rem}
+td,th{padding:9px 8px;border-bottom:1px solid var(--line)}
+th:first-child{text-align:left;width:26%}
+thead th{color:var(--sub);font-size:.8rem;vertical-align:bottom}
+tbody tr.active{background:#e2f3f0}
+button{background:transparent;border:0;color:var(--teal);font:inherit;cursor:pointer;text-decoration:underline;text-underline-offset:3px;padding:0;text-align:left}
+#findings{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-top:15px}
+#findings p{font-size:.92rem}
+#grids{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,365px),1fr));gap:24px;margin-top:14px}
+.run{display:grid;grid-template-columns:43px minmax(0,1fr) 46px;align-items:center;gap:6px;font-size:.79rem;margin:6px 0}
+.run strong{text-align:right}
+.strip{display:flex;gap:2px;height:17px;cursor:crosshair}
+.strip i{flex:1;border-radius:2px;background:var(--teal)}
+.strip i.miss{background:#fbe1cc;border:1px solid #b2632c}
+.strip i:hover{outline:2px solid var(--ink)}
+#grids h3{font-size:1rem}
+#grids p{font-size:.83rem;min-height:1.5em}
+footer{padding:12px 4px}
+@media(max-width:750px){body{padding:20px 12px}nav{grid-template-columns:1fr;gap:10px}article{padding:14px}#readout{grid-template-columns:repeat(3,1fr);padding:10px;gap:8px}#readout b{font-size:1rem}#findings{grid-template-columns:1fr;gap:8px}.title{flex-wrap:wrap;gap:6px}.title select{width:100%}.legend{font-size:.76rem;gap:6px 12px}.legend span:before{width:12px}table{font-size:.78rem;table-layout:fixed}td,th{padding:8px 2px}thead th{font-size:.7rem;line-height:1.3}th:first-child{width:25%}th:nth-child(2){width:21%}td:nth-child(6), th:nth-child(6){display:none}svg text{font-size:16px}}
+@media(max-width:359px){body{padding-inline:8px}article{padding:11px}table{font-size:.74rem}th:first-child{width:26%}thead th{font-size:.66rem}.legend{font-size:.72rem}.strip{gap:1px}}
+</style>
+<header>
+<div class="kicker">io_uring · Read-only GET experiment</div>
+<h1>Adaptive client and server</h1>
+<p>Track the client’s batch size and live request limits as demand rises and falls. Compare the same traffic with fixed or adaptive server admission.</p>
+</header>
+<nav aria-label="Experiment settings">
+<label>Workload<select id="workload"></select></label>
+<label>Server admission<select id="mode"></select></label>
+<label><span id="comparisonLabel">Comparison</span><select id="compare"></select></label>
+</nav>
+<main>
+<article>
+<div class="title"><h2 id="chartTitle">Performance over time</h2>
+<select id="metric" aria-label="Chart measure">
+<option value="0">On-time GETs/s</option>
+<option value="1">Timely p99 in µs</option>
+<option value="5">Skipped at client (%)</option>
+<option value="6">Timeouts (%)</option>
+<option value="2">Live limit per stream</option>
+<option value="3">Group size limit</option>
+<option value="4">Server admission limit</option>
+</select></div>
+<div class="legend" id="legend"></div>
+<div id="chart"></div>
+<input id="seek" type="range" min="0" step="1" aria-label="Select a 100 millisecond observation">
+<p id="time"></p>
+<div id="readout"></div>
+<p class="note">Move along the chart or use the slider to inspect the client in teal. The chart includes warmup and shows medians in 100 ms intervals. <span id="axis"></span></p>
+</article>
+<article>
+<div class="title"><h2>Measured results</h2><select id="stage" aria-label="Measured interval"></select></div>
+<p id="interval" class="note"></p>
+<table aria-label="Matched client policies">
+<thead><tr><th scope="col" id="policyColumn">Client</th><th scope="col">On time<br>GETs/s</th><th scope="col">p99<br>µs</th><th scope="col">Skip<br>%</th><th scope="col">Timed<br>out %</th><th scope="col">GETs per<br>write</th></tr></thead>
+<tbody id="results"></tbody></table>
+<div id="findings" aria-live="polite"></div>
+<p class="note" id="method"></p>
+</article>
+<article id="coverage" hidden>
+<h2>Consistency by second</h2>
+<p class="note" id="goal"></p>
+<div id="grids"></div>
+</article>
+</main>
+<footer>Each client used eight persistent connections and the same schedule of 4 KiB lookups. “Early refill” uses available slots as soon as they open. “Full groups” waits briefly for enough free slots, with the adaptive client’s idle flush rule. Client limits apply per connection. Server limits cover all connections. A gap of about 118 µs can end collection early. The two control traces use different time origins, so their alignment is approximate.</footer>
+<script>
+"use strict";
+const {cases,labels}=__DATA__;
+const el=id=>document.getElementById(id);
+const workload=el("workload"),mode=el("mode"),compare=el("compare"),metric=el("metric"),stage=el("stage"),seek=el("seek");
+const fmt=(v,n=0)=>v==null?"—":v.toLocaleString("en-US",{maximumFractionDigits:n,minimumFractionDigits:n});
+const names={light:"Light",medium:"Moderate",ramp:"Rising demand",busy:"Heavy",overload:"Overload",return:"First 500 ms back",settled:"Next 500 ms",before:"Before overload",idle:"Final light load",steady:"After warmup"};
+const decimals=()=>Number(metric.value)>=5?2:Number(metric.value)>=2?1:0;
+const current=()=>cases[workload.value];
+const serverStudy=()=>workload.value==="server200";
+Object.assign(labels,{feedback16:"Adaptive server",fixed16:"Fixed server"});
+function clients(){
+  const modes=current().modes;
+  if(serverStudy())return {feedback16:modes.feedback.auto16,fixed16:modes.fixed.auto16};
+  return modes[mode.value];
+}
+const primary=()=>serverStudy()?mode.value+"16":clients().auto16?"auto16":"auto";
+function options(select,items,fallback){
+  const previous=select.value;
+  select.replaceChildren();
+  for(const [key,value] of items)select.add(new Option(value,key));
+  if(items.some(([k])=>k===previous))select.value=previous;
+  else if(items.some(([k])=>k===fallback))select.value=fallback;
+  select.disabled=items.length<2;
+}
+function setWorkload(){
+  const c=current();
+  options(mode,Object.keys(c.modes).map(k=>[k,k==="fixed"?"Fixed at 128":"Adaptive, up to 128"]),"feedback");
+  options(stage,Object.entries(c.parts).map(([k,[i]])=>[k,names[k]+" · "+fmt(c.loads[i]/1000)+"k/s"]),"overload");
+  seek.max=c.loads.length-1;
+  focusStage();
+  setMode();
+}
+function focusStage(){
+  const [a,b]=current().parts[stage.value];
+  seek.value=Math.floor((a+b)/2);
+}
+function setMode(){
+  const peers=Object.keys(clients()).filter(k=>k!==primary());
+  el("policyColumn").textContent=serverStudy()?"Server":"Client";
+  el("comparisonLabel").textContent=serverStudy()?"Compare server with":"Compare "+(primary()==="auto"?"32":"16")+"-slot adaptive with";
+  options(compare,peers.length?peers.map(k=>[k,labels[k]]):[["","Adaptive only"]],"refill");
+  draw(); table();
+}
+let shape;
+function draw(){
+  const c=current(), rows=clients(), m=Number(metric.value), n=c.loads.length;
+  const mobile=window.innerWidth<=750,w=mobile?500:1000,h=mobile?278:270;
+  const left=mobile?60:66,top=12,right=w-18,bottom=h-36,dx=(right-left)/n;
+  const lines=[{name:labels[primary()],color:"#006b62",data:rows[primary()].series.map(a=>a[m])}];
+  if(compare.value)lines.push({name:labels[compare.value],color:"#5954af",data:rows[compare.value].series.map(a=>a[m])});
+  if(m===0)lines.push({name:"Scheduled",color:"#9c4a13",data:c.loads,dash:true});
+  const rate=c.loads.every(v=>v===c.loads[0])?c.loads[0]:null;
+  const goal=m===0&&rate===200000?175000:m===0&&workload.value==="tight"?95000:m===1&&rate===60000?400:null;
+  if(goal)lines.push({name:"Target",color:"#4f6670",data:Array(n).fill(goal),dash:true});
+  const observed=Math.max(1,...lines.flatMap(l=>l.data));
+  const max=m===0?Math.max(...c.loads):m===1?Math.min(c.deadline,Math.ceil(observed/200)*200):m>=5?Math.ceil(observed/5)*5:Math.ceil(observed/4)*4;
+  const lowest=Math.min(...lines.flatMap(l=>l.data).filter(v=>v!=null));
+  const min=m===0&&rate===200000?(lowest>=150000?150000:lowest>=100000?100000:0):0;
+  el("axis").textContent=min?"The vertical axis starts at "+fmt(min)+" GETs/s.":"";
+  const y=v=>bottom-(bottom-top)*(v-min)/(max-min);
+  el("chartTitle").textContent=m===0?"Throughput over time":m===1?"Latency over time":m>=5?"Losses over time":"Limits over time";
+  el("legend").innerHTML=lines.map(l=>'<span style="color:'+l.color+'" class="'+(l.dash?"dashed":"")+'">'+l.name+'</span>').join("");
+  let body="";
+  const [a,b]=c.parts[stage.value];
+  body+='<rect x="'+(left+a*dx)+'" y="'+top+'" width="'+(b-a)*dx+'" height="'+(bottom-top)+'" fill="#eff7f4"/>';
+  for(let j=0;j<=4;j++){
+    const v=min+j*(max-min)/4;
+    const label=m===0&&v!==0?fmt(v/1000,v%1000?1:0)+"k":fmt(v,v%1===0?0:2);
+    body+='<path stroke="#d9e2e3" d="M'+left+' '+y(v)+' H'+right+'"/><text x="'+(left-8)+'" y="'+(y(v)+5)+'" text-anchor="end">'+label+'</text>';
+    body+='<text x="'+(left+dx*n*j/4)+'" y="'+(h-9)+'" text-anchor="'+(j===0?"start":j===4?"end":"middle")+'">'+fmt(n*j/40,(n*j)%4?2:1)+' s</text>';
+  }
+  for(const l of [...lines].reverse()){
+    let d="",last=null;
+    l.data.forEach((v,i)=>{
+      if(v==null){last=null;return;}
+      const x=left+dx*i;
+      if(l.dash)d+=(last===null?"M"+x+" "+y(v):"V"+y(v))+"H"+(x+dx);
+      else d+=(last===null?"M":"L")+(x+dx/2)+" "+y(v);
+      last=v;
+    });
+    body+='<path d="'+d+'" fill="none" stroke="'+l.color+'" stroke-width="'+(l.dash?2:3)+'" stroke-linejoin="round" '+(l.dash?'stroke-dasharray="6 5"':'')+'/>';
+  }
+  body+='<line id="cursor" y1="'+top+'" y2="'+bottom+'" stroke="#22394c" stroke-dasharray="4 4" stroke-width="1.5"/>';
+  shape={w,left,dx,n,lines};
+  el("chart").innerHTML='<svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="'+metric.selectedOptions[0].text+' across the run">'+body+'</svg>';
+  inspect();
+}
+function inspect(){
+  const i=Number(seek.value),r=clients()[primary()].series[i];
+  const x=shape.left+shape.dx*(i+.5);
+  for(const k of ["x1","x2"])el("cursor").setAttribute(k,x);
+  el("time").textContent=fmt(i/10,1)+"–"+fmt((i+1)/10,1)+" s  ·  "+shape.lines.map(l=>l.name+" "+fmt(l.data[i],decimals())).join("  ·  ");
+  const fields=[["On-time GETs/s",fmt(r[0])],["Timely p99",fmt(r[1])+" µs"],["Live limit / stream",fmt(r[2],1)],["Group limit",fmt(r[3],1)],["Server limit",fmt(r[4],1)]];
+  el("readout").innerHTML=fields.map(([k,v])=>'<div>'+k+'<b>'+v+'</b></div>').join("");
+}
+function coverage(){
+  const data=clients(),light=current().loads[0]===60000;
+  el("coverage").hidden=!data[primary()].seconds;
+  const grids=el("grids");grids.replaceChildren();
+  if(el("coverage").hidden)return;
+  const target=light?"p99 at or below 400 µs":"at least 175,000 on-time GETs/s";
+  el("goal").textContent="Each block is one second after warmup. Solid teal met the target of "+target+". Outlined blocks missed it.";
+  for(const k of [primary(),compare.value].filter(Boolean)){
+    const panel=document.createElement("section"),header=document.createElement("h3"),detail=document.createElement("p");
+    const stats=data[k].stats.steady;
+    header.textContent=labels[k]+" · "+stats.seconds_met+" of "+stats.seconds+" s";
+    panel.append(header);grids.append(panel);
+    const show=v=>v==null?"No timely replies":light?"p99 "+fmt(v,1)+" µs":fmt(v)+" GETs/s";
+    let worst=null;
+    for(const [rep,values] of Object.entries(data[k].seconds)){
+      const row=document.createElement("div"),strip=document.createElement("div");
+      const title=document.createElement("span"),count=document.createElement("strong");
+      row.className="run";strip.className="strip";title.textContent="Run "+rep;
+      row.append(title,strip,count);panel.append(row);
+      let met=0;
+      values.forEach((value,i)=>{
+        const ok=value!=null&&(light?value<=400:value>=175000);
+        const block=document.createElement("i");
+        if(ok)met++;else block.className="miss";
+        const caption="Run "+rep+" · second "+(i+1)+" · "+show(value);
+        block.onpointerenter=()=>{detail.textContent=caption};
+        block.setAttribute("role","img");block.setAttribute("aria-label",caption);
+        strip.append(block);
+        if(worst===null||value===null||(worst.value!==null&&(light?value>worst.value:value<worst.value))){
+          worst={value,caption};
+        }
+      });
+      count.textContent=met+"/"+values.length;
+    }
+    panel.append(detail);
+    panel.onpointerleave=()=>{detail.textContent="Worst · "+worst.caption};
+    panel.onpointerleave();
+  }
+}
+function table(){
+  const c=current(), rows=clients(), key=stage.value, [a,b]=c.parts[key];
+  const r=rows[primary()].stats[key], selected=rows[compare.value]?.stats[key];
+  el("interval").textContent="Shaded interval from "+fmt(a/10,1)+" to "+fmt(b/10,1)+" s. "+fmt(c.deadline)+" µs deadline. Medians across "+r.repeats+" runs.";
+  const target=el("results");target.replaceChildren();
+  for(const k of [primary(),...Object.keys(labels).filter(k=>k!==primary())]){
+    if(!rows[k])continue;
+    const v=rows[k].stats[key],tr=target.insertRow(),th=document.createElement("th");
+    th.scope="row";tr.append(th);
+    if(k===primary()){tr.className="active";th.textContent=labels[k];}
+    else if(compare.disabled)th.textContent=labels[k];
+    else{
+      const btn=document.createElement("button");btn.textContent=labels[k];btn.setAttribute("aria-pressed",String(k===compare.value));
+      btn.onclick=()=>{compare.value=k;draw();table()};th.append(btn);
+    }
+    for(const value of [fmt(v.goodput),fmt(v.p99_us),fmt(v.limited_pct,2),fmt(v.timeout_pct,2),fmt(v.gets_per_write,2)])tr.insertCell().textContent=value;
+  }
+  el("method").textContent=(compare.options.length>1?"Select a client in the table to compare it with the highlighted row. ":"")+"Each run uses its worst measured phase p99 among verified, on-time replies. Skips and timeouts are shares of scheduled starts. Timeouts include late, expired and unanswered GETs. GETs per write covers the whole run.";
+  let left="The adaptive client capped at "+(primary()==="auto"?32:16)+" live slots delivered "+fmt(r.low)+(fmt(r.low)===fmt(r.high)?"":"–"+fmt(r.high))+" on-time GETs/s across runs.";
+  if(selected){
+    const delta=r.goodput-selected.goodput;
+    left+=Math.abs(delta)<.5?" Its median matched "+labels[compare.value]+" to the nearest GET/s.":" Its median was "+fmt(Math.abs(delta))+" GETs/s "+(delta>0?"above":"below")+" "+labels[compare.value]+".";
+  }
+  let right="The client’s live limit averaged "+fmt(r.client_limit,1)+" per stream and its group limit averaged "+fmt(r.group_limit,1)+". The server limit averaged "+fmt(r.mean_limit,1)+".";
+  if(r.seconds){
+    const goal=c.loads[a]===60000?"timely p99 at or below 400 µs":"at least 175,000 on-time GETs/s";
+    right="The client reached "+goal+" in "+r.seconds_met+" of "+r.seconds+" measured seconds. "+r.runs_met+" of "+r.repeats+" runs met the target overall.";
+    if(selected)right+=" The comparison reached the target in "+selected.seconds_met+" of "+selected.seconds+" seconds.";
+  }else if(key==="overload"){
+    right="Recovery was confirmed within one second in "+r.recoveries+" of "+r.repeats+" adaptive trials."+(r.recoveries?" Median confirmation took "+fmt(r.recovery_ms)+" ms.":"");
+  }
+  el("findings").innerHTML="<p>"+left+"</p><p>"+right+"</p>";
+  coverage();
+}
+el("chart").onpointermove=e=>{
+  const rect=el("chart").querySelector("svg").getBoundingClientRect();
+  seek.value=Math.max(0,Math.min(shape.n-1,Math.floor(((e.clientX-rect.left)*shape.w/rect.width-shape.left)/shape.dx)));
+  inspect();
+};
+seek.oninput=inspect;
+workload.onchange=setWorkload;
+mode.onchange=setMode;
+metric.onchange=draw;
+compare.onchange=()=>{draw();table();};
+stage.onchange=()=>{focusStage();draw();table();};
+window.onresize=draw;
+const preset=location.hash.slice(1);
+options(workload,Object.entries(cases).map(([k,c])=>[k,c.title]),Object.hasOwn(cases,preset)?preset:cases.cap200?"cap200":"steps");
+setWorkload();
+</script>
+</html>

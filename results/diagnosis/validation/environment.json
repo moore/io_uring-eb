@@ -1,0 +1,176 @@
+{
+  "utc": "2026-12-26T22:57:33.457770+00:00",
+  "kernel": "7.0.0-44-generic",
+  "clocksource": "hpet",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "filesystem": "ext4",
+  "cpus": [
+    4,
+    8,
+    10,
+    12,
+    14
+  ],
+  "uid": 1000,
+  "repeats": 3,
+  "suite": "validation",
+  "connections": 8,
+  "miss_every": 20,
+  "sample_ms": 100,
+  "tests": [
+    {
+      "case": {
+        "suite": "hot",
+        "name": "live1",
+        "loads": [
+          300000,
+          300000,
+          300000,
+          300000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        "splice",
+        "buffer-policy",
+        "batch-no-probe-policy",
+        "redis",
+        "lmdb"
+      ],
+      "limit": 1
+    },
+    {
+      "case": {
+        "suite": "hot",
+        "name": "live4",
+        "loads": [
+          300000,
+          300000,
+          300000,
+          300000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        "splice",
+        "buffer-policy",
+        "batch-no-probe-policy",
+        "redis",
+        "lmdb"
+      ],
+      "limit": 4
+    },
+    {
+      "case": {
+        "suite": "rate",
+        "name": "uncapped",
+        "loads": [
+          20000,
+          20000,
+          60000,
+          100000
+        ],
+        "cap": 4,
+        "ms": 1000,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        "splice",
+        "buffer-policy",
+        "batch-no-probe-policy",
+        "redis",
+        "lmdb"
+      ],
+      "limit": 0
+    },
+    {
+      "case": {
+        "suite": "storage",
+        "name": "cold",
+        "loads": [
+          5000,
+          15000,
+          30000,
+          60000,
+          60000,
+          5000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 131072,
+        "hot": 0,
+        "warm": 0,
+        "linked": false
+      },
+      "modes": [
+        "splice",
+        "buffer",
+        "batch-no-probe-policy",
+        "lmdb"
+      ],
+      "limit": 4
+    },
+    {
+      "case": {
+        "suite": "storage",
+        "name": "resident",
+        "loads": [
+          5000,
+          15000,
+          30000,
+          60000,
+          60000,
+          5000
+        ],
+        "cap": 4,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 131072,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        "splice",
+        "buffer",
+        "batch-no-probe-policy",
+        "lmdb"
+      ],
+      "limit": 4
+    }
+  ],
+  "arguments": {
+    "batch-no-probe-policy": "--transfer buffer --write-mode direct --writes batch --no-pipe-probe --clock policy",
+    "buffer": "--transfer buffer",
+    "buffer-policy": "--transfer buffer --clock policy",
+    "lmdb": "",
+    "redis": "",
+    "splice": ""
+  },
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "binary_sha256": "685f3264905d3b93ba16d728d00644f375aeaf50289fe4bc999e3cefb756cd44",
+  "redis": "Redis server v=8.0.5 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=d47fc40702b1fad8",
+  "redis_sha256": "0f3f5d696b7dabd9af484c2d8844dbb0c9bc7722ddf794f63b911a9795509293"
+}

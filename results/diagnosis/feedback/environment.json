@@ -1,0 +1,102 @@
+{
+  "utc": "2026-12-27T00:10:23.077867+00:00",
+  "kernel": "7.0.0-44-generic",
+  "clocksource": "hpet",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "filesystem": "ext4",
+  "cpus": [
+    4,
+    8,
+    10,
+    12,
+    14
+  ],
+  "uid": 1000,
+  "repeats": 5,
+  "suite": "feedback",
+  "connections": 8,
+  "miss_every": 20,
+  "sample_ms": 100,
+  "tests": [
+    {
+      "case": {
+        "suite": "feedback",
+        "name": "step",
+        "loads": [
+          20000,
+          20000,
+          60000,
+          100000,
+          150000,
+          150000,
+          20000,
+          20000
+        ],
+        "cap": 16,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        "splice-policy",
+        "batch-no-probe-policy",
+        "fixed96-receive",
+        "feedback-policy",
+        "feedback-receive",
+        "feedback-fair",
+        "redis",
+        "lmdb"
+      ],
+      "limit": 0
+    },
+    {
+      "case": {
+        "suite": "feedback",
+        "name": "live4",
+        "loads": [
+          300000,
+          300000,
+          300000,
+          300000
+        ],
+        "cap": 16,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      "modes": [
+        "splice-policy",
+        "batch-no-probe-policy",
+        "fixed96-receive",
+        "feedback-policy",
+        "feedback-receive",
+        "feedback-fair",
+        "redis",
+        "lmdb"
+      ],
+      "limit": 4
+    }
+  ],
+  "arguments": {
+    "batch-no-probe-policy": "--transfer buffer --write-mode direct --writes batch --no-pipe-probe --clock policy",
+    "feedback-fair": "--transfer buffer --write-mode direct --writes batch --no-pipe-probe --max-outstanding 128 --target-us 700 --clock receive --fair-share",
+    "feedback-policy": "--transfer buffer --write-mode direct --writes batch --no-pipe-probe --max-outstanding 128 --target-us 700 --clock policy",
+    "feedback-receive": "--transfer buffer --write-mode direct --writes batch --no-pipe-probe --max-outstanding 128 --target-us 700 --clock receive",
+    "fixed96-receive": "--transfer buffer --write-mode direct --writes batch --no-pipe-probe --max-outstanding 96 --clock receive",
+    "lmdb": "",
+    "redis": "",
+    "splice-policy": " --clock policy"
+  },
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "binary_sha256": "ac2ffff0c64e5b1e19bed3b3bd72beecc2441bc8f6c07c8076ab194b21b4e31c",
+  "redis": "Redis server v=8.0.5 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=d47fc40702b1fad8",
+  "redis_sha256": "0f3f5d696b7dabd9af484c2d8844dbb0c9bc7722ddf794f63b911a9795509293"
+}

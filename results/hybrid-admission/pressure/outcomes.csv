@@ -1,0 +1,3 @@
+case,policy,interval,server,repeats,offered,on_time,skipped,unsent,late,unanswered_sent,rejections
+rate300,auto16,steady,hybrid-audit,4,7200000,4487821,2600520,0,4487,107172,0
+rate450,auto16,steady,hybrid-audit,4,10800000,4523124,6139032,0,12015,125829,0

@@ -1,0 +1,209 @@
+{
+  "utc": "2026-12-27T18:37:15.849611+00:00",
+  "suite": "retire-response",
+  "tests": {
+    "cases": [
+      {
+        "suite": "server-batch",
+        "name": "rate450",
+        "loads": [
+          450000,
+          450000,
+          450000,
+          450000,
+          450000,
+          450000
+        ],
+        "cap": 16,
+        "ms": 1000,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      {
+        "suite": "server-batch",
+        "name": "target125",
+        "loads": [
+          450000,
+          450000,
+          450000,
+          450000,
+          450000,
+          450000
+        ],
+        "cap": 16,
+        "ms": 1000,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      },
+      {
+        "suite": "server-batch",
+        "name": "burst",
+        "loads": [
+          20000,
+          20000,
+          450000,
+          450000,
+          20000,
+          20000
+        ],
+        "cap": 16,
+        "ms": 500,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      }
+    ],
+    "variants": [
+      "retire",
+      "retire-midpoint"
+    ],
+    "clients": {
+      "auto16": [
+        "--max-live",
+        "16",
+        "--max-live-total",
+        "256",
+        "--backlog",
+        "16",
+        "--batch-size",
+        "16",
+        "--batch-wait-us",
+        "1000",
+        "--adaptive-client",
+        "--client-trace"
+      ]
+    },
+    "generators": 4,
+    "control_period_ns": 20000000,
+    "transfer": [
+      "--transfer",
+      "buffer",
+      "--write-mode",
+      "direct",
+      "--writes",
+      "batch",
+      "--no-pipe-probe"
+    ],
+    "servers": {
+      "rate450": {
+        "retire": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "700",
+          "--initial-limit",
+          "32",
+          "--control-trace"
+        ],
+        "retire-midpoint": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "700",
+          "--initial-limit",
+          "32",
+          "--control-trace",
+          "--retire-midpoint"
+        ]
+      },
+      "target125": {
+        "retire": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "125",
+          "--initial-limit",
+          "32",
+          "--control-trace"
+        ],
+        "retire-midpoint": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "125",
+          "--initial-limit",
+          "32",
+          "--control-trace",
+          "--retire-midpoint"
+        ]
+      },
+      "burst": {
+        "retire": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "700",
+          "--initial-limit",
+          "32",
+          "--control-trace"
+        ],
+        "retire-midpoint": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "retire",
+          "--max-outstanding",
+          "128",
+          "--target-us",
+          "700",
+          "--initial-limit",
+          "32",
+          "--control-trace",
+          "--retire-midpoint"
+        ]
+      }
+    }
+  },
+  "backends": [
+    "uring"
+  ],
+  "repeats": 6,
+  "seed": 8700,
+  "connections": 8,
+  "cpus": [
+    4,
+    8,
+    10,
+    12,
+    14
+  ],
+  "miss_every": 20,
+  "sample_ms": 100,
+  "kernel": "7.0.0-44-generic",
+  "uid": 1000,
+  "binary_sha256": "3838856b51009f7782bc7c1b6f407b40321f3e0e6261baeecf4426b2f9caae25",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "clocksource": "hpet"
+}

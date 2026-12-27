@@ -1,0 +1,147 @@
+{
+  "utc": "2026-12-27T08:25:20.344174+00:00",
+  "suite": "width",
+  "tests": {
+    "cases": [
+      {
+        "suite": "server-batch",
+        "name": "rate450",
+        "loads": [
+          450000,
+          450000,
+          450000,
+          450000,
+          450000,
+          450000
+        ],
+        "cap": 16,
+        "ms": 1000,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      }
+    ],
+    "variants": [
+      "width1",
+      "width2",
+      "width4",
+      "width8",
+      "width16"
+    ],
+    "clients": {
+      "auto16": [
+        "--max-live",
+        "16",
+        "--max-live-total",
+        "256",
+        "--backlog",
+        "16",
+        "--batch-size",
+        "16",
+        "--batch-wait-us",
+        "1000",
+        "--adaptive-client",
+        "--client-trace"
+      ]
+    },
+    "generators": 4,
+    "control_period_ns": 20000000,
+    "transfer": [
+      "--transfer",
+      "buffer",
+      "--write-mode",
+      "direct",
+      "--writes",
+      "batch",
+      "--no-pipe-probe"
+    ],
+    "servers": {
+      "rate450": {
+        "width1": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "receive",
+          "--max-outstanding",
+          "128",
+          "--server-batch",
+          "full",
+          "--server-batch-size",
+          "1"
+        ],
+        "width2": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "receive",
+          "--max-outstanding",
+          "128",
+          "--server-batch",
+          "full",
+          "--server-batch-size",
+          "2"
+        ],
+        "width4": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "receive",
+          "--max-outstanding",
+          "128",
+          "--server-batch",
+          "full",
+          "--server-batch-size",
+          "4"
+        ],
+        "width8": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "receive",
+          "--max-outstanding",
+          "128",
+          "--server-batch",
+          "full",
+          "--server-batch-size",
+          "8"
+        ],
+        "width16": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "receive",
+          "--max-outstanding",
+          "128",
+          "--server-batch",
+          "full",
+          "--server-batch-size",
+          "16"
+        ]
+      }
+    }
+  },
+  "backends": [
+    "uring"
+  ],
+  "repeats": 5,
+  "seed": 4400,
+  "connections": 8,
+  "cpus": [
+    4,
+    8,
+    10,
+    12,
+    14
+  ],
+  "miss_every": 20,
+  "sample_ms": 100,
+  "kernel": "7.0.0-44-generic",
+  "uid": 1000,
+  "binary_sha256": "22d7d5830d9599c0874ee6218581187e1e209e659ce631f008021bffb247c981",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "clocksource": "hpet"
+}

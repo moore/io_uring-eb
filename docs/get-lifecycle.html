@@ -1,0 +1,791 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Following a GET · Read-only io_uring server</title>
+<style>
+:root {
+  color-scheme:light dark;
+  --bg:#f1f5f5; --panel:#fff; --ink:#142f39; --muted:#465f6a;
+  --line:#d4dfe1; --soft:#f3f7f8; --brand:#00695e; --active:#e0f3ed;
+  --press:#00594f; --contrast:white; --id:#5149a0; --focus:#b55912;
+  font:16px/1.52 system-ui,sans-serif; color:var(--ink); background:var(--bg)
+}
+@media (prefers-color-scheme:dark) {
+  :root {
+    --bg:#101c22; --panel:#172930; --ink:#e6f3f5; --muted:#b4cbd2;
+    --line:#37515b; --soft:#203740; --brand:#82dccc; --active:#203f3f;
+    --press:#82dccc; --contrast:#102126; --id:#c3bcff; --focus:#ffb569
+  }
+}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:1100px;padding:32px;font-variant-numeric:tabular-nums}
+h1,h2,p,ol{margin:0}
+h1{font-size:clamp(1.9rem,4vw,2.8rem);line-height:1.14;letter-spacing:-.04em;margin:5px 0}
+h2{font-size:clamp(1.2rem,2vw,1.45rem);line-height:1.3;letter-spacing:-.025em;margin:4px 0 8px}
+.kicker,label{display:block;font-size:.75rem;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--brand)}
+a{color:var(--brand);text-underline-offset:3px}
+header,.toolbar,.pager,.pairs{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.toolbar{justify-content:space-between}
+header p:last-child,footer,.note{color:var(--muted)}
+header p:last-child{font-size:.95rem}
+header>div:last-child{max-width:100%}
+button,select{font:inherit;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;
+  padding:9px 13px;cursor:pointer;font-size:.9rem;font-weight:600;min-height:42px;max-width:100%}
+select{margin-top:4px;width:100%;border-color:var(--muted)}
+button:disabled{opacity:.55;cursor:default}
+button:focus-visible,select:focus-visible,a:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+button:hover:enabled{border-color:var(--brand)}
+#next{background:var(--press);color:var(--contrast);border-color:var(--press);min-width:94px}
+main{display:grid;grid-template-columns:minmax(258px,31%) minmax(0,1fr);margin:22px 0 15px;align-items:start;
+  background:var(--panel);border:1px solid var(--line);border-radius:15px;overflow:hidden}
+nav{border-right:1px solid var(--line);align-self:stretch;padding:20px 12px;background:var(--soft)}
+nav>.kicker{margin:0 12px 12px}
+nav ol{list-style:none;padding:0;display:grid;gap:2px}
+nav li{position:relative}
+nav li:not(:last-child)::after{content:"";width:1px;height:18px;background:var(--line);position:absolute;top:calc(50% + 13px);left:22px}
+nav li button{display:flex;align-items:center;gap:10px;background:transparent;border:1px solid transparent;
+  width:100%;text-align:left;font-weight:500;padding:6px 9px;line-height:1.3}
+nav li span{display:grid;place-items:center;flex:none;width:25px;height:25px;background:var(--panel);
+  border:1px solid var(--line);font-size:.77rem;border-radius:50%;color:var(--muted)}
+nav li button[aria-current=step]{background:var(--active);border-color:var(--brand);color:var(--brand);font-weight:700}
+nav li button[aria-current=step] span{background:var(--press);border-color:var(--press);color:var(--contrast)}
+section{padding:22px 26px;min-width:0}
+.toolbar{margin-bottom:18px}
+.pager{gap:6px}
+#position{font-size:.86rem;font-weight:600;color:var(--muted)}
+.mobile{display:none}
+#explain{min-height:8.7rem}
+#explain p{font-size:.96rem;max-width:70ch}
+#owner{font-size:.72rem}
+table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:.91rem}
+th,td{border-bottom:1px solid var(--line);padding:8px 10px;text-align:left;overflow-wrap:anywhere}
+thead th{font-weight:700;background:var(--soft)}
+th:first-child{width:36%}
+tbody th{color:var(--muted);font-weight:500}
+th:nth-child(2),td:nth-child(2){color:var(--brand)}
+th:nth-child(3),td:nth-child(3){color:var(--id)}
+td{font-weight:630}
+td.empty{color:var(--muted);font-weight:400}
+#charge{margin-top:14px;font-size:.88rem}
+.note{border-left:3px solid var(--line);padding:0 0 0 12px;margin-top:14px;font-size:.87rem}
+footer{font-size:.86rem;line-height:1.55}
+footer .pairs{margin:10px 0;gap:5px 18px}
+[hidden]{display:none!important}
+@media(max-width:850px) {
+  body{padding:18px}main{grid-template-columns:240px minmax(0,1fr)}section{padding:17px}
+  nav{padding:18px 8px}nav li button{font-size:.84rem;gap:7px}
+  th,td{padding:7px;font-size:.85rem}#explain{min-height:10rem}
+}
+@media(max-width:715px) {
+  body{padding:17px 12px 28px}header>div:last-child{width:100%}
+  main{display:block;margin:14px 0 12px}nav{display:none}.mobile{display:block;margin-bottom:16px}
+  section{padding:14px}.toolbar{margin-bottom:12px;gap:8px}#explain{min-height:0;margin-bottom:15px}
+  select{font-size:1rem;padding-inline:8px}button{min-height:44px}
+  #position{font-size:.8rem}.pager button{padding:8px 12px;font-size:.85rem}
+  th,td{padding:8px 5px;font-size:.82rem}#charge{font-size:.82rem}
+}
+@media(max-width:390px) {
+  section{padding:12px}body{padding-inline:8px}
+  th,td{padding:7px 3px;font-size:.775rem}select{font-size:.9rem}
+  .pager button{padding:6px 9px}#next{min-width:76px}#explain p{font-size:.91rem}
+}
+/* The default view works with scripting disabled or stripped by a preview. */
+#readAll{margin-bottom:14px;color:var(--brand);font-weight:600;text-align:left}
+#readAll::before{content:"▸ ";white-space:pre}
+#readAll[aria-expanded=true]::before{content:"▾ "}
+#guide{margin:22px 0 15px}
+#readAll:not([hidden])+#guide{margin-top:0}
+#guide .observed,#guide details{border-radius:12px;background:var(--panel);border:1px solid var(--line)}
+#guide .observed{padding:18px 22px;margin-bottom:20px}
+#guide .observed p{margin-top:8px}
+#guide table{margin-top:12px}
+#guide th:first-child{width:31%}
+#guide tr>:nth-child(2){color:var(--id)}
+#guide tr>:nth-child(3){color:var(--brand)}
+#guide details{margin:9px 0;padding:0 20px}
+#guide summary{font-weight:650;font-size:1.06rem;color:var(--brand);padding:13px 0;cursor:pointer}
+#guide summary:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+#guide details>p{color:var(--muted);margin-bottom:8px}
+#guide ol{padding-left:2em}
+#guide li{border-top:1px solid var(--line);padding:15px 0 17px 6px}
+#guide li::marker{font-weight:700;color:var(--brand);font-size:.9rem}
+#guide h3{margin:2px 0 4px;font-size:1.06rem;line-height:1.35}
+#guide li p{max-width:78ch;font-size:.95rem}
+#guide data{display:inline-block;margin:7px 18px 0 0;color:var(--brand);font-weight:600;font-size:.84rem}
+#guide data+data{color:var(--id)}
+#guide .intro{font-size:.9rem;margin-bottom:10px;color:var(--muted)}
+@media(max-width:715px){
+  #guide{margin:14px 0}
+  #guide .observed{padding:12px}
+  #guide details{padding:0 12px}
+  #guide ol{padding-left:1.45em}
+  #guide table{font-size:.82rem}
+  #guide li{padding-left:1px}
+  #guide data{display:block;margin-right:0}
+}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <p class="kicker">Read-only GETs · io_uring</p>
+    <h1>When does a GET finish?</h1>
+    <p>Follow the client, the server queue and the file read on one TCP stream.</p>
+  </div>
+  <div id="switcher" hidden><label for="example">Example</label><select id="example"></select></div>
+</header>
+<main id="viewer" hidden>
+  <nav aria-label="Jump to a step">
+    <p class="kicker">Sequence of events</p>
+    <ol id="steps"></ol>
+  </nav>
+  <section aria-label="State after this step">
+    <div class="toolbar">
+      <span id="position"></span>
+      <div class="pager">
+        <button id="prev" type="button">Previous</button>
+        <button id="next" type="button">Next</button>
+      </div>
+    </div>
+    <div class="mobile"><label for="jump">Jump to a step</label><select id="jump"></select></div>
+    <div id="explain" aria-live="polite" aria-atomic="true">
+      <div class="kicker" id="owner"></div>
+      <h2 id="heading"></h2>
+      <p id="description"></p>
+    </div>
+    <table aria-label="Resource ownership for the GETs in this example">
+      <thead><tr><th scope="col">After this step</th><th scope="col">GET 12</th><th id="other" scope="col">GET 20</th></tr></thead>
+      <tbody id="ledger"></tbody>
+    </table>
+    <p id="charge"></p>
+    <p class="note" id="point"></p>
+  </section>
+</main>
+<button id="readAll" type="button" aria-expanded="false" aria-controls="guide" hidden>Observed replies and all nine walkthroughs</button>
+<!-- These steps are both the readable document and the data source for the viewer.
+     Each data value names the client state and optional server state for one GET. -->
+<article id="guide" aria-label="GET walkthroughs">
+  <div class="observed">
+    <p class="kicker">Observed exchange</p>
+    <h2>The second GET finished first</h2>
+    <p>One 52-byte write carried two GETs. The server enqueued and dequeued both. Only GET 12 needed a file read, so the server could answer GET 20 first.</p>
+    <table aria-label="Observed replies in arrival order">
+      <thead><tr><th scope="col">Reply order</th><th scope="col">First</th><th scope="col">Second</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Request</th><td>GET 20</td><td>GET 12</td></tr>
+        <tr><th scope="row">Key</th><td>4096</td><td>783</td></tr>
+        <tr><th scope="row">Outcome</th><td>Miss</td><td>Hit</td></tr>
+        <tr><th scope="row">Body</th><td>0 bytes</td><td>4,096 bytes</td></tr>
+        <tr><th scope="row">Full reply</th><td>13 bytes</td><td>4,109 bytes</td></tr>
+      </tbody>
+    </table>
+    <p>The two replies reserved 4,122 bytes at the peak. The same connection carried both.</p>
+  </div>
+  <h2>Follow the requests</h2>
+  <p class="intro">Expand an example to follow each handoff. Each step shows the client state, server work and reply bytes still reserved. The steps illustrate possible execution orders.</p>
+  <details id="pair" open data-start="5">
+    <summary>A miss overtakes a hit</summary>
+    <p>A miss needs only a header. The two frames share a connection and can finish in either order.</p>
+    <ol>
+      <li data-label="Open connection">
+        <span class="kicker">TCP</span>
+        <h3>Open a reusable TCP stream</h3>
+        <p>The client connects and the reactor accepts the stream. Both sides keep their own input buffers and output progress. No GET is outstanding yet.</p>
+        <data value="none">GET 12 · Idle · 0 B</data>
+        <data value="none">GET 20 · Idle · 0 B</data>
+      </li>
+      <li data-label="Collect two GETs">
+        <span class="kicker">Client</span>
+        <h3>Two IDs share one outgoing batch</h3>
+        <p>ID 12 asks for key 783. ID 20 asks for absent key 4096. Each has its own budget. The benchmark can collect them in one stream’s FIFO.</p>
+        <data value="waiting">GET 12 · Client FIFO · 0 B</data>
+        <data value="waiting">GET 20 · Client FIFO · 0 B</data>
+      </li>
+      <li data-label="Write 52 bytes">
+        <span class="kicker">Client → TCP</span>
+        <h3>Send two independent requests</h3>
+        <p>One socket write starts two complete 26-byte frames. Each now consumes one live slot. TCP may split or combine the bytes on receipt.</p>
+        <data value="live">GET 12 · Live · 0 B</data>
+        <data value="live">GET 20 · Live · 0 B</data>
+      </li>
+      <li data-label="Enqueue both">
+        <span class="kicker">Server</span>
+        <h3>Parse and admit each frame</h3>
+        <p>In this example both frames arrive together and pass their individual admission checks. The shared server FIFO holds 12 first, then 20.</p>
+        <data value="live fifo">GET 12 · Live · Server FIFO · 0 B</data>
+        <data value="live fifo">GET 20 · Live · Server FIFO · 0 B</data>
+      </li>
+      <li data-label="Dequeue 12">
+        <span class="kicker">Server</span>
+        <h3>Prepare the hit’s file read</h3>
+        <p>The server pops 12 and finds key 783 at byte offset 3,207,168. It reserves 4,109 bytes and prepares a read. GET 20 is still queued.</p>
+        <data value="live prepared">GET 12 · Live · Read prepared · 4,109 B</data>
+        <data value="live fifo">GET 20 · Live · Server FIFO · 0 B</data>
+      </li>
+      <li data-label="Dequeue 20">
+        <span class="kicker">Server</span>
+        <h3>The second GET is ready first</h3>
+        <p>The index has no entry for key 4096. GET 20 can send a 13-byte miss while GET 12 still needs its file read. Both hold jobs, but only one holds a read slot.</p>
+        <data value="live prepared">GET 12 · Live · Read prepared · 4,109 B</data>
+        <data value="live miss">GET 20 · Live · Reply ready · 13 B</data>
+      </li>
+      <li data-label="Send miss 20">
+        <span class="kicker">Server → TCP</span>
+        <h3>Send the ready header</h3>
+        <p>The writer checks the deadline and sends the miss. The direct send posts a local completion. The job keeps its reservation until that completion is processed.</p>
+        <data value="live prepared">GET 12 · Live · Read prepared · 4,109 B</data>
+        <data value="live missSent">GET 20 · Live · Sent · 13 B</data>
+      </li>
+      <li data-label="Submit read 12">
+        <span class="kicker">Server → io_uring</span>
+        <h3>Flush the prepared read</h3>
+        <p>In this turn the reactor wrote a ready reply before flushing its pending file reads. The two independent operations can overlap in transit.</p>
+        <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
+        <data value="live missSent">GET 20 · Live · Sent · 13 B</data>
+      </li>
+      <li data-label="Retire miss 20">
+        <span class="kicker">Server</span>
+        <h3>Release the miss job</h3>
+        <p>The reactor processes the local send result and releases 13 bytes and one job. A successful send does not tell the server whether the client has read it.</p>
+        <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
+        <data value="live retired">GET 20 · Live · Retired · 0 B</data>
+      </li>
+      <li data-label="Verify miss 20">
+        <span class="kicker">Client</span>
+        <h3>Count the first result</h3>
+        <p>The client parses ID 20 and verifies the miss before its deadline. It frees that live slot while ID 12 remains outstanding.</p>
+        <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
+        <data value="miss retired">GET 20 · Verified miss · Retired · 0 B</data>
+      </li>
+      <li data-label="Reap read 12">
+        <span class="kicker">io_uring → Server</span>
+        <h3>The value becomes ready</h3>
+        <p>The kernel reports 4,096 bytes. The reactor releases the read slot and queues the reply for writing. The job still owns its response bytes.</p>
+        <data value="live ready">GET 12 · Live · Reply ready · 4,109 B</data>
+        <data value="miss retired">GET 20 · Verified miss · Retired · 0 B</data>
+      </li>
+      <li data-label="Send hit 12">
+        <span class="kicker">Server → TCP</span>
+        <h3>Send the header and value</h3>
+        <p>The writer checks time and sends 13 bytes of header plus 4,096 bytes of value. This example has room for the whole frame.</p>
+        <data value="live sent">GET 12 · Live · Sent · 4,109 B</data>
+        <data value="miss retired">GET 20 · Verified miss · Retired · 0 B</data>
+      </li>
+      <li data-label="Retire hit 12">
+        <span class="kicker">Server</span>
+        <h3>Return the last server resources</h3>
+        <p>Processing the local completion retires the job, returns the pipe token and releases the writer and bytes. The client can still be waiting.</p>
+        <data value="live retired">GET 12 · Live · Retired · 0 B</data>
+        <data value="miss retired">GET 20 · Verified miss · Retired · 0 B</data>
+      </li>
+      <li data-label="Verify hit 12">
+        <span class="kicker">Client</span>
+        <h3>Count the second result</h3>
+        <p>The client identifies 12, checks the record bytes and credits an on-time hit. The same connection is available for more GETs.</p>
+        <data value="hit retired">GET 12 · Verified hit · Retired · 0 B</data>
+        <data value="miss retired">GET 20 · Verified miss · Retired · 0 B</data>
+      </li>
+    </ol>
+  </details>
+  <details id="clientFull">
+    <summary>Client queue full</summary>
+    <p>A local skip consumes no server capacity and still counts as an offered start.</p>
+    <ol>
+      <li data-label="Open connection">
+        <span class="kicker">TCP</span>
+        <h3>Open a reusable TCP stream</h3>
+        <p>The client connects and the reactor accepts the stream. Both sides keep their own input buffers and output progress. No GET is outstanding yet.</p>
+        <data value="none">GET 12 · Idle · 0 B</data>
+      </li>
+      <li data-label="Skip at capacity">
+        <span class="kicker">Client</span>
+        <h3>The GET never reaches TCP</h3>
+        <p>Older work occupies the stream’s waiting FIFO. The generator records a skipped start for 12. There is no request frame, server entry or reply to wait for.</p>
+        <data value="skip">GET 12 · Skipped · 0 B</data>
+      </li>
+    </ol>
+  </details>
+  <details id="unsent">
+    <summary>Expiry in the client FIFO</summary>
+    <p>An unsent expiry counts as a timeout. It is distinct from a skip at capacity.</p>
+    <ol>
+      <li data-label="Open connection">
+        <span class="kicker">TCP</span>
+        <h3>Open a reusable TCP stream</h3>
+        <p>The client connects and the reactor accepts the stream. Both sides keep their own input buffers and output progress. No GET is outstanding yet.</p>
+        <data value="none">GET 12 · Idle · 0 B</data>
+      </li>
+      <li data-label="Queue at client">
+        <span class="kicker">Client</span>
+        <h3>Start the deadline before sending</h3>
+        <p>The generator assigns ID 12 to a lookup of key 783. It can wait briefly in the stream’s unsent FIFO for a group or for capacity.</p>
+        <data value="waiting">GET 12 · Client FIFO · 0 B</data>
+      </li>
+      <li data-label="Expire unsent">
+        <span class="kicker">Client</span>
+        <h3>Remove the unsent GET</h3>
+        <p>The original deadline expires while other requests occupy the live slots. The client removes 12 from the FIFO. It never spent a live slot.</p>
+        <data value="expired">GET 12 · Unsent · 0 B</data>
+      </li>
+    </ol>
+  </details>
+  <details id="shed">
+    <summary>Server at capacity</summary>
+    <p>A parser can consume a complete request without admitting a GET. The client cannot infer a miss from silence.</p>
+    <ol>
+      <li data-label="Open connection">
+        <span class="kicker">TCP</span>
+        <h3>Open a reusable TCP stream</h3>
+        <p>The client connects and the reactor accepts the stream. Both sides keep their own input buffers and output progress. No GET is outstanding yet.</p>
+        <data value="none">GET 12 · Idle · 0 B</data>
+      </li>
+      <li data-label="Queue at client">
+        <span class="kicker">Client</span>
+        <h3>Start the deadline before sending</h3>
+        <p>The generator assigns ID 12 to a lookup of key 783. It can wait briefly in the stream’s unsent FIFO for a group or for capacity.</p>
+        <data value="waiting">GET 12 · Client FIFO · 0 B</data>
+      </li>
+      <li data-label="Send request">
+        <span class="kicker">Client → TCP</span>
+        <h3>Spend one live slot</h3>
+        <p>The client encodes the remaining budget in a 26-byte GET. The first byte written makes this attempt live. It can leave the local FIFO.</p>
+        <data value="live">GET 12 · Live · 0 B</data>
+      </li>
+      <li data-label="Drop before enqueue">
+        <span class="kicker">Server</span>
+        <h3>No room to admit the request</h3>
+        <p>Other GETs have filled the server limit. In the measured mode the reactor silently drops this frame. The client still holds a live slot.</p>
+        <data value="live dropped">GET 12 · Live · Dropped · 0 B</data>
+      </li>
+      <li data-label="Time out">
+        <span class="kicker">Client</span>
+        <h3>Release the waiting client</h3>
+        <p>The client reaches the original deadline without a reply. It releases its slot and keeps the ID for late-reply checks.</p>
+        <data value="timed dropped">GET 12 · Timed out · Dropped · 0 B</data>
+      </li>
+    </ol>
+  </details>
+  <details id="dispatch">
+    <summary>Too little time at dequeue</summary>
+    <p>Dequeue can mean discarding a request. A read is only possible if the time and resource checks succeed.</p>
+    <ol>
+      <li data-label="Open connection">
+        <span class="kicker">TCP</span>
+        <h3>Open a reusable TCP stream</h3>
+        <p>The client connects and the reactor accepts the stream. Both sides keep their own input buffers and output progress. No GET is outstanding yet.</p>
+        <data value="none">GET 12 · Idle · 0 B</data>
+      </li>
+      <li data-label="Queue at client">
+        <span class="kicker">Client</span>
+        <h3>Start the deadline before sending</h3>
+        <p>The generator assigns ID 12 to a lookup of key 783. It can wait briefly in the stream’s unsent FIFO for a group or for capacity.</p>
+        <data value="waiting">GET 12 · Client FIFO · 0 B</data>
+      </li>
+      <li data-label="Send request">
+        <span class="kicker">Client → TCP</span>
+        <h3>Spend one live slot</h3>
+        <p>The client encodes the remaining budget in a 26-byte GET. The first byte written makes this attempt live. It can leave the local FIFO.</p>
+        <data value="live">GET 12 · Live · 0 B</data>
+      </li>
+      <li data-label="Enqueue on server">
+        <span class="kicker">Server</span>
+        <h3>Admit the complete GET</h3>
+        <p>The request fits both the clock and capacity checks. The reactor puts it in the shared FIFO. It counts against the stream and server GET limits.</p>
+        <data value="live fifo">GET 12 · Live · Server FIFO · 0 B</data>
+      </li>
+      <li data-label="Wait for read depth">
+        <span class="kicker">Server</span>
+        <h3>The FIFO head must wait</h3>
+        <p>Other jobs occupy all read slots. The reactor leaves this feasible request at the head. It still holds an admission slot.</p>
+        <data value="live fifo">GET 12 · Live · Server FIFO · 0 B</data>
+      </li>
+      <li data-label="Drop at dispatch">
+        <span class="kicker">Server</span>
+        <h3>Too little time remains</h3>
+        <p>At the next check only 20 µs remain against a 30 µs service estimate. The server pops and drops 12 without a lookup or a read.</p>
+        <data value="live dropped">GET 12 · Live · Dropped · 0 B</data>
+      </li>
+      <li data-label="Time out">
+        <span class="kicker">Client</span>
+        <h3>No answer by the deadline</h3>
+        <p>A short interval later the client frees the live slot. It cannot see the server’s reason for dropping the request.</p>
+        <data value="timed dropped">GET 12 · Timed out · Dropped · 0 B</data>
+      </li>
+    </ol>
+  </details>
+  <details id="reject">
+    <summary>Explicit rejection</summary>
+    <p>A rejection frees the client’s live slot when received. It earns no goodput. It can itself expire before output.</p>
+    <ol>
+      <li data-label="Open connection">
+        <span class="kicker">TCP</span>
+        <h3>Open a reusable TCP stream</h3>
+        <p>The client connects and the reactor accepts the stream. Both sides keep their own input buffers and output progress. No GET is outstanding yet.</p>
+        <data value="none">GET 12 · Idle · 0 B</data>
+      </li>
+      <li data-label="Queue at client">
+        <span class="kicker">Client</span>
+        <h3>Start the deadline before sending</h3>
+        <p>The generator assigns ID 12 to a lookup of key 783. It can wait briefly in the stream’s unsent FIFO for a group or for capacity.</p>
+        <data value="waiting">GET 12 · Client FIFO · 0 B</data>
+      </li>
+      <li data-label="Send request">
+        <span class="kicker">Client → TCP</span>
+        <h3>Spend one live slot</h3>
+        <p>The client encodes the remaining budget in a 26-byte GET. The first byte written makes this attempt live. It can leave the local FIFO.</p>
+        <data value="live">GET 12 · Live · 0 B</data>
+      </li>
+      <li data-label="Reject as infeasible">
+        <span class="kicker">Server</span>
+        <h3>Reserve a rejection header</h3>
+        <p>Suppose the remaining duration is 34 µs. The server estimates 5 µs of waiting and 30 µs of service. With output room it can prepare a rejection without admitting a GET.</p>
+        <data value="live rejected">GET 12 · Live · Rejection ready · 13 B</data>
+      </li>
+      <li data-label="Send and retire">
+        <span class="kicker">Server → TCP</span>
+        <h3>Finish a 13-byte frame</h3>
+        <p>The writer starts the rejection while it still has time. The reactor processes the local completion and releases the rejection job.</p>
+        <data value="live retired">GET 12 · Live · Retired · 0 B</data>
+      </li>
+      <li data-label="Read rejection">
+        <span class="kicker">Client</span>
+        <h3>Record a refusal</h3>
+        <p>If the complete frame arrives in time, the client records REJECTED and releases the slot. The server never looked up this key.</p>
+        <data value="refused retired">GET 12 · Rejected · Retired · 0 B</data>
+      </li>
+    </ol>
+  </details>
+  <details id="timeout">
+    <summary>Timeout during a read</summary>
+    <p>The deadline bounds the caller’s wait. The server must wait for the kernel to release its reference to the buffer.</p>
+    <ol>
+      <li data-label="Open connection">
+        <span class="kicker">TCP</span>
+        <h3>Open a reusable TCP stream</h3>
+        <p>The client connects and the reactor accepts the stream. Both sides keep their own input buffers and output progress. No GET is outstanding yet.</p>
+        <data value="none">GET 12 · Idle · 0 B</data>
+      </li>
+      <li data-label="Queue at client">
+        <span class="kicker">Client</span>
+        <h3>Start the deadline before sending</h3>
+        <p>The generator assigns ID 12 to a lookup of key 783. It can wait briefly in the stream’s unsent FIFO for a group or for capacity.</p>
+        <data value="waiting">GET 12 · Client FIFO · 0 B</data>
+      </li>
+      <li data-label="Send request">
+        <span class="kicker">Client → TCP</span>
+        <h3>Spend one live slot</h3>
+        <p>The client encodes the remaining budget in a 26-byte GET. The first byte written makes this attempt live. It can leave the local FIFO.</p>
+        <data value="live">GET 12 · Live · 0 B</data>
+      </li>
+      <li data-label="Enqueue on server">
+        <span class="kicker">Server</span>
+        <h3>Admit the complete GET</h3>
+        <p>The request fits both the clock and capacity checks. The reactor puts it in the shared FIFO. It counts against the stream and server GET limits.</p>
+        <data value="live fifo">GET 12 · Live · Server FIFO · 0 B</data>
+      </li>
+      <li data-label="Dequeue and look up">
+        <span class="kicker">Server</span>
+        <h3>Turn a queued GET into an active job</h3>
+        <p>The server rechecks time, pops the head and finds a 4,096-byte value. It reserves a job, a pipe token and the entire reply. The read entry is prepared but has yet to reach the kernel.</p>
+        <data value="live prepared">GET 12 · Live · Read prepared · 4,109 B</data>
+      </li>
+      <li data-label="Submit read">
+        <span class="kicker">Server → io_uring</span>
+        <h3>Submit a positional file read</h3>
+        <p>The reactor flushes its submission queue. The kernel has access to the job’s stable buffer. Other streams and ready responses can still make progress.</p>
+        <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
+      </li>
+      <li data-label="Client times out">
+        <span class="kicker">Client</span>
+        <h3>The caller stops waiting first</h3>
+        <p>The client releases its live slot. No cancellation crosses the network. The server still owns a job, a read slot, a pipe token and reserved response bytes.</p>
+        <data value="timed reading">GET 12 · Timed out · Read submitted · 4,109 B</data>
+      </li>
+      <li data-label="Reap late read">
+        <span class="kicker">io_uring → Server</span>
+        <h3>The kernel finishes after expiry</h3>
+        <p>The server consumes the completion and releases read depth. The response is ready but no bytes have been committed to the stream.</p>
+        <data value="timed ready">GET 12 · Timed out · Reply ready · 4,109 B</data>
+      </li>
+      <li data-label="Suppress reply">
+        <span class="kicker">Server</span>
+        <h3>Drop before the first byte</h3>
+        <p>The writer checks fresh time, finds the local deadline has passed and retires the job silently. The client’s outcome stays unknown.</p>
+        <data value="timed dropped">GET 12 · Timed out · Dropped · 0 B</data>
+      </li>
+    </ol>
+  </details>
+  <details id="partial">
+    <summary>Timeout during a partial reply</summary>
+    <p>Once a frame begins the server must finish it or close the stream. A late reply can never free a second live slot.</p>
+    <ol>
+      <li data-label="Open connection">
+        <span class="kicker">TCP</span>
+        <h3>Open a reusable TCP stream</h3>
+        <p>The client connects and the reactor accepts the stream. Both sides keep their own input buffers and output progress. No GET is outstanding yet.</p>
+        <data value="none">GET 12 · Idle · 0 B</data>
+      </li>
+      <li data-label="Queue at client">
+        <span class="kicker">Client</span>
+        <h3>Start the deadline before sending</h3>
+        <p>The generator assigns ID 12 to a lookup of key 783. It can wait briefly in the stream’s unsent FIFO for a group or for capacity.</p>
+        <data value="waiting">GET 12 · Client FIFO · 0 B</data>
+      </li>
+      <li data-label="Send request">
+        <span class="kicker">Client → TCP</span>
+        <h3>Spend one live slot</h3>
+        <p>The client encodes the remaining budget in a 26-byte GET. The first byte written makes this attempt live. It can leave the local FIFO.</p>
+        <data value="live">GET 12 · Live · 0 B</data>
+      </li>
+      <li data-label="Enqueue on server">
+        <span class="kicker">Server</span>
+        <h3>Admit the complete GET</h3>
+        <p>The request fits both the clock and capacity checks. The reactor puts it in the shared FIFO. It counts against the stream and server GET limits.</p>
+        <data value="live fifo">GET 12 · Live · Server FIFO · 0 B</data>
+      </li>
+      <li data-label="Dequeue and look up">
+        <span class="kicker">Server</span>
+        <h3>Turn a queued GET into an active job</h3>
+        <p>The server rechecks time, pops the head and finds a 4,096-byte value. It reserves a job, a pipe token and the entire reply. The read entry is prepared but has yet to reach the kernel.</p>
+        <data value="live prepared">GET 12 · Live · Read prepared · 4,109 B</data>
+      </li>
+      <li data-label="Submit read">
+        <span class="kicker">Server → io_uring</span>
+        <h3>Submit a positional file read</h3>
+        <p>The reactor flushes its submission queue. The kernel has access to the job’s stable buffer. Other streams and ready responses can still make progress.</p>
+        <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
+      </li>
+      <li data-label="Reap read">
+        <span class="kicker">io_uring → Server</span>
+        <h3>Release the read slot</h3>
+        <p>The reactor reaps a completion for 4,096 bytes. The response joins the ready list. Its buffer, pipe token and byte reservation stay with the job.</p>
+        <data value="live ready">GET 12 · Live · Reply ready · 4,109 B</data>
+      </li>
+      <li data-label="Write 5 bytes">
+        <span class="kicker">Server → TCP</span>
+        <h3>The frame is now committed</h3>
+        <p>The socket accepts only five bytes of the 13-byte header. After the send result is processed the writer still owns this frame. No other frame may cut in.</p>
+        <data value="live partial">GET 12 · Live · 5 bytes sent · 4,109 B</data>
+      </li>
+      <li data-label="Block on output">
+        <span class="kicker">Server</span>
+        <h3>Wait for writable readiness</h3>
+        <p>The next send would block. The server watches for writable readiness and keeps the remaining eight header bytes and all 4,096 body bytes.</p>
+        <data value="live blocked">GET 12 · Live · Writer blocked · 4,109 B</data>
+      </li>
+      <li data-label="Client times out">
+        <span class="kicker">Client</span>
+        <h3>Release one live slot</h3>
+        <p>The client deadline arrives before it can parse the full frame. It stops waiting for this result, keeps its ID and continues parsing the stream.</p>
+        <data value="timed blocked">GET 12 · Timed out · Writer blocked · 4,109 B</data>
+      </li>
+      <li data-label="Write remaining bytes">
+        <span class="kicker">Server → TCP</span>
+        <h3>Finish the remaining 4,104 bytes</h3>
+        <p>Writable readiness returns. Even though the deadline has passed, the server finishes the committed frame. The full byte reservation remains until retirement.</p>
+        <data value="timed sent">GET 12 · Timed out · Sent · 4,109 B</data>
+      </li>
+      <li data-label="Retire job">
+        <span class="kicker">Server</span>
+        <h3>Release the writer</h3>
+        <p>The reactor accounts for the last send, returns the token and retires the job. It can now start another frame on this stream.</p>
+        <data value="timed retired">GET 12 · Timed out · Retired · 0 B</data>
+      </li>
+      <li data-label="Consume late hit">
+        <span class="kicker">Client</span>
+        <h3>Verify and discard the late result</h3>
+        <p>The complete frame matches ID 12. The client verifies the body and records a late reply. It still counts as a timeout and earns no goodput.</p>
+        <data value="late retired">GET 12 · Late reply · Retired · 0 B</data>
+      </li>
+    </ol>
+  </details>
+  <details id="disconnect">
+    <summary>Disconnect during a read</summary>
+    <p>A closed connection can outlive its socket traffic. The slot stays allocated while a job can still refer to it.</p>
+    <ol>
+      <li data-label="Open connection">
+        <span class="kicker">TCP</span>
+        <h3>Open a reusable TCP stream</h3>
+        <p>The client connects and the reactor accepts the stream. Both sides keep their own input buffers and output progress. No GET is outstanding yet.</p>
+        <data value="none">GET 12 · Idle · 0 B</data>
+      </li>
+      <li data-label="Queue at client">
+        <span class="kicker">Client</span>
+        <h3>Start the deadline before sending</h3>
+        <p>The generator assigns ID 12 to a lookup of key 783. It can wait briefly in the stream’s unsent FIFO for a group or for capacity.</p>
+        <data value="waiting">GET 12 · Client FIFO · 0 B</data>
+      </li>
+      <li data-label="Send request">
+        <span class="kicker">Client → TCP</span>
+        <h3>Spend one live slot</h3>
+        <p>The client encodes the remaining budget in a 26-byte GET. The first byte written makes this attempt live. It can leave the local FIFO.</p>
+        <data value="live">GET 12 · Live · 0 B</data>
+      </li>
+      <li data-label="Enqueue on server">
+        <span class="kicker">Server</span>
+        <h3>Admit the complete GET</h3>
+        <p>The request fits both the clock and capacity checks. The reactor puts it in the shared FIFO. It counts against the stream and server GET limits.</p>
+        <data value="live fifo">GET 12 · Live · Server FIFO · 0 B</data>
+      </li>
+      <li data-label="Dequeue and look up">
+        <span class="kicker">Server</span>
+        <h3>Turn a queued GET into an active job</h3>
+        <p>The server rechecks time, pops the head and finds a 4,096-byte value. It reserves a job, a pipe token and the entire reply. The read entry is prepared but has yet to reach the kernel.</p>
+        <data value="live prepared">GET 12 · Live · Read prepared · 4,109 B</data>
+      </li>
+      <li data-label="Submit read">
+        <span class="kicker">Server → io_uring</span>
+        <h3>Submit a positional file read</h3>
+        <p>The reactor flushes its submission queue. The kernel has access to the job’s stable buffer. Other streams and ready responses can still make progress.</p>
+        <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
+      </li>
+      <li data-label="Lose the stream">
+        <span class="kicker">Server</span>
+        <h3>Stop accepting work on the stream</h3>
+        <p>The peer disconnects. The reactor clears queued work for this stream. ID 12 still has a read outstanding, so its job and connection slot must survive.</p>
+        <data value="lost closing">GET 12 · Disconnected · Read draining · 4,109 B</data>
+      </li>
+      <li data-label="Drain completion">
+        <span class="kicker">io_uring → Server</span>
+        <h3>Retire without sending</h3>
+        <p>The final completion releases read depth. The reactor sees a closed connection, retires the job without sending and can reclaim the connection slot.</p>
+        <data value="lost dropped">GET 12 · Disconnected · Dropped · 0 B</data>
+      </li>
+    </ol>
+  </details>
+</article>
+<footer>
+  <p>These steps illustrate the buffered path. The first case uses the observed reply order and byte counts. The intermediate states and failure cases illustrate possible executions, without per-step timing. Counts include only the requests shown.</p>
+  <div class="pairs"><a href="../DESIGN.md">Design and results</a><a href="../TRANSACTIONS.md">Transaction reference</a><a href="../results/redis-match/explore.html">Measured throughput and latency</a></div>
+</footer>
+<script>
+"use strict";
+(()=>{
+// Only the selected attempts are included. Output reservations survive
+// short writes until the corresponding jobs retire.
+const states = {
+  none: {}, fifo: {queued:true},
+  prepared: {bytes:4109,read:"Prepared"},
+  reading: {bytes:4109,read:"Submitted"},
+  closing: {bytes:4109,read:"Draining"},
+  ready: {bytes:4109,output:"Ready"},
+  miss: {bytes:13,output:"Ready"},
+  missSent: {bytes:13,output:"Sent",writer:true},
+  partial: {bytes:4109,output:"5 bytes sent",writer:true},
+  blocked: {bytes:4109,output:"Blocked",writer:true},
+  sent: {bytes:4109,output:"Sent",writer:true},
+  rejected: {bytes:13,output:"Rejection ready",rejection:true},
+  dropped: {output:"Dropped"},
+  retired: {output:"Retired"}
+};
+const client = {
+  none:"—", waiting:"In FIFO", live:"Live", timed:"Timed out", late:"Late reply",
+  skip:"Skipped", expired:"Unsent", lost:"Disconnected", refused:"Rejected",
+  hit:"Verified hit", miss:"Verified miss"
+};
+// Read the same steps a script-free preview displays. Never hide the guide
+// until the first interactive frame and all controls have been populated.
+const cases = Object.create(null);
+for(const story of document.querySelectorAll("#guide details")){
+  const steps=Array.from(story.querySelectorAll("li"),item=>({
+    label:item.dataset.label,
+    owner:item.querySelector(".kicker").textContent,
+    title:item.querySelector("h3").textContent,
+    body:item.querySelector("p").textContent,
+    ids:Array.from(item.querySelectorAll("data"),entry=>{
+      const [name,state="none"]=entry.value.split(" ");
+      return {client:name,...states[state]};
+    })
+  }));
+  cases[story.id]={
+    title:story.querySelector("summary").textContent,
+    point:story.querySelector("p").textContent,
+    start:Number(story.dataset.start||0),
+    steps
+  };
+}
+const el=id=>document.getElementById(id);
+const example=el("example"),jump=el("jump"),steps=el("steps");
+const initial=location.hash.slice(1);
+let current=0;
+for(const [key,c] of Object.entries(cases))example.add(new Option(c.title,key));
+if(Object.prototype.hasOwnProperty.call(cases,initial))example.value=initial;
+
+const rows=[
+  ["Client",s=>client[s.client]],
+  ["Server FIFO",s=>s.queued?"Queued":"—"],
+  ["Active job",s=>s.bytes?"Held":"—"],
+  ["Read slot",s=>s.read||"—"],
+  ["Pipe token",s=>s.bytes>13?"Held":"—"],
+  ["Writer",s=>s.writer?"Held":"—"],
+  ["Reply",s=>s.output||"—"],
+  ["Bytes reserved",s=>(s.bytes||0).toLocaleString("en-US")]
+];
+function show(index){
+  const c=cases[example.value];
+  current=index;
+  const step=c.steps[current],last=current===c.steps.length-1;
+  el("position").textContent="Step "+(index+1)+" of "+c.steps.length;
+  el("prev").disabled=!index;
+  el("next").textContent=last?"Restart":"Next";
+  jump.value=String(index);
+  [...steps.querySelectorAll("button")].forEach((btn,i)=>{
+    if(i===index)btn.setAttribute("aria-current","step");
+    else btn.removeAttribute("aria-current");
+  });
+  el("owner").textContent=step.owner;
+  el("heading").textContent=step.title;
+  el("description").textContent=step.body;
+  el("point").textContent=c.point;
+  el("other").hidden=step.ids.length===1;
+  const ledger=el("ledger");
+  ledger.replaceChildren();
+  for(const [label,display] of rows){
+    const tr=ledger.insertRow(),th=document.createElement("th");
+    th.scope="row";th.textContent=label;tr.append(th);
+    for(const state of step.ids){
+      const td=tr.insertCell();
+      td.textContent=display(state);
+      if(td.textContent==="—"||td.textContent==="0")td.className="empty";
+    }
+  }
+  const n=f=>step.ids.filter(f).length;
+  const held=step.ids.reduce((sum,s)=>sum+(s.bytes||0),0);
+  el("charge").textContent=n(s=>s.client==="live")+" live at client · "+
+    n(s=>s.queued||(s.bytes&&!s.rejection))+" admitted on server · "+
+    held.toLocaleString("en-US")+" bytes reserved";
+}
+function choose(){
+  const c=cases[example.value];
+  steps.replaceChildren();
+  jump.replaceChildren();
+  c.steps.forEach((s,i)=>{
+    const li=document.createElement("li"),btn=document.createElement("button");
+    const number=document.createElement("span");
+    number.textContent=String(i+1);
+    btn.type="button";btn.append(number,s.label);btn.onclick=()=>show(i);
+    li.append(btn);steps.append(li);
+    jump.add(new Option((i+1)+". "+s.label,String(i)));
+  });
+  show(c.start||0);
+}
+el("prev").onclick=()=>show(current-1);
+el("next").onclick=()=>show((current+1)%cases[example.value].steps.length);
+jump.onchange=()=>show(Number(jump.value));
+example.onchange=choose;
+choose();
+const readAll=el("readAll"),guide=el("guide");
+readAll.onclick=()=>{
+  guide.hidden=!guide.hidden;
+  readAll.setAttribute("aria-expanded",String(!guide.hidden));
+};
+el("switcher").hidden=false;
+el("viewer").hidden=false;
+readAll.hidden=false;
+guide.hidden=true;
+})();
+</script>
+</body>
+</html>

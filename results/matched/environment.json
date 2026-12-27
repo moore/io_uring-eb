@@ -1,0 +1,28 @@
+{
+  "utc": "2026-12-26T22:21:34.035421+00:00",
+  "kernel": "7.0.0-44-generic",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "filesystem": "ext4",
+  "cpus": [
+    4,
+    8,
+    10,
+    12,
+    14
+  ],
+  "uid": 1000,
+  "backends": [
+    "uring",
+    "redis",
+    "lmdb"
+  ],
+  "repeats": 3,
+  "suite": "matched",
+  "connections": 8,
+  "miss_every": 20,
+  "sample_ms": 100,
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "binary_sha256": "70a59f576d12826be7387208dff1023cb0ad79ec9f478f9faeab28daac9f308d",
+  "redis": "Redis server v=8.0.5 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=d47fc40702b1fad8",
+  "redis_sha256": "0f3f5d696b7dabd9af484c2d8844dbb0c9bc7722ddf794f63b911a9795509293"
+}

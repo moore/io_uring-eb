@@ -1,0 +1,7 @@
+case,server,repeats,windows,direct_windows,carried_windows,empty_endpoints,zero_estimates,endpoint_us,chosen_us,reference_us,endpoint_mae_us,chosen_mae_us,samples,exits,sampled_exit_pct,disabled_windows,timed_gets,admissions,timed_pct,reads,timely,predicted_refusals,capacity_drops,late_answers,late_refusals
+tight300,admission,6,99.0,0.0,0.0,0.0,0.0,162.931596,162.40404,,,,0.0,2895525.0,0.0,99.0,0.0,3196133.0,0.0,3036858.0,3195764.5,0.0,38142.5,781.0,0.0
+tight300,admission-predict,6,99.0,0.0,0.0,0.0,0.0,150.01666,149.515152,,,,0.0,2938857.0,0.0,99.0,0.0,3240413.0,0.0,3078799.0,3239795.5,12.0,19081.5,541.5,0.5
+tight300,hybrid,6,99.0,0.0,0.0,0.0,0.0,155.626292,155.146465,,,,0.0,2928180.0,0.0,99.0,36.0,3236733.5,0.001129,3075083.0,3235786.0,0.0,19691.0,1173.5,0.0
+tight300,hybrid-predict,6,99.0,0.0,0.0,0.0,0.0,150.946109,150.424242,,,,0.0,2928575.5,0.0,99.0,36.0,3231657.5,0.00111,3070384.5,3231012.5,2.5,22729.5,517.0,0.0
+tight300,retire,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,3261629.0,0.0,3098854.5,3261325.5,0.0,5825.5,307.0,0.0
+tight300,retire-predict,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,3274439.5,0.0,3110948.5,3274143.5,1.5,4334.0,275.5,1.0

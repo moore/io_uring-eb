@@ -1,0 +1,4 @@
+case,policy,interval,server,repeats,offered,on_time,skipped,unsent,late,unanswered_sent,rejections
+tight300,auto4_q4_live8,steady,retire,6,9000000,8914668,84598,0,724,10,0
+tight300,auto4_q4_live8,steady,retire-midpoint,6,9000000,8864316,111895,0,2359,21430,0
+tight300,auto4_q4_live8,steady,retire-midpoint-check,6,9000000,8905695,88762,0,764,4779,0

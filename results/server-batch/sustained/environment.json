@@ -1,0 +1,162 @@
+{
+  "utc": "2026-12-27T08:30:40.732591+00:00",
+  "suite": "sustained",
+  "tests": {
+    "cases": [
+      {
+        "suite": "server-batch",
+        "name": "rate200",
+        "loads": [
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000,
+          200000
+        ],
+        "cap": 16,
+        "ms": 1000,
+        "deadline": 2000,
+        "size": 4096,
+        "records": 4096,
+        "hot": 0,
+        "warm": 100,
+        "linked": false
+      }
+    ],
+    "variants": [
+      "off",
+      "queue",
+      "clock",
+      "full",
+      "redis"
+    ],
+    "clients": {
+      "auto16": [
+        "--max-live",
+        "16",
+        "--max-live-total",
+        "256",
+        "--backlog",
+        "16",
+        "--batch-size",
+        "16",
+        "--batch-wait-us",
+        "1000",
+        "--adaptive-client",
+        "--client-trace"
+      ]
+    },
+    "generators": 4,
+    "control_period_ns": 20000000,
+    "transfer": [
+      "--transfer",
+      "buffer",
+      "--write-mode",
+      "direct",
+      "--writes",
+      "batch",
+      "--no-pipe-probe"
+    ],
+    "servers": {
+      "rate200": {
+        "off": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "receive",
+          "--max-outstanding",
+          "128"
+        ],
+        "queue": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "receive",
+          "--max-outstanding",
+          "128",
+          "--server-batch",
+          "queue",
+          "--server-batch-size",
+          "16"
+        ],
+        "clock": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "receive",
+          "--max-outstanding",
+          "128",
+          "--server-batch",
+          "clock",
+          "--server-batch-size",
+          "16"
+        ],
+        "full": [
+          "--per-connection",
+          "16",
+          "--clock",
+          "receive",
+          "--max-outstanding",
+          "128",
+          "--server-batch",
+          "full",
+          "--server-batch-size",
+          "16"
+        ],
+        "redis": [
+          "--redis"
+        ]
+      }
+    }
+  },
+  "backends": [
+    "uring",
+    "redis"
+  ],
+  "repeats": 5,
+  "seed": 4200,
+  "connections": 8,
+  "cpus": [
+    4,
+    8,
+    10,
+    12,
+    14
+  ],
+  "miss_every": 20,
+  "sample_ms": 100,
+  "kernel": "7.0.0-44-generic",
+  "uid": 1000,
+  "binary_sha256": "22d7d5830d9599c0874ee6218581187e1e209e659ce631f008021bffb247c981",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "clocksource": "hpet",
+  "redis": "Redis server v=8.0.5 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=d47fc40702b1fad8",
+  "redis_sha256": "0f3f5d696b7dabd9af484c2d8844dbb0c9bc7722ddf794f63b911a9795509293"
+}

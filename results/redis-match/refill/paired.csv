@@ -1,0 +1,7 @@
+case,interval,policy,server,pairs,wins,ties,losses,pct_of_redis,delta_s,low_s,high_s,delta_p99_us
+refill150,steady,refill,fixed,6,0,0,6,94.952225,-7686.0,-9583.333333,-1598.666667,39.08
+refill150,steady,refill,feedback,6,3,0,3,98.420155,-1608.666667,-7829.333333,2204.0,-5.62
+refill200,steady,refill,fixed,6,0,0,6,80.638036,-35804.0,-41492.0,-32442.666667,-87.177
+refill200,steady,refill,feedback,6,0,0,6,81.464046,-33158.333333,-38090.666667,-21810.666667,-135.2135
+refill300,steady,refill,fixed,6,0,0,6,75.64842,-47419.666667,-55146.666667,-38294.0,177.78
+refill300,steady,refill,feedback,6,0,0,6,75.881388,-48011.0,-54788.0,-39811.333333,194.2695

@@ -1,0 +1,13 @@
+case,policy,interval,server,repeats,offered,on_time,skipped,unsent,late,unanswered_sent,rejections
+short100,auto4_q4_live8,steady,admission,6,3600000,3406723,0,16,182426,10835,0
+short100,auto4_q4_live8,steady,admission-predict,6,3600000,3393307,0,55,139990,16409,50239
+short100,auto4_q4_live8,steady,hybrid,6,3600000,3452600,0,30,124660,22710,0
+short100,auto4_q4_live8,steady,hybrid-predict,6,3600000,3440821,0,12,146941,12220,6
+short100,auto4_q4_live8,steady,retire,6,3600000,3481567,0,1,99581,18851,0
+short100,auto4_q4_live8,steady,retire-predict,6,3600000,3324273,0,10,130732,7524,137461
+short300,auto4_q4_live8,steady,admission,6,10800000,94,0,3028,790287,10006591,0
+short300,auto4_q4_live8,steady,admission-predict,6,10800000,12,0,7984,7489427,3268743,33834
+short300,auto4_q4_live8,steady,hybrid,6,10800000,76,0,2814,802562,9994548,0
+short300,auto4_q4_live8,steady,hybrid-predict,6,10800000,5,0,8018,7645371,3111955,34651
+short300,auto4_q4_live8,steady,retire,6,10800000,2,0,4252,1732331,9063415,0
+short300,auto4_q4_live8,steady,retire-predict,6,10800000,0,0,3064,10779543,17376,17

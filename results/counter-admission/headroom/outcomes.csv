@@ -1,0 +1,7 @@
+case,policy,interval,server,repeats,offered,on_time,skipped,unsent,late,unanswered_sent,rejections
+rate600,auto16,steady,admission,6,36000000,25912147,9966637,0,2624,118592,0
+rate600,auto16,steady,admission-full,6,36000000,26507205,9378497,0,2023,112275,0
+rate600,auto16,steady,admission-queue,6,36000000,26041083,9832841,0,2926,123150,0
+rate600,auto16,steady,clock,6,36000000,20523743,15476257,0,0,0,0
+rate600,auto16,steady,off,6,36000000,10852157,25147351,0,399,93,0
+rate600,auto16,steady,redis,6,36000000,13173598,22811586,1166,13650,0,0

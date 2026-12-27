@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client queues and request batching</title>
+<style>
+:root{font:16px/1.5 system-ui,sans-serif;color:#162f3b;background:#f4f7f7;--line:#d8e2e4;--ink:#162f3b;--muted:#48616d;--accent:#006d68}
+*{box-sizing:border-box}
+body{max-width:1160px;margin:auto;padding:36px 30px 54px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(1.9rem,5vw,2.9rem);line-height:1.13;letter-spacing:-.045em;margin:8px 0 12px}
+h2{font-size:1.2rem;letter-spacing:-.02em}
+small,p{color:var(--muted)}
+.eyebrow,label{font-weight:700;color:var(--accent);font-size:.78rem;letter-spacing:.08em;text-transform:uppercase}
+.top{display:grid;grid-template-columns:1.1fr 1fr;gap:18px;margin:28px 0 18px}
+select{display:block;width:100%;padding:10px 12px;border:1px solid #a8bfc3;background:white;border-radius:8px;font:600 .99rem system-ui;color:var(--ink);margin-top:5px}
+.card{border:1px solid var(--line);border-radius:14px;background:white;padding:22px;min-width:0}
+#description{margin:4px 0 15px;font-size:.9rem}
+table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:.89rem;font-variant-numeric:tabular-nums}
+th{padding:8px;text-align:left;font-weight:600}
+tbody th,td{border-top:1px solid var(--line)}
+thead th{text-align:right;font-weight:700}
+th:first-child{width:30%;text-align:left}
+td{padding:4px}
+button{color:var(--ink);border:1px solid transparent;position:relative;font:inherit;font-weight:600;cursor:pointer;text-align:right;width:100%;border-radius:6px;background:#f5f8f8;padding:10px 9px;overflow:hidden}
+button .bar{position:absolute;height:100%;top:0;left:0;background:#cce9e3}
+button span{position:relative}
+button[aria-pressed=true]{border-color:var(--accent);color:white;background:#164a52}
+button[aria-pressed=true] .bar{background:#006d68}
+button:hover{border-color:#47646e}
+button:focus-visible,select:focus-visible{outline:3px solid #e6a142;outline-offset:1px}
+.note,#detail,footer{font-size:.84rem;color:var(--muted)}
+.note{margin-top:14px}
+#detail{margin-top:16px}
+#detail h2{color:var(--ink)}
+#numbers{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:18px 0}
+#numbers b{display:block;font-size:1.32rem;letter-spacing:-.025em;color:var(--ink);font-variant-numeric:tabular-nums}
+#numbers div{border-left:2px solid var(--line);padding-left:12px}
+#timeline svg{display:block;width:100%;height:auto}
+#timeline text{fill:var(--muted);font:13px system-ui}
+#timeline{margin:14px auto;max-width:880px}
+code{display:block;background:#eff4f4;padding:10px 12px;overflow-wrap:anywhere;border-radius:6px;color:var(--ink);margin-top:12px;font-size:.86rem}
+footer{margin-top:18px}
+@media(max-width:650px){body{padding:20px 10px}.top{grid-template-columns:1fr;gap:10px}.card{padding:12px}table{font-size:.76rem}td,th{padding:3px}button{padding:10px 2px}#numbers{grid-template-columns:repeat(2,1fr)}#timeline text{font-size:21px}#numbers b{font-size:1.17rem}}
+</style>
+<header>
+<div class="eyebrow">io_uring · Read-only GET experiment</div>
+<h1>Client queues and request batching</h1>
+<p>Compare the same scheduled workload on eight connections. Select any result to see where requests waited and how many finished on time.</p>
+</header>
+<main>
+<div class="top">
+<label>Workload<select id="workload"></select></label>
+<label>Measure<select id="metric">
+<option value="goodput">On-time GETs/s</option>
+<option value="p99_us">Timely p99 latency (µs)</option>
+<option value="limited_pct">Skipped at client (%)</option>
+<option value="timeout_pct">Timeouts (%)</option>
+<option value="unanswered_pct">Sent without reply (% of starts)</option>
+<option value="gets_per_write">GETs per client write</option>
+<option value="server_us_per_reply">Server CPU per reply (µs)</option>
+</select></label>
+</div>
+<section class="card">
+<h2 id="headline"></h2>
+<p id="description"></p>
+<table aria-labelledby="headline"><thead id="head"></thead><tbody id="rows"></tbody></table>
+<p class="note" id="note"></p>
+</section>
+<section id="detail" aria-live="polite" class="card">
+<h2 id="name"></h2>
+<p id="range"></p>
+<div id="numbers"></div>
+<h3>Scheduled and on-time GETs/s</h3>
+<div id="timeline"></div>
+<p id="timing"></p>
+<code id="flags"></code>
+</section>
+</main>
+<footer>Bars use a common scale for the selected measure. The dashed line shows scheduled requests. The solid line shows the median in each 100 ms interval, including warmup. Percentiles cover verified on-time hits and misses. Local waits include only requests that queued. Loss percentages use scheduled starts in the measured interval. Timeouts include unsent, unanswered and late GETs. CPU, write counts, server FIFO time and peak counts cover the full trial. A dash means no observation. Only the prototype enforces deadlines on the server.</footer>
+<script>
+"use strict";
+const cases=__MEASUREMENTS__;
+const el=id=>document.getElementById(id);
+const labels={uring:"io_uring",redis:"Redis",lmdb:"LMDB TCP"};
+const workload=el("workload"), metric=el("metric");
+for(const [k,c] of Object.entries(cases)) workload.add(new Option(c.title,k));
+if(cases.rate150) workload.value="rate150";
+let policy="refill",engine="uring";
+const fmt=(x,n=0)=>x==null?"—":x.toLocaleString("en-US",{maximumFractionDigits:n,minimumFractionDigits:n});
+function timeline(c,r){
+  const w=800,h=200,x0=80,y0=12,dx=700/r.timeline.length;
+  const max=Math.max(...c.loads), y=v=>y0+145*(1-v/max);
+  let svg='<svg viewBox="0 0 800 200" role="img" aria-label="Scheduled and timely request rates over time">';
+  for(const v of [0,max/2,max]) svg+='<path stroke="#d8e2e4" d="M80 '+y(v)+'H780"/><text x="70" y="'+(y(v)+5)+'" text-anchor="end">'+fmt(v/1000)+'k</text>';
+  for(let i=0;i<=2;i++) svg+='<text y="190" text-anchor="middle" x="'+(x0+350*i)+'">'+fmt(r.timeline.length*i/20,1)+' s</text>';
+  let schedule='M80 '+y(c.loads[0]);
+  c.loads.forEach((v,i)=>schedule+=' V'+y(v)+' H'+(x0+dx*(i+1)*c.ms/100));
+  const data=r.timeline.map((v,i)=>(x0+(i+.5)*dx)+','+y(v)).join(" ");
+  svg+='<polyline fill="none" stroke="#00736c" stroke-width="4" points="'+data+'"/><path d="'+schedule+'" fill="none" stroke="#aa5323" stroke-dasharray="6 5" stroke-width="2.5"/></svg>';
+  el("timeline").innerHTML=svg;
+}
+function details(){
+  const c=cases[workload.value], p=c.policies.find(p=>p.key===policy), r=p.results[engine];
+  el("name").textContent=labels[engine]+" · "+p.label;
+  el("range").textContent=r.repeats===1?"One trial.":"On-time range of "+fmt(r.low)+"–"+fmt(r.high)+" GETs/s across "+r.repeats+" trials.";
+  const words=[["On-time GETs/s",fmt(r.goodput)],["Timely p50",fmt(r.p50_us)+" µs"],["Timely p99",fmt(r.p99_us)+" µs"],["Timely p99.9",fmt(r.p999_us)+" µs"],
+    ["Skipped locally",fmt(r.limited_pct,2)+"%"],["Timed out",fmt(r.timeout_pct,2)+"%"],["Timely refusals",fmt(r.rejected_pct,2)+"%"],["Sent without reply",fmt(r.unanswered_pct,2)+"%"],
+    ["GETs per write",fmt(r.gets_per_write,2)],["Mean local wait",fmt(r.client_queue_us,1)+" µs"],["Mean server FIFO wait",fmt(r.server_queue_us,1)+" µs"],["Server CPU per reply",fmt(r.server_us_per_reply,2)+" µs"]];
+  el("numbers").innerHTML=words.map(([label,val])=>'<div>'+label+'<b>'+val.replace("— µs","—")+'</b></div>').join("");
+  timeline(c,r);
+  const notes=[];
+  if(r.peak_total!=null)notes.push("Median peaks per stream were "+fmt(r.peak_live)+" live and "+fmt(r.peak_waiting)+" waiting. The median peak across the client was "+fmt(r.peak_total)+" live slots.");
+  if(engine==="uring")notes.push("The mean admission limit was "+fmt(r.mean_limit,1)+" GETs. Estimated server residence was "+fmt(r.estimate_us,1)+" µs against a "+c.target+" µs target.");
+  if(c.recovery)notes.push("Recovery confirmed in "+r.recoveries+" of "+r.repeats+" trials."+(r.recoveries?" Median recovery took "+r.recovery_ms+" ms.":""));
+  if(workload.value==="stall" || workload.value==="fair")notes.push("The slowest of the other seven streams delivered "+fmt(r.other_min_s)+" GETs/s. The first stream delivered "+fmt(r.end_first_s)+" GETs/s in the final interval.");
+  el("timing").textContent=notes.join(" ");
+  el("flags").textContent="bench --connections 8 --generators 4 --stream-counts --phase-ms "+c.ms+" --rates "+c.loads.join(",")+" --deadline-us "+c.deadline+(c.stall?" --stall-first-ms "+c.stall:"")+(c.loads.length===2?" --records 131072":"")+(p.args?" "+p.args:"")+(engine==="redis"?" --redis":engine==="lmdb"?" --require-replies":"");
+}
+function refresh(){
+  const k=workload.value,c=cases[k],m=metric.value;
+  const cols=Object.keys(c.policies[0].results).sort((a,b)=>Object.keys(labels).indexOf(a)-Object.keys(labels).indexOf(b));
+  if(!cols.includes(engine)) engine=cols[0];
+  if(!c.policies.some(p=>p.key===policy)) policy=c.policies[0].key;
+  el("headline").textContent=metric.selectedOptions[0].text;
+  const note={recovery:"Two 500 ms overload phases after a 20k/s baseline, followed by one second at 20k/s.",stall:"The first connection pauses reads for one second. Compare the second 500 ms with all readers.",fair:"All eight streams read normally. The comparison uses the second 500 ms.",cold:"Private files initially cold. Both 500 ms phases include warming. Redis stores this fixture in memory.",resident:"Files initially resident. Both 500 ms phases count.",tight:"The timer stops at half the deadline. A stream receives one scheduled GET every 80 µs."};
+  el("description").textContent=fmt(c.deadline)+" µs deadline. "+(note[c.recovery?"recovery":k]||"Steady rate over 1.5 seconds after a 500 ms warmup.");
+  const values=c.policies.flatMap(p=>Object.values(p.results).map(r=>r[m]||0));
+  const scale=m==="goodput"?Math.max(...c.loads):m==="p99_us"?c.deadline:m.endsWith("pct")?100:Math.max(1,...values);
+  const digits=m==="p99_us"||m==="goodput"?0:2;
+  el("head").innerHTML="<tr><th scope='col'>Client policy</th>"+cols.map(e=>"<th scope='col'>"+labels[e]+"</th>").join("")+"</tr>";
+  el("rows").replaceChildren();
+  for(const p of c.policies){
+    const tr=el("rows").insertRow(),th=document.createElement("th");
+    th.scope="row";th.textContent=p.label;tr.append(th);
+    for(const e of cols){
+      const v=p.results[e][m], b=document.createElement("button");
+      b.setAttribute("aria-label",[labels[e],p.label,fmt(v,digits)].join(", "));
+      b.setAttribute("aria-pressed",String(e===engine&&p.key===policy));
+      b.innerHTML='<span class="bar" style="width:'+100*(v||0)/scale+'%"></span><span>'+fmt(v,digits)+'</span>';
+      b.onclick=()=>{el("rows").querySelector('[aria-pressed=true]').setAttribute("aria-pressed","false");engine=e;policy=p.key;b.setAttribute("aria-pressed","true");details()};
+      tr.insertCell().append(b);
+    }
+  }
+  const help={p99_us:"Each run uses its highest timely p99 across measured phases. Check skipped and timed-out requests alongside it.",goodput:"Only verified hits and misses before the deadline count. Skipped requests earn zero.",unanswered_pct:"These requests are included in timeouts. Every silent drop by the prototype was matched to an unanswered GET.",timeout_pct:"Timeouts include unsent, late and unanswered requests. Starts skipped at the client are counted separately.",gets_per_write:"Successful client writes and sent GETs cover the full trial including warmup.",server_us_per_reply:"Process CPU time per completed reply includes warmup and late replies."};
+  el("note").textContent="Each cell shows a median across paired runs. "+(help[m]||"Measurements include the same scheduled starts across policies.");
+  details();
+}
+workload.onchange=metric.onchange=refresh;
+refresh();
+</script>
+</html>

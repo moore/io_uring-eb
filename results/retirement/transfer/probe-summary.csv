@@ -1,0 +1,4 @@
+case,server,repeats,windows,direct_windows,carried_windows,empty_endpoints,zero_estimates,endpoint_us,chosen_us,reference_us,endpoint_mae_us,chosen_mae_us,samples,exits,sampled_exit_pct,disabled_windows,timed_gets,admissions,timed_pct,reads,timely,predicted_refusals,capacity_drops,late_answers,late_refusals
+tight300,retire,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,1779852.5,0.0,1691103.0,1779667.0,0.0,4340.0,252.5,0.0
+tight300,retire-midpoint,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,1780223.5,0.0,1691381.0,1779998.5,0.0,6050.5,373.5,0.0
+tight300,retire-midpoint-check,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,6911.0,1769084.0,0.390631,1680862.0,1768666.5,0.0,5531.5,297.5,0.0
