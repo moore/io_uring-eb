@@ -1,9 +1,0 @@
-case,policy,interval,server,repeats,offered,on_time,skipped,unsent,late,unanswered_sent,rejections
-rate100,auto16,steady,admission,4,2400000,2394322,0,0,1734,3944,0
-rate100,auto16,steady,hybrid,4,2400000,2399086,0,0,60,854,0
-rate100,auto16,steady,hybrid-audit,4,2400000,2396574,0,0,296,3130,0
-rate100,auto16,steady,hybrid-predict,4,2400000,2396748,0,0,450,2802,0
-rate20,auto16,steady,admission,4,480000,479790,0,0,55,155,0
-rate20,auto16,steady,hybrid,4,480000,479585,0,0,151,264,0
-rate20,auto16,steady,hybrid-audit,4,480000,479852,0,0,47,101,0
-rate20,auto16,steady,hybrid-predict,4,480000,479701,0,0,105,194,0

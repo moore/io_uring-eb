@@ -1,10 +1,7 @@
 """Protocol checks for the application example, without sockets or io_uring."""
 
-import csv
 from contextlib import redirect_stdout
-import gzip
 from io import BytesIO, StringIO
-import json
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
@@ -97,29 +94,21 @@ class ExampleTests(unittest.TestCase):
                              [(2**64 - 1, 0, 2), (11, 2, 0), (7, 2, 3)])
 
 
-class PresetArchiveTests(unittest.TestCase):
-    def test_demo_accounting_and_summaries_match_all_recorded_runs(self):
-        path = retire.ROOT / "results/retirement"
-        with (path / "preset.csv").open() as f:
-            rows = list(csv.DictReader(f))
-        with gzip.open(path / "preset.jsonl.gz") as f:
-            runs = [json.loads(line) for line in f]
-        self.assertEqual(len(rows), 28)
-        self.assertEqual(len(runs), len(rows))
-        for row, run in zip(rows, runs):
-            with self.subTest(placement=run["placement"], pair=run["pair"], target=run["target_us"]):
-                phases, server = run["phases"], run["server"]
-                with redirect_stdout(StringIO()):
-                    retire.report(phases, server)
-                for key in ("placement", "pair", "position", "target_us"):
-                    self.assertEqual(row[key], str(run[key]))
-                self.assertEqual(server["controller"]["target_us"], run["target_us"])
-                self.assertEqual([p["offered"] for p in phases], [20_000, 450_000, 20_000])
-                spike = phases[1]
-                self.assertEqual(int(row["spike_timely"]), spike["hits"] + spike["misses"])
-                self.assertEqual(float(row["spike_timely_p99_us"]), spike["p99_us"])
-                for key in ("limited", "timeouts", "rejected", "unsent", "late"):
-                    self.assertEqual(int(row["spike_" + key]), spike[key])
-                drops = int(row["run_dropped_full"])
-                self.assertEqual(drops, server["stats"]["dropped_full"])
-                self.assertEqual(drops, run["client"]["unanswered"])
+class ReportTests(unittest.TestCase):
+    def test_busy_boundary_and_drain_share_a_clock_read(self):
+        phase = dict(offered=10_005, sent=10_003, hits=10_000, misses=1,
+                     limited=2, rejected=0, timeouts=2, p99_us=450)
+        summary = dict(
+            stats=dict(admitted=10_001, received=10_003, dropped_full=2,
+                       io_errors=0, framing_errors=0, canceled=0),
+            admission=dict(retired=10_001, outstanding=0, drains=1, count_windows=1,
+                           clock_reads=3, estimated_total_us=100_010, target_us=700,
+                           initial=32, lowest=32, highest=34, limit=34, increases=1, decreases=0),
+        )
+        with redirect_stdout(StringIO()) as output:
+            retire.report([phase], summary)
+        self.assertIn("3 policy clock reads", output.getvalue())
+        self.assertIn("10.0 µs", output.getvalue())
+        summary["admission"]["clock_reads"] += 1
+        with self.assertRaises(RuntimeError):
+            retire.report([phase], summary)

@@ -1,8 +1,0 @@
-case,interval,policy,server,baseline,pairs,wins,ties,losses,delta_s,delta_pct,low_s,high_s,delta_p99_us,delta_cpu_us,delta_clocks
-rate450,steady,auto16,width2,width1,5,5,0,0,60085.2,34.527676,58085.4,64210.6,-439.02,-1.435425,-0.935254
-rate450,steady,auto16,width4,width1,5,5,0,0,106956.0,61.254995,104265.4,124778.0,-636.298,-2.176373,-1.427245
-rate450,steady,auto16,width4,width2,5,5,0,0,48870.6,21.002161,42187.2,66088.4,-155.72,-0.757378,-0.492196
-rate450,steady,auto16,width8,width1,5,5,0,0,143185.4,82.004011,134449.8,157622.0,-735.13,-2.571185,-1.673873
-rate450,steady,auto16,width8,width4,5,5,0,0,34824.4,11.74333,28052.0,36446.6,-86.806,-0.351994,-0.246512
-rate450,steady,auto16,width16,width1,5,5,0,0,172314.6,95.931897,152507.0,173389.6,-747.327,-2.701991,-1.796459
-rate450,steady,auto16,width16,width8,5,5,0,0,18057.2,5.755345,10524.8,32068.4,-3.016,-0.156628,-0.122602

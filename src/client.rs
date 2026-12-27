@@ -1,7 +1,6 @@
 //! A bounded-duration load generator. Each start is assigned to its original
 //! time bin, even if it times out or completes during the next load step.
 use std::{
-    collections::VecDeque,
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
     os::fd::AsRawFd,
@@ -17,7 +16,6 @@ use serde_json::json;
 use crate::{
     fixture::pattern,
     net::{interest, wait},
-    resp,
     wire::{self, HEADER, Reply, Status},
 };
 
@@ -88,97 +86,36 @@ pub fn get(args: Get) -> Result<()> {
 }
 
 #[derive(Args, Debug)]
-#[command(group(clap::ArgGroup::new("adaptive").args(["preset", "adaptive_client"]).multiple(true)))]
 pub struct Bench {
-    /// Use eight persistent streams, four generators and adaptive groups up to 16 GETs.
-    #[arg(long, value_enum, conflicts_with_all = ["windows", "max_unanswered", "full_refill"])]
-    preset: Option<crate::Preset>,
     #[arg(long, default_value = "127.0.0.1:7070")]
     addr: SocketAddr,
-    /// Send binary GETs via RESP2 to a preloaded Redis fixture.
-    #[arg(long)]
-    redis: bool,
-    /// Require one response per send, including late replies (automatic for Redis).
-    #[arg(long)]
-    require_replies: bool,
-    /// Skip scheduled GETs when this many replies are owed on a stream (0 disables).
-    #[arg(long, default_value_t = 0)]
-    max_unanswered: u64,
-    /// Limit unexpired requests per stream, releasing a slot on reply or timeout.
-    #[arg(
-        long,
-        default_value_t = 0,
-        default_value_if("preset", "retire", "16"),
-        default_value_if("adaptive_client", "true", "32"),
-        conflicts_with = "max_unanswered"
-    )]
+    /// Maximum unexpired GETs per connection.
+    #[arg(long, default_value_t = 16)]
     max_live: u64,
-    /// Adapt the per-stream live limit and group size using past traffic (defaults 32 live, 16 GETs, 1000 us maximum).
-    #[arg(
-        long,
-        default_value_if("preset", "retire", "true"),
-        conflicts_with_all = ["max_unanswered", "windows"]
-    )]
-    adaptive_client: bool,
-    /// Diagnostic control. Use the adaptive client's full-group and idle flush rules with fixed limits.
-    #[arg(long, conflicts_with_all = ["adaptive_client", "max_unanswered", "windows"])]
-    full_refill: bool,
-    /// Save the first 2048 feedback intervals for each adaptive generator.
-    #[arg(long, requires = "adaptive")]
-    client_trace: bool,
-    /// Shared live GET ceiling across all connections and generators (0 disables).
-    #[arg(
-        long,
-        default_value_t = 0,
-        default_value_if("preset", "retire", "256"),
-        conflicts_with_all = ["max_unanswered", "windows"]
-    )]
+    /// Shared cap across all generators and connections.
+    #[arg(long, default_value_t = 256)]
     max_live_total: usize,
-    /// Unsent GETs to keep per stream when full (default 0, or batch-size with a timer).
-    #[arg(long, conflicts_with_all = ["max_unanswered", "windows"])]
+    /// Waiting GETs per connection (defaults to batch-size).
+    #[arg(long)]
     backlog: Option<usize>,
-    /// Maximum GETs in a refill write (1..64). No collection delay by default.
-    #[arg(
-        long,
-        default_value_t = 8,
-        default_value_if("adaptive", clap::builder::ArgPredicate::IsPresent, "16"),
-        conflicts_with_all = ["max_unanswered", "windows"]
-    )]
+    /// Maximum GETs per write.
+    #[arg(long, default_value_t = 16)]
     batch_size: usize,
-    /// Collect for at most this many us or half the oldest deadline, whichever is less.
-    #[arg(
-        long,
-        default_value_t = 0,
-        default_value_if("adaptive", clap::builder::ArgPredicate::IsPresent, "1000"),
-        conflicts_with_all = ["max_unanswered", "windows"]
-    )]
+    /// Maximum time to collect GETs, capped at half the oldest deadline.
+    #[arg(long, default_value_t = 1000)]
     batch_wait_us: u64,
     #[arg(long, default_value_t = 4096)]
     records: u64,
     #[arg(long, default_value_t = 4096)]
     bytes: u32,
-    /// Aggregate scheduled requests/s per phase. Independent of replies.
-    #[arg(
-        long,
-        value_delimiter = ',',
-        conflicts_with = "windows",
-        required_unless_present = "windows"
-    )]
+    /// Aggregate GETs/s for each successive phase.
+    #[arg(long, value_delimiter = ',', required = true)]
     rates: Vec<u64>,
-    /// Outstanding requests per connection per phase.
-    #[arg(long, value_delimiter = ',')]
-    windows: Vec<u64>,
-    #[arg(long, default_value_t = 4, default_value_if("preset", "retire", "8"))]
+    #[arg(long, default_value_t = 8)]
     connections: usize,
-    /// Split a fixed-rate schedule over this many synchronized client threads.
-    #[arg(long, default_value_t = 1, default_value_if("preset", "retire", "4"))]
+    /// Synchronized load generators, dividing connections evenly.
+    #[arg(long, default_value_t = 4)]
     generators: usize,
-    /// Include timely GET counts by connection in each phase (computed after the run).
-    #[arg(long)]
-    stream_counts: bool,
-    /// Diagnostic only. Withhold reads on connection zero for the first N ms.
-    #[arg(long, default_value_t = 0, conflicts_with = "windows")]
-    stall_first_ms: u64,
     #[arg(long, default_value_t = 1000)]
     phase_ms: u64,
     #[arg(long, default_value_t = 100)]
@@ -188,9 +125,6 @@ pub struct Bench {
     /// Every Nth request misses. Zero disables misses.
     #[arg(long, default_value_t = 20)]
     miss_every: u64,
-    /// Percent of non-miss keys drawn from the first 1% of records.
-    #[arg(long, default_value_t = 0)]
-    hot_pct: u64,
     #[arg(long, default_value_t = 42)]
     seed: u64,
 }
@@ -200,38 +134,22 @@ const SEC: u64 = 1_000_000_000;
 const MAX_ATTEMPTS: usize = 10_000_000;
 
 impl Bench {
-    fn prefer_full_groups(&self) -> bool {
-        self.adaptive_client || self.full_refill
-    }
-
     fn queue_capacity(&self) -> usize {
-        self.backlog.unwrap_or(if self.batch_wait_us > 0 {
-            self.batch_size
-        } else {
-            0
-        })
+        self.backlog.unwrap_or(self.batch_size)
     }
 
     fn validate_pacing(&self) -> Result<()> {
         ensure!(
-            (1..=MAX_BATCH).contains(&self.batch_size),
-            "batch-size must be 1..{MAX_BATCH}"
-        );
-        ensure!(self.queue_capacity() <= 4096, "backlog must be 0..4096");
-        ensure!(
-            !self.adaptive_client || (self.max_live >= 2 && self.batch_wait_us > 0),
-            "adaptive-client requires max-live >= 2 and a positive batch-wait-us"
+            (2..=MAX_BATCH).contains(&self.batch_size),
+            "batch-size must be 2..{MAX_BATCH}"
         );
         ensure!(
-            !self.full_refill
-                || (self.batch_wait_us > 0
-                    && (self.max_live == 0 || self.max_live >= self.batch_size as u64)),
-            "full-refill needs a timer and room for one group per stream"
+            (self.batch_size..=4096).contains(&self.queue_capacity()),
+            "backlog must be at least batch-size and at most 4096"
         );
         ensure!(
-            self.batch_wait_us == 0
-                || (self.batch_size > 1 && self.queue_capacity() >= self.batch_size),
-            "batch-wait-us requires batch-size > 1 and backlog >= batch-size"
+            self.max_live >= 2 && self.max_live_total > 0 && self.batch_wait_us > 0,
+            "max-live must be at least 2, max-live-total and batch-wait-us must be positive"
         );
         Ok(())
     }
@@ -246,12 +164,7 @@ impl Bench {
         x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
         x ^= x >> 31;
-        let range = if (x >> 32) % 100 < self.hot_pct {
-            (self.records / 100).max(1)
-        } else {
-            self.records
-        };
-        x % range
+        (x ^ (x >> 31)) % self.records
     }
 }
 
@@ -261,7 +174,6 @@ struct Peer {
     outstanding: u64,
     // Unlike the deadline window, this slot is only freed by an actual reply.
     owed: u64,
-    redis_ids: VecDeque<u64>,
     queue: Queue,
     last_start: Option<u64>,
     output: Output,
@@ -274,23 +186,17 @@ impl Peer {
             input: Vec::with_capacity(65_536),
             outstanding: 0,
             owed: 0,
-            redis_ids: VecDeque::new(),
             queue: Queue::default(),
             last_start: None,
             output: Output::default(),
         }
     }
 
-    fn room(&self, cfg: &Bench, pace: Pace) -> usize {
-        let available = if pace.live > 0 {
-            // Shrinking the window never revokes a live slot.
-            pace.live.saturating_sub(self.outstanding)
-        } else if cfg.max_unanswered > 0 {
-            cfg.max_unanswered.saturating_sub(self.owed)
-        } else {
-            u64::MAX
-        };
-        available.min(pace.batch as u64) as usize
+    fn room(&self, pace: Pace) -> usize {
+        // Shrinking the limit never revokes a live slot.
+        pace.live
+            .saturating_sub(self.outstanding)
+            .min(pace.batch as u64) as usize
     }
 }
 
@@ -364,26 +270,14 @@ impl Counts {
         }
     }
 
-    fn report(
-        mut self,
-        cfg: &Bench,
-        phase: usize,
-        start_ms: u64,
-        duration_ms: u64,
-        kind: &str,
-        by_stream: Option<&[u64]>,
-    ) {
+    fn report(mut self, cfg: &Bench, phase: usize, start_ms: u64, duration_ms: u64, kind: &str) {
         self.latency.sort_unstable();
         self.lag.sort_unstable();
         self.queued.sort_unstable();
         let good = self.hits + self.misses;
         let timeouts = self.offered - good - self.rejected - self.limited;
-        let load = if cfg.rates.is_empty() {
-            cfg.windows[phase]
-        } else {
-            cfg.rates[phase]
-        };
-        let mut row = json!({
+        let load = cfg.rates[phase];
+        let row = json!({
             "kind": kind, "phase": phase, "load": load, "start_ms": start_ms, "ms": duration_ms,
             "offered": self.offered, "sent": self.offered - self.unsent - self.limited,
             "limited": self.limited,
@@ -396,9 +290,6 @@ impl Counts {
             "p50_us": quantile(&self.latency,500), "p99_us": quantile(&self.latency,990),
             "p999_us": quantile(&self.latency,999), "lag_p99_us": quantile(&self.lag,990),
         });
-        if let Some(counts) = by_stream {
-            row["stream_counts"] = json!(counts);
-        }
         println!("{row}");
     }
 }
@@ -479,14 +370,14 @@ impl<'a> Client<'a> {
         }
         let p = &mut self.peers[conn];
         let capacity = self.cfg.queue_capacity();
-        let sparse = self.cfg.prefer_full_groups()
-            && p.last_start
-                .replace(start)
-                .is_some_and(|previous| start - previous >= adaptive::IDLE_NS);
+        let sparse = p
+            .last_start
+            .replace(start)
+            .is_some_and(|previous| start - previous >= adaptive::IDLE_NS);
         let pace = self.feedback.pace;
-        let room = p.room(self.cfg, pace);
+        let room = p.room(pace);
         let blocked = room == 0 || p.output.pending() || self.limit.full();
-        if (blocked || !p.queue.ids.is_empty()) && p.queue.ids.len() >= capacity {
+        if p.queue.ids.len() >= capacity {
             self.attempts[index].outcome = Outcome::Limited;
             return Ok(());
         }
@@ -495,9 +386,7 @@ impl<'a> Client<'a> {
         self.attempts[index].outcome = Outcome::Waiting;
         p.queue.ids.push_back(index);
         self.waiting += 1;
-        p.queue.ready |= blocked;
         let first = p.queue.ids[0];
-        let blocked_writes = p.output.blocked;
         if !blocked
             && (sparse
                 || p.queue.should_flush(
@@ -510,21 +399,8 @@ impl<'a> Client<'a> {
             self.flush(conn, Some(now))?;
         }
         if self.attempts[index].outcome == Outcome::Waiting {
-            let p = &mut self.peers[conn];
-            if capacity == 0 {
-                // Another generator may have won the last slot, or the
-                // socket would block and the caller requested no backlog.
-                assert_eq!(p.queue.pop(), index);
-                self.waiting -= 1;
-                self.attempts[index].outcome = if p.output.blocked != blocked_writes {
-                    Outcome::Unsent
-                } else {
-                    Outcome::Limited
-                };
-            } else {
-                self.attempts[index].queue_ns = Some(0);
-                self.peak_waiting = self.peak_waiting.max(p.queue.ids.len());
-            }
+            self.attempts[index].queue_ns = Some(0);
+            self.peak_waiting = self.peak_waiting.max(self.peers[conn].queue.ids.len());
         }
         Ok(())
     }
@@ -533,11 +409,9 @@ impl<'a> Client<'a> {
         let cfg = self.cfg;
         let p = &mut self.peers[conn];
         debug_assert!(!p.output.pending());
-        p.queue.ready = true;
-        let frame = if cfg.redis { resp::QUERY } else { wire::QUERY };
         let id_for = |i: usize| (i * cfg.generators + self.shard + 1) as u64;
         while !p.queue.ids.is_empty() {
-            let room = p.room(cfg, self.feedback.pace).min(p.queue.ids.len());
+            let room = p.room(self.feedback.pace).min(p.queue.ids.len());
             if room == 0 {
                 break;
             }
@@ -561,34 +435,23 @@ impl<'a> Client<'a> {
             if reserved == 0 {
                 break;
             }
-            let mut bytes = [0; MAX_BATCH * FRAME];
-            let data = &mut bytes[..reserved * frame];
-            for (out, &i) in data.chunks_exact_mut(frame).zip(&p.queue.ids) {
+            let mut frames = [[0; FRAME]; MAX_BATCH];
+            let data = &mut frames[..reserved];
+            for (out, &i) in data.iter_mut().zip(&p.queue.ids) {
                 let id = id_for(i);
                 let key = cfg.key(id);
-                if cfg.redis {
-                    out.copy_from_slice(&resp::get(key));
-                } else {
-                    let us = (self.deadline - (now - self.attempts[i].start)) / 1000;
-                    out.copy_from_slice(&wire::query(id, us, key));
-                }
+                let us = (self.deadline - (now - self.attempts[i].start)) / 1000;
+                *out = wire::query(id, us, key);
             }
-            let result = p.output.send(&mut p.stream, data, frame);
+            let result = p.output.send(&mut p.stream, data.as_flattened());
             self.limit
                 .release(reserved - result.as_ref().copied().unwrap_or(0));
             let started = result?;
-            if cfg.adaptive_client {
-                self.feedback.written(started, p.outstanding);
-            }
+            self.feedback.written(started);
             for _ in 0..started {
                 let i = p.queue.pop();
                 self.attempts[i].depart(now, Outcome::Pending);
-                if cfg.adaptive_client {
-                    self.feedback.events.queue_ns += self.attempts[i].queue_ns.unwrap_or(0);
-                }
-                if cfg.redis {
-                    p.redis_ids.push_back(id_for(i));
-                }
+                self.feedback.events.queue_ns += self.attempts[i].queue_ns.unwrap_or(0);
             }
             self.waiting -= started;
             self.partial += usize::from(p.output.pending());
@@ -623,10 +486,11 @@ impl<'a> Client<'a> {
                 continue;
             };
             let pace = self.feedback.pace;
-            let room = p.room(self.cfg, pace);
+            let room = p.room(pace);
             if room == 0 || self.limit.full() {
-                p.queue.ready = true;
-            } else if ending
+                continue;
+            }
+            if ending
                 || p.last_start
                     .is_some_and(|last| now - last >= adaptive::IDLE_NS)
                 || p.queue
@@ -674,18 +538,8 @@ impl<'a> Client<'a> {
         peer.input.extend_from_slice(&scratch[..n]);
         let mut pos = 0;
         let before = self.pending;
-        loop {
-            let bytes = &peer.input[pos..];
-            let next = if self.cfg.redis {
-                resp::reply(bytes, &mut peer.redis_ids)?
-            } else {
-                wire::reply(bytes)?.map(|r| {
-                    let size = HEADER + r.body.len();
-                    (r, size)
-                })
-            };
-            let Some((reply, used)) = next else { break };
-            pos += used;
+        while let Some(reply) = wire::reply(&peer.input[pos..])? {
+            pos += HEADER + reply.body.len();
             let id = reply.id;
             ensure!(
                 id > 0 && (id - 1) as usize % self.cfg.generators == self.shard,
@@ -703,7 +557,7 @@ impl<'a> Client<'a> {
             if a.finish(now, self.deadline, reply.status)? {
                 peer.outstanding -= 1;
                 self.pending -= 1;
-                if self.cfg.adaptive_client && matches!(a.outcome, Outcome::Hit | Outcome::Miss) {
+                if matches!(a.outcome, Outcome::Hit | Outcome::Miss) {
                     self.feedback.events.good += 1;
                 }
             }
@@ -717,8 +571,7 @@ impl<'a> Client<'a> {
 
     fn run(&mut self, ready: &Barrier, epoch: &OnceLock<Instant>) -> Result<()> {
         let cfg = self.cfg;
-        let windowed = !cfg.windows.is_empty();
-        let loads = if windowed { &cfg.windows } else { &cfg.rates };
+        let loads = &cfg.rates;
         let phase_ns = cfg.phase_ms * MS;
         let duration = phase_ns * loads.len() as u64;
         let mut fds: Vec<_> = self
@@ -726,54 +579,34 @@ impl<'a> Client<'a> {
             .iter()
             .map(|peer| interest(peer.stream.as_raw_fd(), libc::POLLIN))
             .collect();
-        if self.shard == 0 && cfg.stall_first_ms != 0 {
-            fds[0].fd = -1;
-        }
         let mut scratch = vec![0; 65536];
         let mut phase = 0;
         let mut in_phase = self.shard as u64;
         let mut drain_start = None;
-        let paced = cfg.queue_capacity() > 0 || cfg.max_live_total > 0;
         ready.wait();
         self.start = *epoch.get_or_init(Instant::now);
         loop {
             let now = self.now();
-            if cfg.adaptive_client && now < duration {
-                self.feedback.tick(cfg, now, self.attempts.len(), false);
+            if now < duration {
+                self.feedback.tick(cfg, now, self.attempts.len());
             }
             self.expire(now);
             self.refill(now, now >= duration)?;
-            if windowed {
-                phase = (now / phase_ns) as usize;
-                if let Some(&window) = loads.get(phase) {
-                    for conn in 0..self.peers.len() {
-                        let available = window.saturating_sub(self.peers[conn].outstanding);
-                        for _ in 0..available {
-                            let start = self.now();
-                            if start >= (phase as u64 + 1) * phase_ns {
-                                break;
-                            }
-                            self.offer(conn, start)?;
-                        }
-                    }
+            // Limit catch-up bursts so responses also get polled when behind.
+            for _ in 0..64 {
+                let Some(rate) = loads.get(phase) else { break };
+                let delta = in_phase * SEC / rate;
+                if delta >= phase_ns {
+                    phase += 1;
+                    in_phase = self.shard as u64;
+                    continue;
                 }
-            } else {
-                // Limit catch-up bursts so responses also get polled when behind.
-                for _ in 0..64 {
-                    let Some(rate) = loads.get(phase) else { break };
-                    let delta = in_phase * SEC / rate;
-                    if delta >= phase_ns {
-                        phase += 1;
-                        in_phase = self.shard as u64;
-                        continue;
-                    }
-                    let scheduled = phase as u64 * phase_ns + delta;
-                    if scheduled > now {
-                        break;
-                    }
-                    self.offer(self.attempts.len() % self.peers.len(), scheduled)?;
-                    in_phase += cfg.generators as u64;
+                let scheduled = phase as u64 * phase_ns + delta;
+                if scheduled > now {
+                    break;
                 }
+                self.offer(self.attempts.len() % self.peers.len(), scheduled)?;
+                in_phase += cfg.generators as u64;
             }
             if now >= duration && self.partial > 0 {
                 ensure!(
@@ -787,46 +620,23 @@ impl<'a> Client<'a> {
                 && self.waiting == 0
                 && self.partial == 0
             {
-                // Ordinary servers reply to every request. Drain even after
-                // expiry, without extending the interval or counting late work.
+                // Give late frames a brief chance to arrive. Overload can be silent.
                 let end = *drain_start.get_or_insert(now);
-                if cfg.redis || cfg.require_replies {
-                    if self.unanswered == 0 {
-                        ensure!(
-                            self.peers.iter().all(|p| p.input.is_empty()
-                                && p.redis_ids.is_empty()
-                                && p.owed == 0),
-                            "trailing partial response"
-                        );
-                        break;
-                    }
-                    ensure!(
-                        now - end < 10 * SEC,
-                        "{} replies missing after 10 s drain",
-                        self.unanswered
-                    );
-                } else if now - end >= 20 * MS {
+                if now - end >= 20 * MS {
                     break;
                 }
             }
             // Poll continuously on a dedicated load-generator CPU so the
             // refill timer is not rounded to a millisecond under silence.
-            if fds[0].fd < 0 && now >= cfg.stall_first_ms * MS {
-                fds[0].fd = self.peers[0].stream.as_raw_fd();
-            }
             let timeout = i32::from(drain_start.is_some());
             wait(&mut fds, timeout)?;
             for (conn, fd) in fds.iter().enumerate() {
                 if fd.revents != 0 {
                     // A single TCP read can release many live slots. Drain
                     // ready replies before the next pass refills the FIFO.
-                    while self.receive(conn, &mut scratch)? && paced {}
+                    while self.receive(conn, &mut scratch)? {}
                 }
             }
-        }
-        if cfg.adaptive_client {
-            self.feedback
-                .tick(cfg, self.now(), self.attempts.len(), true);
         }
         Ok(())
     }
@@ -838,34 +648,21 @@ impl<'a> Client<'a> {
             .map(|c| c.attempts.iter().peekable())
             .collect();
         let bins = cfg.phase_ms / cfg.sample_ms;
-        for phase in 0..cfg.rates.len() + cfg.windows.len() {
+        for phase in 0..cfg.rates.len() {
             let mut total = Counts::default();
-            let mut by_stream = cfg.stream_counts.then(|| vec![0; cfg.connections]);
             let start = phase as u64 * cfg.phase_ms;
             for i in 0..bins {
                 let ms = start + i * cfg.sample_ms;
                 let mut sample = Counts::default();
-                for (shard, iter) in streams.iter_mut().enumerate() {
+                for iter in &mut streams {
                     while let Some(a) = iter.next_if(|a| a.start < (ms + cfg.sample_ms) * MS) {
                         sample.record(a);
                         total.record(a);
-                        if let Some(counts) = &mut by_stream
-                            && matches!(a.outcome, Outcome::Hit | Outcome::Miss)
-                        {
-                            counts[a.conn * cfg.generators + shard] += 1;
-                        }
                     }
                 }
-                sample.report(cfg, phase, ms, cfg.sample_ms, "sample", None);
+                sample.report(cfg, phase, ms, cfg.sample_ms, "sample");
             }
-            total.report(
-                cfg,
-                phase,
-                start,
-                cfg.phase_ms,
-                "phase",
-                by_stream.as_deref(),
-            );
+            total.report(cfg, phase, start, cfg.phase_ms, "phase");
         }
         assert!(streams.iter_mut().all(|s| s.next().is_none()));
     }
@@ -924,8 +721,8 @@ pub fn bench(cfg: Bench) -> Result<()> {
         "invalid workload dimensions"
     );
     ensure!(
-        (1..=60_000_000).contains(&cfg.deadline_us) && cfg.hot_pct <= 100,
-        "invalid deadline or popularity"
+        (1..=60_000_000).contains(&cfg.deadline_us),
+        "invalid deadline"
     );
     ensure!(
         (1..=60_000).contains(&cfg.phase_ms)
@@ -934,30 +731,12 @@ pub fn bench(cfg: Bench) -> Result<()> {
         "phase-ms must be a multiple of sample-ms"
     );
     ensure!(
-        cfg.rates.len() + cfg.windows.len() <= 1000
-            && cfg.rates.iter().all(|r| (1..=10_000_000).contains(r))
-            && cfg.windows.iter().all(|w| (1..=4096).contains(w)),
+        cfg.rates.len() <= 1000 && cfg.rates.iter().all(|r| (1..=10_000_000).contains(r)),
         "invalid load schedule"
     );
     ensure!(
         cfg.generators > 0 && cfg.connections.is_multiple_of(cfg.generators),
         "generators must evenly divide connections"
-    );
-    ensure!(
-        cfg.generators == 1 || cfg.windows.is_empty(),
-        "multiple generators require fixed-rate scheduling"
-    );
-    ensure!(
-        cfg.max_unanswered == 0 || ((cfg.redis || cfg.require_replies) && cfg.windows.is_empty()),
-        "a client pipeline limit requires a fixed rate and a server that replies to every GET"
-    );
-    ensure!(
-        cfg.max_live == 0 || cfg.windows.is_empty(),
-        "max-live requires a fixed-rate schedule"
-    );
-    ensure!(
-        cfg.stall_first_ms == 0 || cfg.stall_first_ms < cfg.phase_ms * cfg.rates.len() as u64,
-        "stall-first-ms must end before the rate schedule does"
     );
     let mut starts = 0usize;
     for rate in &cfg.rates {
@@ -983,7 +762,7 @@ pub fn bench(cfg: Bench) -> Result<()> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
         let mut peer = Peer::new(stream);
-        peer.queue.ids.reserve(cfg.queue_capacity().max(1));
+        peer.queue.ids.reserve(cfg.queue_capacity());
         clients[i % cfg.generators].peers.push(peer);
     }
     let ready = Barrier::new(cfg.generators);
@@ -1014,7 +793,7 @@ pub fn bench(cfg: Bench) -> Result<()> {
             outputs.push(peer.output);
         }
     }
-    let mut report = json!({"kind":"client", "cpu_us":crate::net::cpu_us(),
+    let report = json!({"kind":"client", "cpu_us":crate::net::cpu_us(),
                "elapsed_us": clients[0].now()/1000,
                "sum_worker_peaks": clients.iter().map(|c| c.peak_unanswered).sum::<usize>(),
                "peak_live_total": limit.peak_after_drain(),
@@ -1029,14 +808,6 @@ pub fn bench(cfg: Bench) -> Result<()> {
                "verified_hits": clients.iter().map(|c| c.verified_hits).sum::<u64>(),
                "verified_misses": clients.iter().map(|c| c.verified_misses).sum::<u64>(),
                "unanswered": clients.iter().map(|c| c.unanswered).sum::<usize>()});
-    if cfg.client_trace {
-        report["client_trace"] = json!(
-            clients
-                .iter()
-                .map(|c| &c.feedback.trace)
-                .collect::<Vec<_>>()
-        );
-    }
     println!("{report}");
     Client::report(&clients);
     Ok(())

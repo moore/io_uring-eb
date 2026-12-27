@@ -1,7 +1,0 @@
-case,interval,policy,server,baseline,pairs,wins,ties,losses,delta_s,delta_pct,low_s,high_s,delta_p99_us,delta_cpu_us,delta_clocks
-tight300,steady,auto4_q4_live8,retire,retire-midpoint,6,2,0,4,-1131.1,-0.378456,-5221.0,9659.4,27.7765,0.006108,-1e-06
-tight300,steady,auto4_q4_live8,retire,retire-midpoint-check,6,5,0,1,604.4,0.203134,-2903.8,2558.6,-1.485,-0.017015,-0.007748
-tight300,steady,auto4_q4_live8,retire-midpoint,retire,6,4,0,2,1131.1,0.379923,-9659.4,5221.0,-27.7765,-0.006108,1e-06
-tight300,steady,auto4_q4_live8,retire-midpoint,retire-midpoint-check,6,4,0,2,1789.0,0.601756,-9125.8,3853.4,-23.1875,-0.018757,-0.007795
-tight300,steady,auto4_q4_live8,retire-midpoint-check,retire,6,1,0,5,-604.4,-0.202694,-2558.6,2903.8,1.485,0.017015,0.007748
-tight300,steady,auto4_q4_live8,retire-midpoint-check,retire-midpoint,6,2,0,4,-1789.0,-0.598156,-3853.4,9125.8,23.1875,0.018757,0.007795

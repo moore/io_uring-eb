@@ -1,9 +1,0 @@
-case,rep,clock,delta_timely,delta_reads,delta_admissions,delta_capacity_drops,delta_predicted_refusals,delta_late_answers,delta_late_refusals
-rate100,1,hybrid,-927,-778,-821,821,0,106,0
-rate100,2,hybrid,-1553,-1167,-1266,550,0,287,0
-rate100,3,hybrid,-109,3,1,-1,0,110,0
-rate100,4,hybrid,124,78,92,-92,0,-32,0
-rate20,1,hybrid,182,86,92,-146,0,-90,0
-rate20,2,hybrid,-10,-5,-7,7,0,3,0
-rate20,3,hybrid,-158,-90,-98,98,0,60,0
-rate20,4,hybrid,20,17,18,2,0,-2,0

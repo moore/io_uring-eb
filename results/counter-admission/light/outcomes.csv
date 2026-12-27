@@ -1,7 +1,0 @@
-case,policy,interval,server,repeats,offered,on_time,skipped,unsent,late,unanswered_sent,rejections
-tight100,auto16,steady,admission,6,6000000,5985445,0,0,2553,12002,0
-tight100,auto16,steady,admission-full,6,6000000,5993284,0,0,2006,4710,0
-tight100,auto16,steady,clock,6,6000000,5458537,0,6,99520,441937,0
-tight100,auto16,steady,full,6,6000000,5995146,0,0,1844,3010,0
-tight100,auto16,steady,off,6,6000000,5997309,0,0,1581,1110,0
-tight100,auto16,steady,redis,6,6000000,5997973,0,0,2027,0,0

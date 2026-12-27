@@ -1,7 +1,0 @@
-case,policy,interval,server,repeats,offered,on_time,skipped,unsent,late,unanswered_sent,rejections
-short100,pin4_q4,steady,retire,6,3600000,3304815,0,107,274411,20667,0
-short100,pin4_q4,steady,retire-predict,6,3600000,3370844,0,118,223439,1321,4278
-short100,pin4_q4,steady,retire-predict-long,6,3600000,1950631,0,105,114499,26,1534739
-short300,pin4_q4,steady,retire,6,10800000,3978102,0,437,2827930,3993531,0
-short300,pin4_q4,steady,retire-predict,6,10800000,3963274,0,315,2843203,3989861,3347
-short300,pin4_q4,steady,retire-predict-long,6,10800000,3904428,0,302,2829173,4063144,2953

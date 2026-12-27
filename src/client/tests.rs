@@ -18,15 +18,6 @@ fn reject_ambiguous_schedules_before_connecting() {
             "evenly divide connections",
         ),
         (["--rates", "201", "--generators", "2"], "starts per phase"),
-        (
-            ["--windows", "1", "--generators", "2"],
-            "fixed-rate scheduling",
-        ),
-        (
-            ["--rates", "200", "--max-unanswered", "4"],
-            "replies to every GET",
-        ),
-        (["--windows", "4", "--max-live", "4"], "fixed-rate schedule"),
     ] {
         assert!(
             bench(config(&args))
@@ -35,107 +26,6 @@ fn reject_ambiguous_schedules_before_connecting() {
                 .contains(message)
         );
     }
-}
-
-#[test]
-#[ignore = "requires loopback TCP"]
-fn expired_redis_get_retains_its_slot_and_id_until_the_reply() -> Result<()> {
-    let cfg = config(&[
-        "--redis",
-        "--max-unanswered",
-        "1",
-        "--rates",
-        "100",
-        "--deadline-us",
-        "10000000",
-        "--miss-every",
-        "1",
-        "--generators",
-        "2",
-    ]);
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let stream = TcpStream::connect(listener.local_addr()?)?;
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    let (mut server, _) = listener.accept()?;
-    let limit = LiveLimit::new(0);
-    let mut c = Client::new(&cfg, 1, 3, &limit);
-    c.peers.push(Peer::new(stream));
-    c.offer(0, 0)?;
-    c.expire(c.deadline);
-    assert_eq!(
-        (c.pending, c.peers[0].outstanding, c.peers[0].owed),
-        (0, 0, 1)
-    );
-    c.offer(0, c.now())?;
-    assert_eq!(c.attempts[1].outcome, Outcome::Limited);
-    assert_eq!(c.peers[0].redis_ids, [2]);
-    for index in [0, 2] {
-        if index == 2 {
-            c.offer(0, c.now())?;
-            assert_eq!(c.peers[0].redis_ids, [6]);
-        }
-        server.write_all(b"$-1\r\n")?;
-        while c.unanswered > 0 {
-            c.receive(0, &mut [0; 2])?;
-        }
-        assert_eq!((c.pending, c.peers[0].owed), (0, 0));
-    }
-    let mut counts = Counts::default();
-    for a in &c.attempts {
-        counts.record(a);
-    }
-    assert_eq!(
-        (counts.offered, counts.limited, counts.late, counts.misses),
-        (3, 1, 1, 1)
-    );
-    assert_eq!(
-        (counts.lag.len(), c.verified_misses, c.peak_unanswered),
-        (2, 2, 1)
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires loopback TCP"]
-fn live_cap_releases_on_timeout_without_losing_redis_reply_order() -> Result<()> {
-    let cfg = config(&[
-        "--redis",
-        "--max-live",
-        "1",
-        "--rates",
-        "100",
-        "--deadline-us",
-        "10000000",
-        "--miss-every",
-        "3",
-        "--bytes",
-        "0",
-    ]);
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let stream = TcpStream::connect(listener.local_addr()?)?;
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    let (mut server, _) = listener.accept()?;
-    let limit = LiveLimit::new(0);
-    let mut c = Client::new(&cfg, 0, 3, &limit);
-    c.peers.push(Peer::new(stream));
-    c.offer(0, 0)?;
-    c.offer(0, c.now())?;
-    c.expire(c.deadline);
-    c.offer(0, c.now())?;
-    assert_eq!(c.attempts[1].outcome, Outcome::Limited);
-    assert_eq!(c.peers[0].redis_ids, [1, 3]);
-    assert_eq!((c.peak_live_per_stream, c.peak_unanswered), (1, 2));
-    server.write_all(b"$0\r\n\r\n$-1\r\n")?;
-    while c.unanswered > 1 {
-        c.receive(0, &mut [0; 1])?;
-    }
-    assert_eq!((c.attempts[0].outcome, c.pending), (Outcome::Late, 1));
-    while c.unanswered > 0 {
-        c.receive(0, &mut [0; 1])?;
-    }
-    assert_eq!((c.attempts[2].outcome, c.pending), (Outcome::Miss, 0));
-    assert_eq!((c.verified_hits, c.verified_misses), (1, 1));
-    Ok(())
 }
 
 #[test]
@@ -172,6 +62,9 @@ fn invalid_pacing_combinations() {
         &["--batch-size", "0"][..],
         &["--batch-size", "65"],
         &["--backlog", "4097"],
+        &["--batch-wait-us", "0"],
+        &["--max-live", "1"],
+        &["--max-live-total", "0"],
         &["--batch-wait-us", "1", "--batch-size", "1"],
         &[
             "--batch-wait-us",
@@ -185,93 +78,41 @@ fn invalid_pacing_combinations() {
         let cfg = config(&[&["--rates", "100"][..], args].concat());
         assert!(cfg.validate_pacing().is_err());
     }
-    for args in [
-        ["--windows", "3", "--backlog", "2"],
-        ["--windows", "3", "--max-live-total", "4"],
-        ["--max-unanswered", "4", "--batch-size", "8"],
-    ] {
-        let base = if args[0] == "--windows" {
-            &[][..]
-        } else {
-            &["--rates", "10"][..]
-        };
-        assert!(
-            crate::Cli::try_parse_from(
-                ["test", "bench"]
-                    .into_iter()
-                    .chain(base.iter().copied())
-                    .chain(args)
-            )
-            .is_err()
-        );
-    }
 }
 
 #[test]
-fn collection_stops_at_size_timer_or_half_budget() {
-    let mut cfg = config(&[
-        "--rates",
-        "100",
-        "--deadline-us",
-        "501",
-        "--batch-wait-us",
-        "500",
-        "--batch-size",
-        "4",
-    ]);
-    assert_eq!(cfg.queue_capacity(), 4);
-    let mut q = Queue::default();
-    q.ids.push_back(0);
-    assert!(!q.should_flush(&cfg, 250_499, cfg.batch_size, 1));
-    assert!(q.should_flush(&cfg, 250_500, cfg.batch_size, 1));
+fn adaptive_client_defaults_and_queue_bounds() {
+    let cfg = config(&["--rates", "20000"]);
+    cfg.validate_pacing().unwrap();
+    assert_eq!(
+        (cfg.connections, cfg.generators, cfg.deadline_us),
+        (8, 4, 2000)
+    );
+    assert_eq!(
+        (
+            cfg.max_live,
+            cfg.queue_capacity(),
+            cfg.batch_size,
+            cfg.batch_wait_us
+        ),
+        (16, 16, 16, 1000)
+    );
+}
+
+#[test]
+fn full_refills_need_capacity_or_an_expired_timer() {
+    let mut cfg = config(&["--rates", "10", "--batch-size", "4", "--deadline-us", "501"]);
+    let mut q = Queue {
+        ids: (0..4).collect(),
+    };
+    assert!(!q.should_flush(&cfg, 200_000, 4, 3));
+    assert!(q.should_flush(&cfg, 200_000, 4, 4));
+    q.pop();
+    assert!(!q.should_flush(&cfg, 250_499, 4, 4));
+    assert!(q.should_flush(&cfg, 250_500, 4, 1));
     cfg.batch_wait_us = 150;
-    assert!(!q.should_flush(&cfg, 149_999, cfg.batch_size, 1));
-    assert!(q.should_flush(&cfg, 150_000, cfg.batch_size, 1));
-    q.ids.extend([1, 2, 3]);
-    assert!(q.should_flush(&cfg, 0, cfg.batch_size, 1));
-    q.ready = true;
-    assert_eq!(q.pop(), 0);
-    assert!(q.should_flush(&cfg, 0, cfg.batch_size, 1));
-    for _ in 0..3 {
-        q.pop();
-    }
-    q.ids.push_back(4);
-    assert!(!q.should_flush(&cfg, 0, cfg.batch_size, 1));
-    cfg.batch_wait_us = 0;
-    assert!(q.should_flush(&cfg, 0, cfg.batch_size, 1));
-}
-
-#[test]
-#[ignore = "requires loopback TCP"]
-fn idle_stream_flushes_at_half_the_original_budget_without_a_new_arrival() -> Result<()> {
-    let cfg = config(&[
-        "--rates",
-        "10",
-        "--deadline-us",
-        "10000000",
-        "--batch-size",
-        "4",
-        "--batch-wait-us",
-        "7000000",
-    ]);
-    let limit = LiveLimit::new(1);
-    let mut client = Client::new(&cfg, 0, 1, &limit);
-    let (peer, mut rx) = socket_pair()?;
-    client.peers.push(peer);
-    // The generator was already one second late. Collection must end five
-    // seconds after the scheduled start, even if nothing else is received.
-    client.start = Instant::now() - Duration::from_secs(1);
-    client.offer(0, 0)?;
-    client.refill(client.deadline / 2 - 1, false)?;
-    assert_eq!((client.waiting, client.pending), (1, 0));
-    client.start = Instant::now() - Duration::from_secs(5);
-    client.refill(client.deadline / 2, false)?;
-    let req = read_get(&mut rx)?;
-    assert!(req.id == 1 && req.budget <= cfg.deadline_us / 2);
-    assert_eq!((client.waiting, client.pending), (0, 1));
-    client.expire(client.deadline);
-    assert_eq!(limit.peak_after_drain(), Some(1));
-    Ok(())
+    assert!(!q.should_flush(&cfg, 149_999, 4, 1));
+    assert!(q.should_flush(&cfg, 150_000, 4, 1));
 }
 
 #[test]
@@ -296,7 +137,7 @@ fn simultaneous_generators_never_overspend_the_shared_limit() {
             .sum::<usize>()
     });
     assert_eq!(acquired, 7);
-    assert_eq!(limit.peak_after_drain(), Some(7));
+    assert_eq!(limit.peak_after_drain(), 7);
     assert_eq!(limit.reserve(10), 7);
     assert!(limit.full());
     assert_eq!(limit.reserve(2), 0);
@@ -315,32 +156,31 @@ impl Write for Blocked {
 
 #[test]
 fn split_writes_commit_exactly_the_touched_frames() -> Result<()> {
-    for frame in [wire::QUERY, resp::QUERY] {
-        let bytes: Vec<_> = (0..frame * 4).map(|i| i as u8).collect();
-        for split in 1..bytes.len() {
-            let mut out = Output::default();
-            assert_eq!(out.send(&mut Blocked, &bytes, frame)?, 0);
-            assert!(!out.pending());
-            let mut prefix = vec![0; split];
-            let n = out.send(&mut &mut prefix[..], &bytes, frame)?;
-            assert_eq!(n, split.div_ceil(frame));
-            if out.pending() {
-                out.finish(&mut Blocked)?;
-                assert!(out.pending());
-            }
-            // Send the suffix a byte at a time. Untouched frames have not
-            // been copied, so they can still be rebuilt with fresh budgets.
-            while out.pending() {
-                let mut one = [0];
-                out.finish(&mut &mut one[..])?;
-                prefix.push(one[0]);
-            }
-            assert_eq!(prefix, bytes[..n * frame]);
-            assert_eq!(out.largest, n);
-        }
+    let frame = wire::QUERY;
+    let bytes: Vec<_> = (0..frame * 4).map(|i| i as u8).collect();
+    for split in 1..bytes.len() {
         let mut out = Output::default();
-        assert!(out.send(&mut &mut [][..], &bytes, frame).is_err());
+        assert_eq!(out.send(&mut Blocked, &bytes)?, 0);
+        assert!(!out.pending());
+        let mut prefix = vec![0; split];
+        let n = out.send(&mut &mut prefix[..], &bytes)?;
+        assert_eq!(n, split.div_ceil(frame));
+        if out.pending() {
+            out.finish(&mut Blocked)?;
+            assert!(out.pending());
+        }
+        // Send the suffix a byte at a time. Untouched frames have not
+        // been copied, so they can still be rebuilt with fresh budgets.
+        while out.pending() {
+            let mut one = [0];
+            out.finish(&mut &mut one[..])?;
+            prefix.push(one[0]);
+        }
+        assert_eq!(prefix, bytes[..n * frame]);
+        assert_eq!(out.largest, n);
     }
+    let mut out = Output::default();
+    assert!(out.send(&mut &mut [][..], &bytes).is_err());
     Ok(())
 }
 
@@ -363,6 +203,8 @@ fn read_get(rx: &mut TcpStream) -> Result<wire::Request> {
 #[ignore = "requires loopback TCP"]
 fn grouped_refill_is_fifo_and_preserves_original_deadlines() -> Result<()> {
     let cfg = config(&[
+        "--generators",
+        "1",
         "--rates",
         "100",
         "--max-live",
@@ -404,6 +246,7 @@ fn grouped_refill_is_fifo_and_preserves_original_deadlines() -> Result<()> {
             c.receive(0, &mut [0; HEADER])?;
         }
     }
+    c.feedback.pace.batch = 2;
     c.start = Instant::now() - Duration::from_millis(25);
     c.refill(c.now(), false)?;
     assert_eq!((c.pending, c.waiting, c.peers[0].output.writes), (2, 0, 4));
@@ -414,7 +257,7 @@ fn grouped_refill_is_fifo_and_preserves_original_deadlines() -> Result<()> {
         assert!(req.budget <= cfg.deadline_us - if id > 3 { 25000 } else { 10000 });
     }
     c.expire(c.deadline);
-    assert_eq!(limit.peak_after_drain(), Some(2));
+    assert_eq!(limit.peak_after_drain(), 2);
     Ok(())
 }
 
@@ -422,10 +265,14 @@ fn grouped_refill_is_fifo_and_preserves_original_deadlines() -> Result<()> {
 #[ignore = "requires loopback TCP"]
 fn silence_expires_waiting_and_late_id_cannot_release_a_new_slot() -> Result<()> {
     let cfg = config(&[
+        "--generators",
+        "1",
         "--rates",
         "100",
         "--max-live-total",
         "1",
+        "--batch-size",
+        "2",
         "--backlog",
         "2",
         "--deadline-us",
@@ -458,186 +305,30 @@ fn silence_expires_waiting_and_late_id_cannot_release_a_new_slot() -> Result<()>
     assert!(limit.full());
     other.write_all(&wire::header(3, Status::Miss, 0))?;
     c.receive(1, &mut [0; HEADER])?;
-    assert_eq!(limit.peak_after_drain(), Some(1));
+    assert_eq!(limit.peak_after_drain(), 1);
     assert_eq!((c.pending, c.waiting, c.unanswered), (0, 0, 0));
     Ok(())
 }
 
 #[test]
-#[ignore = "requires loopback TCP"]
-fn redis_timer_ends_early_for_capacity_backlog_and_drains_partial_group() -> Result<()> {
-    let cfg = config(&[
-        "--rates",
-        "100",
-        "--redis",
-        "--max-live",
-        "2",
-        "--batch-size",
-        "2",
-        "--batch-wait-us",
-        "5000000",
-        "--deadline-us",
-        "10000000",
-        "--miss-every",
-        "1",
-    ]);
-    let limit = LiveLimit::new(2);
-    let mut c = Client::new(&cfg, 0, 4, &limit);
-    let (peer, mut rx) = socket_pair()?;
-    c.peers.push(peer);
-    c.offer(0, 0)?;
-    assert_eq!(c.peers[0].output.writes, 0);
-    c.offer(0, 0)?;
-    c.offer(0, 0)?;
-    assert_eq!((c.peers[0].output.writes, c.waiting), (1, 1));
-    rx.write_all(b"$-1\r\n")?;
-    while c.pending == 2 {
-        c.receive(0, &mut [0; 2])?;
-    }
-    c.refill(c.now(), false)?;
-    assert_eq!(c.peers[0].redis_ids, [2, 3]);
-    rx.write_all(b"$-1\r\n$-1\r\n")?;
-    while c.pending > 0 {
-        c.receive(0, &mut [0; 10])?;
-    }
-    c.offer(0, 0)?;
-    c.refill(c.now(), true)?;
-    assert_eq!(c.peers[0].redis_ids, [4]);
-    let mut data = [0; resp::QUERY * 4];
-    rx.read_exact(&mut data)?;
-    for (i, frame) in data.as_chunks::<{ resp::QUERY }>().0.iter().enumerate() {
-        assert_eq!(*frame, resp::get(cfg.key(i as u64 + 1)));
-    }
-    c.expire(c.deadline);
-    assert_eq!(limit.peak_after_drain(), Some(2));
-    Ok(())
-}
-
-#[test]
-fn retirement_preset_selects_the_adaptive_client_and_accepts_smaller_limits() {
-    let cfg = config(&["--rates", "20000", "--preset", "retire", "--client-trace"]);
-    cfg.validate_pacing().unwrap();
-    assert!(cfg.adaptive_client && cfg.client_trace);
-    assert_eq!(
-        (cfg.connections, cfg.generators, cfg.deadline_us),
-        (8, 4, 2000)
-    );
-    assert_eq!(
-        (
-            cfg.max_live,
-            cfg.max_live_total,
-            cfg.queue_capacity(),
-            cfg.batch_size,
-            cfg.batch_wait_us
-        ),
-        (16, 256, 16, 16, 1000)
-    );
-    let short = config(&[
-        "--preset",
-        "retire",
-        "--rates",
-        "100000",
-        "--deadline-us",
-        "500",
-        "--max-live",
-        "8",
-        "--batch-size",
-        "4",
-        "--backlog",
-        "4",
-    ]);
-    short.validate_pacing().unwrap();
-    assert_eq!(
-        (
-            short.deadline_us,
-            short.max_live,
-            short.batch_size,
-            short.queue_capacity()
-        ),
-        (500, 8, 4, 4)
-    );
-    for args in [
-        vec!["--windows", "1"],
-        vec!["--rates", "10", "--full-refill"],
-    ] {
-        assert!(
-            crate::Cli::try_parse_from(
-                ["test", "bench", "--preset", "retire"]
-                    .into_iter()
-                    .chain(args)
-            )
-            .is_err()
-        );
-    }
-}
-
-#[test]
-fn feedback_is_opt_in_and_respects_cli_bounds() {
-    let fixed = config(&["--rates", "1"]);
-    assert!(!fixed.adaptive_client);
-    assert_eq!(
-        (
-            fixed.max_live,
-            fixed.batch_size,
-            fixed.batch_wait_us,
-            fixed.queue_capacity()
-        ),
-        (0, 8, 0, 0)
-    );
-    let auto = config(&["--rates", "1", "--adaptive-client"]);
-    assert_eq!(
-        (
-            auto.max_live,
-            auto.batch_size,
-            auto.batch_wait_us,
-            auto.queue_capacity()
-        ),
-        (32, 16, 1000, 16)
-    );
-    for extra in [
-        ["--max-live", "0"],
-        ["--batch-wait-us", "0"],
-        ["--batch-size", "1"],
-        ["--backlog", "15"],
-    ] {
-        let args = [&["--rates", "10", "--adaptive-client"][..], &extra].concat();
-        assert!(config(&args).validate_pacing().is_err());
-    }
-    for args in [
-        &["--windows", "4", "--adaptive-client"][..],
-        &[
-            "--rates",
-            "40",
-            "--adaptive-client",
-            "--max-unanswered",
-            "8",
-        ],
-        &["--rates", "40", "--client-trace"],
-    ] {
-        assert!(
-            crate::Cli::try_parse_from(["test", "bench"].into_iter().chain(args.iter().copied()))
-                .is_err()
-        );
-    }
-}
-
-#[test]
 fn feedback_adjusts_after_observations_and_ignores_future_rates() {
     let cfg = config(&[
-        "--adaptive-client",
+        "--generators",
+        "1",
         "--rates",
         "1",
         "--connections",
         "1",
-        "--client-trace",
+        "--max-live",
+        "32",
     ]);
     let mut f = Feedback::new(&cfg);
     let single = Pace { live: 8, batch: 1 };
     assert_eq!(f.pace, single);
     f.events.good = 440;
-    f.tick(&cfg, 20 * MS - 1, 500, false);
+    f.tick(&cfg, 20 * MS - 1, 500);
     assert_eq!(f.pace, single);
-    f.tick(&cfg, 20 * MS, 500, false);
+    f.tick(&cfg, 20 * MS, 500);
     assert_eq!(
         f.pace,
         Pace {
@@ -646,13 +337,13 @@ fn feedback_adjusts_after_observations_and_ignores_future_rates() {
         }
     );
     for _ in 0..24 {
-        f.written(16, 0);
+        f.written(16);
     }
-    f.tick(&cfg, 40 * MS, 1000, false);
+    f.tick(&cfg, 40 * MS, 1000);
     assert_eq!(f.pace.live, 16);
     // A timely stream can expand again after a stall.
     f.events.good = 428;
-    f.tick(&cfg, 60 * MS, 1500, false);
+    f.tick(&cfg, 60 * MS, 1500);
     assert_eq!(
         f.pace,
         Pace {
@@ -660,20 +351,15 @@ fn feedback_adjusts_after_observations_and_ignores_future_rates() {
             batch: 16
         }
     );
-    f.tick(&cfg, 80 * MS, 1650, false);
+    f.tick(&cfg, 80 * MS, 1650);
     assert_eq!(f.pace, single);
-    f.tick(&cfg, 81 * MS, 1652, true);
-    let t = json!(f.trace);
-    assert_eq!(t["count"], 5);
-    assert_eq!(t["windows"][1]["good"], 0);
-    assert_eq!(t["windows"][1]["sent"], 384);
-    assert_eq!(t["windows"][4]["offered"], 2);
 }
 
 #[test]
 fn feedback_uses_the_deadline_fill_ratio_and_wait_time() {
     let cfg = config(&[
-        "--adaptive-client",
+        "--generators",
+        "1",
         "--rates",
         "1",
         "--connections",
@@ -683,19 +369,20 @@ fn feedback_uses_the_deadline_fill_ratio_and_wait_time() {
     ]);
     let mut f = Feedback::new(&cfg);
     f.events.good = 240;
-    f.tick(&cfg, 20 * MS, 250, false);
+    f.tick(&cfg, 20 * MS, 250);
     assert_eq!(f.pace, Pace { live: 8, batch: 4 });
     for (i, wait_ns) in [0, 200_000].into_iter().enumerate() {
         f.events.good = 220;
         for _ in 0..120 {
-            f.written(2, 0);
+            f.written(2);
         }
         f.events.queue_ns = 240 * wait_ns;
-        f.tick(&cfg, (i as u64 + 2) * 20 * MS, (i + 2) * 250, false);
+        f.tick(&cfg, (i as u64 + 2) * 20 * MS, (i + 2) * 250);
         assert_eq!(f.pace.live, [8, 10][i]);
     }
     let tight = config(&[
-        "--adaptive-client",
+        "--generators",
+        "1",
         "--rates",
         "1",
         "--connections",
@@ -707,49 +394,18 @@ fn feedback_uses_the_deadline_fill_ratio_and_wait_time() {
     ]);
     let mut f = Feedback::new(&tight);
     f.events.good = 600;
-    f.tick(&tight, 20 * MS, 600, false);
+    f.tick(&tight, 20 * MS, 600);
     assert_eq!(f.pace, Pace { live: 3, batch: 3 });
-}
-
-#[test]
-fn full_refills_need_capacity_or_an_expired_timer() {
-    for flags in [
-        &["--rates", "10", "--adaptive-client", "--batch-size", "4"][..],
-        &[
-            "--rates",
-            "10",
-            "--full-refill",
-            "--batch-size",
-            "4",
-            "--batch-wait-us",
-            "1000",
-        ],
-    ] {
-        let cfg = config(flags);
-        let mut q = Queue {
-            ids: (0..4).collect(),
-            ready: true,
-        };
-        assert!(!q.should_flush(&cfg, 200_000, 4, 3));
-        assert!(q.should_flush(&cfg, 200_000, 4, 4));
-        q.pop();
-        assert!(!q.should_flush(&cfg, 200_000, 4, 4));
-        assert!(q.should_flush(&cfg, 1_000_000, 4, 1));
-    }
-    assert!(
-        config(&["--rates", "10", "--full-refill"])
-            .validate_pacing()
-            .is_err()
-    );
 }
 
 #[test]
 #[ignore = "requires loopback TCP"]
 fn shrinking_the_window_preserves_old_slots_and_releases_on_reply() -> Result<()> {
     let cfg = config(&[
+        "--generators",
+        "1",
         "--rates",
         "10",
-        "--adaptive-client",
         "--deadline-us",
         "10000000",
         "--batch-wait-us",
@@ -782,7 +438,7 @@ fn shrinking_the_window_preserves_old_slots_and_releases_on_reply() -> Result<()
     assert_eq!(read_get(&mut rx)?.id, 4);
     assert_eq!(read_get(&mut rx)?.id, 5);
     c.expire(c.deadline);
-    assert_eq!(limit.peak_after_drain(), Some(4));
+    assert_eq!(limit.peak_after_drain(), 4);
     Ok(())
 }
 
@@ -790,9 +446,10 @@ fn shrinking_the_window_preserves_old_slots_and_releases_on_reply() -> Result<()
 #[ignore = "requires loopback TCP"]
 fn a_sparse_stream_stops_collecting_before_the_next_tick() -> Result<()> {
     let cfg = config(&[
+        "--generators",
+        "1",
         "--rates",
         "10",
-        "--adaptive-client",
         "--deadline-us",
         "10000000",
         "--batch-wait-us",
@@ -817,6 +474,6 @@ fn a_sparse_stream_stops_collecting_before_the_next_tick() -> Result<()> {
     assert_eq!(read_get(&mut rx)?.id, 2);
     assert_eq!(c.feedback.pace.batch, 16);
     c.expire(c.deadline + 1_000_000);
-    assert_eq!(limit.peak_after_drain(), Some(2));
+    assert_eq!(limit.peak_after_drain(), 2);
     Ok(())
 }

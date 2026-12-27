@@ -1,671 +1,351 @@
-//! Run with cargo test -- --ignored. Keep the fixture on a real filesystem.
+//! Real loopback and io_uring checks. Run with cargo test -- --include-ignored.
 use super::*;
-use crate::{fixture, wire::query};
-use std::{thread, time::Duration};
+use crate::{Cli, Command, fixture};
+use clap::Parser;
+use std::time::Duration;
 
-fn server(bytes: u32, clients: usize) -> Result<(tempfile::TempDir, Server)> {
-    configured(bytes, clients, Options::default())
-}
-
-fn configured(
-    bytes: u32,
-    clients: usize,
-    transfer: Options,
-) -> Result<(tempfile::TempDir, Server)> {
-    let root = tempfile::tempdir_in("target")?;
-    let dir = root.path().join("db");
-    fixture::build(&dir, 4, bytes)?;
-    let s = Server::new(Config {
-        dir,
-        preset: None,
-        addr: "127.0.0.1:0".parse()?,
-        clients,
-        linked: false,
-        transfer,
-        writes: Writes::Single,
-        no_pipe_probe: false,
-        profile: false,
-        clock: Clock::Precise,
-        residence_audit: false,
-        sample_audit: false,
-        server_batch: ServerBatch::Off,
-        server_batch_size: 16,
-        batch_audit: false,
-        queue: 8,
-        pipes: 8,
-        depth: 4,
-        per_connection: 4,
-        admission: admission::AdmissionOptions::default(),
-        outbound: 64 << 20,
-        wait_us: 5,
-        service_us: 30,
-        trace_ms: 0,
-    })?;
-    Ok((root, s))
-}
-
-fn options(args: &str) -> Options {
-    use clap::Parser;
-    let cli = crate::Cli::parse_from(
-        ["test", "serve", "fixture"]
+fn config(args: &[&str]) -> Config {
+    let cli = Cli::parse_from(
+        ["test", "serve", "snapshot", "--addr", "127.0.0.1:0"]
             .into_iter()
-            .chain(args.split_whitespace()),
+            .chain(args.iter().copied()),
     );
-    let crate::Command::Serve(cfg) = cli.command else {
+    let Command::Serve(cfg) = cli.command else {
         unreachable!()
     };
-    cfg.transfer
+    cfg
 }
 
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn ready_writes_remain_ordered_after_short_writev() -> Result<()> {
-    let opts = options("--transfer buffer --read-mode direct --write-mode direct");
-    let width = HEADER + 512;
-    for prefix in [0, 3, width, width + 5, width + HEADER + 41, 2 * width] {
-        let (_root, mut s) = configured(512, 1, opts)?;
-        s.cfg.writes = Writes::Batch;
-        let mut client = connect(&s)?;
-        s.accept()?;
-        for key in 0..4 {
-            s.admit(
-                0,
-                Request {
-                    id: key,
-                    key: Some(key),
-                    budget: 2_000_000,
-                },
-            )?;
-        }
-        s.dispatch()?;
-        s.complete()?;
-        if prefix > 0 {
-            let ids: Vec<_> = s.conns[0].ready.iter().copied().collect();
-            s.conns[0].writer = s.conns[0].ready.pop_front();
-            let frames: Vec<_> = ids
-                .iter()
-                .flat_map(|&slot| s.ring.frame(slot, width).iter().copied())
-                .collect();
-            s.conns[0].stream.write_all(&frames[..prefix])?;
-            s.record_batch(0, &ids, prefix);
-            s.complete()?;
-        }
-        s.write_ready(0)?;
-        let handle = thread::spawn(move || s.run());
-        for key in 0..4 {
-            check(&mut client, key, key, 512)?;
-        }
-        drop(client);
-        let stats = handle.join().unwrap()?;
-        assert_eq!((stats.completed, stats.io_errors), (4, 0));
-        if prefix == 0 {
-            assert_eq!((stats.grouped_calls, stats.grouped_frames), (1, 4));
-        }
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn groups_stop_at_expiry_and_serve_later_ready_frames() -> Result<()> {
-    let opts = options("--transfer buffer --read-mode direct --write-mode direct");
-    for strategy in [Writes::Batch, Writes::Drain] {
-        let (_root, mut s) = configured(4096, 1, opts)?;
-        s.cfg.writes = strategy;
-        s.cfg.no_pipe_probe = true;
-        let mut client = connect(&s)?;
-        s.accept()?;
-        for key in 0..4 {
-            s.admit(
-                0,
-                Request {
-                    id: key,
-                    key: Some(key),
-                    budget: 2_000_000,
-                },
-            )?;
-        }
-        s.dispatch()?;
-        s.complete()?;
-        s.jobs[s.conns[0].ready[1]].end = Deadline(0);
-        s.write_ready(0)?;
-        let handle = thread::spawn(move || s.run());
-        for key in [0, 2, 3] {
-            check(&mut client, key, key, 4096)?;
-        }
-        drop(client);
-        let stats = handle.join().unwrap()?;
-        assert_eq!(
-            (stats.completed, stats.dropped_output, stats.io_errors),
-            (3, 1, 0)
-        );
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn policy_clock_drops_accounting_but_checks_expiry_before_output() -> Result<()> {
-    let opts = options("--transfer buffer --read-mode direct --write-mode direct");
-    for (clock, reads) in [(Clock::Precise, 6), (Clock::Policy, 4)] {
-        let (_root, mut s) = configured(4096, 1, opts)?;
-        s.cfg.clock = clock;
-        let mut client = connect(&s)?;
-        s.accept()?;
-        for key in [0, 1] {
-            s.admit(
-                0,
-                Request {
-                    id: key,
-                    key: Some(key),
-                    budget: 2_000_000,
-                },
-            )?;
-            s.dispatch()?;
-            s.complete()?;
-            if key == 1 {
-                s.jobs[s.conns[0].ready[0]].end = Deadline(0);
-            }
-            s.write_ready(0)?;
-            s.complete()?;
-            if key == 0 {
-                assert_eq!(s.clock_reads.get(), reads);
-                check(&mut client, key, key, 4096)?;
-            }
-        }
-        assert_eq!((s.stats.completed, s.stats.dropped_output), (1, 1));
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn transfer_controls_preserve_frames_and_drain_every_slot() -> Result<()> {
-    for flags in [
-        "--read-mode direct",
-        "--write-mode direct",
-        "--read-mode direct --write-mode direct",
-        "--transfer buffer",
-        "--transfer buffer --read-mode direct",
-        "--transfer buffer --write-mode direct",
-        "--transfer buffer --read-mode direct --write-mode direct",
-        "--transfer buffer --read-mode worker",
-        "--transfer buffer --write-mode worker",
-        "--transfer buffer --read-mode worker --write-mode worker",
-        "--transfer split",
-        "--transfer split --read-mode direct --write-mode direct",
-        "--transfer writev --read-mode direct --write-mode direct",
-        "--transfer memory --read-mode direct --write-mode direct",
-    ] {
-        for bytes in [0, 4096, 151_003] {
-            let (_root, s) = configured(bytes, 1, options(flags))?;
-            let mut client = connect(&s)?;
-            let handle = thread::spawn(move || s.run());
-            for batch in 0..4 {
-                let mut pending = std::collections::HashMap::new();
-                let mut buf = Vec::new();
-                for key in [3, 1, 4, 0] {
-                    let id = batch * 5 + key + 1;
-                    pending.insert(id, key);
-                    buf.extend(query(id, 2_000_000, key));
-                }
-                client.write_all(&buf)?;
-                while !pending.is_empty() {
-                    let mut header = [0; HEADER];
-                    client.read_exact(&mut header)?;
-                    let id = u64::from_be_bytes(header[..8].try_into()?);
-                    let key = pending.remove(&id).expect("unknown or duplicate ID");
-                    let (status, len) = if key == 4 {
-                        (Status::Miss, 0)
-                    } else {
-                        (Status::Hit, bytes)
-                    };
-                    assert_eq!(header, wire::header(id, status, len), "{flags}");
-                    let mut body = vec![0; len as usize];
-                    client.read_exact(&mut body)?;
-                    let mut expected = vec![0; body.len()];
-                    fixture::pattern(key, &mut expected);
-                    assert!(body == expected, "{flags} sent the wrong bytes");
-                }
-            }
-            drop(client);
-            let stats = handle.join().unwrap()?;
-            assert_eq!(
-                (stats.completed, stats.hit_completions, stats.io_errors),
-                (16, 12, 0)
-            );
-        }
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn buffered_disconnect_while_writing_keeps_the_other_stream_usable() -> Result<()> {
-    for flags in [
-        "--transfer buffer",
-        "--transfer buffer --write-mode worker",
-        "--transfer writev --read-mode direct --write-mode direct",
-    ] {
-        let (_root, s) = configured(2 << 20, 2, options(flags))?;
-        let mut slow = connect(&s)?;
-        let mut fast = connect(&s)?;
-        let handle = thread::spawn(move || s.run());
-        for id in 1..=4 {
-            slow.write_all(&query(id, 2_000_000, 2))?;
-        }
-        slow.read_exact(&mut [0])?;
-        drop(slow);
-        fast.write_all(&query(10, 2_000_000, 1))?;
-        check(&mut fast, 10, 1, 2 << 20)?;
-        drop(fast);
-        assert!(handle.join().unwrap()?.completed >= 1);
-    }
-    Ok(())
+fn server(size: u32, args: &[&str]) -> Result<(tempfile::TempDir, Server)> {
+    let tmp = tempfile::tempdir()?;
+    let mut cfg = config(args);
+    cfg.dir = tmp.path().join("data");
+    fixture::build(&cfg.dir, 4, size)?;
+    Ok((tmp, Server::new(cfg)?))
 }
 
 fn connect(s: &Server) -> Result<TcpStream> {
-    let client = TcpStream::connect(s.listener.local_addr()?)?;
-    client.set_read_timeout(Some(Duration::from_secs(3)))?;
-    client.set_nodelay(true)?;
-    Ok(client)
+    let stream = TcpStream::connect(s.listener.local_addr()?)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
 }
 
-fn check(client: &mut TcpStream, id: u64, key: u64, bytes: u32) -> Result<()> {
-    let mut got = [0; HEADER];
-    client.read_exact(&mut got)?;
-    let status = if key >= 4 { Status::Miss } else { Status::Hit };
-    assert_eq!(got, wire::header(id, status, bytes));
-    let mut body = vec![0; bytes as usize];
-    client.read_exact(&mut body)?;
-    let mut expected = vec![0; bytes as usize];
-    fixture::pattern(key, &mut expected);
-    assert_eq!(body.len(), expected.len());
-    assert!(body == expected, "wrong bytes for key {key}");
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn linked_hit_miss_empty_and_multi_chunk() -> Result<()> {
-    for bytes in [4093, 0, 149_999] {
-        let (_root, mut s) = server(bytes, 1)?;
-        s.cfg.linked = true;
-        let pipe_size = s.free[0].capacity;
-        let mut client = connect(&s)?;
-        let handle = thread::spawn(move || s.run());
-        for id in 1..=6 {
-            let key = if id == 3 { 99 } else { id % 4 };
-            client.write_all(&query(id, 2_000_000, key))?;
-            check(&mut client, id, key, if key == 99 { 0 } else { bytes })?;
-        }
-        drop(client);
-        let stats = handle.join().unwrap()?;
-        assert_eq!(stats.io_errors, 0);
-        if bytes > 0 && bytes <= pipe_size {
-            assert_eq!(stats.full_chains, 5)
-        }
-        if bytes > pipe_size {
-            assert!(stats.file_reads > 5)
-        }
-        if bytes == 0 {
-            assert_eq!(stats.file_reads, 0)
-        }
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn first_splice_gated_until_second_frame_arrives() -> Result<()> {
-    let (_root, mut s) = server(4096, 1)?;
-    let (gate, mut unlock) = io::pipe()?;
-    // An unsignalled POLL_ADD is linked before the first file splice.
-    s.ring.gate = Some((4096, gate));
-    let mut client = connect(&s)?;
-    let handle = thread::spawn(move || s.run());
-    client.write_all(&[query(1, 2_000_000, 1), query(2, 2_000_000, 2)].concat())?;
-    check(&mut client, 2, 2, 4096)?;
-    unlock.write_all(&[1])?;
-    check(&mut client, 1, 1, 4096)?;
-    drop(client);
-    let stats = handle.join().unwrap()?;
-    assert_eq!(stats.max_reads, 2);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn late_fill_is_discarded_and_reused_slot_is_clean() -> Result<()> {
-    let (_root, mut s) = server(4096, 1)?;
-    let (gate, mut unlock) = io::pipe()?;
-    s.ring.gate = Some((4096, gate));
-    let mut client = connect(&s)?;
-    let handle = thread::spawn(move || s.run());
-    client.write_all(&[query(1, 50_000, 1), query(2, 2_000_000, 2)].concat())?;
-    check(&mut client, 2, 2, 4096)?;
-    thread::sleep(Duration::from_millis(70));
-    unlock.write_all(&[1])?;
-    for id in 3..25 {
-        client.write_all(&query(id, 2_000_000, 3))?;
-        check(&mut client, id, 3, 4096)?;
-    }
-    drop(client);
-    let stats = handle.join().unwrap()?;
-    assert_eq!(stats.dropped_output, 1);
-    assert_eq!(stats.discarded_pipes, 1);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn stalled_reader_cannot_own_all_pipes_and_disconnect_drains() -> Result<()> {
-    let bytes = 2 << 20;
-    let (_root, s) = server(bytes, 2)?;
-    let mut slow = connect(&s)?;
-    let mut other = connect(&s)?;
-    let handle = thread::spawn(move || s.run());
-    for id in 0..16 {
-        slow.write_all(&query(id, 2_000_000, id % 4))?;
-    }
-    let mut first_byte = [0; 1];
-    slow.read_exact(&mut first_byte)?;
-    other.write_all(&query(22, 2_000_000, 3))?;
-    check(&mut other, 22, 3, bytes)?;
-    drop(slow);
-    other.write_all(&query(23, 2_000_000, 2))?;
-    check(&mut other, 23, 2, bytes)?;
-    drop(other);
-    let stats = handle.join().unwrap()?;
-    assert!(stats.max_pipes <= 5 && stats.max_reads <= 4);
-    assert!(stats.dropped_full > 0);
-    assert!(stats.max_outbound <= 64 << 20);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn explicit_rejection_and_zero_budget_issue_no_reads() -> Result<()> {
-    let (_root, mut s) = server(99, 1)?;
-    s.cfg.service_us = 500_000;
-    let mut client = connect(&s)?;
-    let handle = thread::spawn(move || s.run());
-    client.write_all(&[query(1, 0, 1), query(2, 200_000, 2)].concat())?;
-    let mut got = [0; HEADER];
-    client.read_exact(&mut got)?;
-    assert_eq!(got, wire::header(2, Status::Rejected, 0));
-    drop(client);
-    let stats = handle.join().unwrap()?;
-    assert_eq!(stats.file_reads, 0);
-    assert_eq!(stats.expired_on_arrival, 1);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn unaligned_range_breaks_first_link_and_resumes_at_exact_offset() -> Result<()> {
-    let (_root, mut s) = server(1 << 20, 1)?;
-    s.cfg.linked = true;
-    let len = s.free[0].capacity;
-    // A one-byte offset means the range needs one more page than the pipe
-    // has slots. The kernel returns a short fill and cancels both successors.
-    s.snapshot.index.insert(1, Record { offset: 1, len });
-    let mut expected = vec![0; len as usize];
-    std::os::unix::fs::FileExt::read_exact_at(&s.snapshot.data, &mut expected, 1)?;
-    let mut client = connect(&s)?;
-    let handle = thread::spawn(move || s.run());
-    client.write_all(&query(1, 2_000_000, 1))?;
-    let mut header = [0; HEADER];
-    client.read_exact(&mut header)?;
-    assert_eq!(header, wire::header(1, Status::Hit, len));
-    let mut body = vec![0; len as usize];
-    client.read_exact(&mut body)?;
-    assert!(body == expected);
-    drop(client);
-    let stats = handle.join().unwrap()?;
-    assert_eq!(stats.full_chains, 1);
-    assert!(stats.file_reads >= 2);
-    assert_eq!(stats.io_errors, 0);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn expired_partial_header_must_finish_before_next_frame() -> Result<()> {
-    let (_root, mut s) = server(513, 1)?;
-    let mut client = connect(&s)?;
-    s.accept()?;
-    client.write_all(&query(1, 2_000_000, 2))?;
-    s.receive(0)?;
-    s.dispatch()?;
-    s.ring.flush()?;
-    wait(&mut [interest(s.ring.fd(), libc::POLLIN)], 1000)?;
-    s.complete()?;
-    let slot = s.conns[0].ready.pop_front().expect("fill completed");
-    s.conns[0].writer = Some(slot);
-    // Inject a five-byte header prefix and expiry at the output boundary.
-    s.conns[0]
-        .stream
-        .write_all(&wire::header(1, Status::Hit, 513)[..5])?;
-    s.jobs[slot].progress.header = 5;
-    s.jobs[slot].end = Deadline(0);
-    client.write_all(&query(2, 2_000_000, 3))?;
-    let handle = thread::spawn(move || s.run());
-    check(&mut client, 1, 2, 513)?;
-    check(&mut client, 2, 3, 513)?;
-    drop(client);
-    let stats = handle.join().unwrap()?;
-    assert_eq!(stats.completed_late, 1);
-    assert_eq!(stats.completed, 2);
-    Ok(())
-}
-
-fn request(id: u64) -> Request {
+fn req(id: u64, key: u64) -> Request {
     Request {
         id,
-        budget: 2_000_000,
-        key: Some(0),
+        budget: 1,
+        key: Some(key),
     }
 }
 
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn admission_limit_sheds_before_timing_and_counts_active_jobs() -> Result<()> {
-    let (_root, mut s) = server(4096, 2)?;
-    s.cfg.admission.max_outstanding = Some(1);
-    s.cfg.admission.target_us = Some(500);
-    let _a = connect(&s)?;
-    let _b = connect(&s)?;
-    s.accept()?;
-    s.admit(0, request(1))?;
-    s.admit(1, request(2))?;
-    assert_eq!(
-        (s.queue.len(), s.stats.limited, s.clock_reads.get()),
-        (1, 1, 1)
-    );
-    s.dispatch()?;
-    let clocks = s.clock_reads.get();
-    s.admit(1, request(3))?;
-    assert_eq!(s.clock_reads.get(), clocks);
-    assert_eq!(
-        (s.stats.untimed_drops, s.stats.file_reads, s.get_count()),
-        (2, 1, 1)
-    );
-    s.admit(
-        1,
-        Request {
-            budget: 0,
-            ..request(4)
-        },
-    )?;
-    assert_eq!(s.stats.expired_on_arrival, 1);
-    s.admit(
-        1,
-        Request {
-            budget: u64::MAX,
-            ..request(5)
-        },
-    )?;
-    assert!(s.conns[1].closed);
-    s.disconnect(0)?;
-    s.ring.flush()?;
-    let start = Instant::now();
-    while s.get_count() > 0 && start.elapsed() < Duration::from_secs(2) {
+fn reap_all(s: &mut Server) -> Result<()> {
+    while s.reads.pending() > 0 {
+        s.reads.flush()?;
+        let mut fds = [interest(s.reads.fd(), libc::POLLIN)];
+        wait(&mut fds, 3000)?;
+        ensure!(fds[0].revents != 0, "read did not complete");
         s.complete()?;
     }
-    assert_eq!(s.get_count(), 0);
-    assert_eq!(s.free.len(), s.cfg.pipes);
     Ok(())
+}
+
+fn timing(s: &Server) -> (u64, u64, u64) {
+    let a = serde_json::json!(s.admission);
+    (
+        a["clock_reads"].as_u64().unwrap(),
+        a["drains"].as_u64().unwrap(),
+        a["count_windows"].as_u64().unwrap(),
+    )
+}
+
+fn drained(s: &Server) {
+    assert_eq!(s.reads.pending(), 0);
+    assert_eq!(s.reads.available(), s.cfg.buffers);
+    assert!(s.queue.is_empty());
+    assert_eq!(s.admission.outstanding(), 0);
+    assert_eq!(s.stats.admitted, s.stats.completed + s.stats.canceled);
+    assert!(
+        s.conns
+            .iter()
+            .all(|(_, c)| c.outstanding == 0 && c.ready.is_empty() && !c.rejecting)
+    );
+    let (reads, drains, counts) = timing(s);
+    assert_eq!(reads, 2 * drains + counts);
+}
+
+#[test]
+fn one_policy_and_valid_limits() {
+    use clap::CommandFactory;
+    Cli::command().debug_assert();
+    let cfg = config(&[]);
+    assert_eq!(
+        (
+            cfg.admission.target_us,
+            cfg.admission.max_outstanding,
+            cfg.per_connection
+        ),
+        (700, 128, 16)
+    );
+    for args in [
+        &["--target-us", "0"][..],
+        &["--clock", "precise"],
+        &["--predict-budget"],
+        &["--server-batch", "full"],
+        &["--residence-audit"],
+    ] {
+        assert!(
+            Cli::try_parse_from(
+                ["test", "serve", "data"]
+                    .into_iter()
+                    .chain(args.iter().copied())
+            )
+            .is_err()
+        );
+    }
+    for args in [
+        &["--depth", "0"][..],
+        &["--depth", "65"],
+        &["--per-connection", "33"],
+        &["--initial-limit", "129"],
+        &["--max-outstanding", "0"],
+    ] {
+        assert!(Server::new(config(args)).is_err());
+    }
 }
 
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
-fn overload_reply_is_bounded_and_never_triggers_a_read() -> Result<()> {
-    let opts = options("--transfer buffer --read-mode direct --write-mode direct");
-    let (_root, mut s) = configured(4096, 2, opts)?;
-    s.cfg.admission.max_outstanding = Some(1);
-    s.cfg.admission.reject_overload = true;
-    let _a = connect(&s)?;
-    let mut b = connect(&s)?;
+fn admission_is_final_and_a_rejection_is_never_a_retirement() -> Result<()> {
+    let (_tmp, mut s) = server(4096, &["--initial-limit", "1", "--reject-overload"])?;
+    let mut client = connect(&s)?;
     s.accept()?;
-    s.admit(0, request(1))?;
-    s.admit(1, request(2))?;
-    s.admit(1, request(3))?;
-    assert_eq!(
-        (s.get_count(), s.rejections, s.stats.dropped_full),
-        (1, 1, 1)
-    );
-    assert_eq!(s.stats.overload_replies, 1);
-    s.write_ready(1)?;
-    s.complete()?;
-    let mut header = [0; HEADER];
-    b.read_exact(&mut header)?;
-    assert_eq!(header, wire::header(2, Status::Rejected, 0));
-    assert_eq!(
-        (s.stats.rejected, s.stats.file_reads, s.rejections),
-        (1, 0, 0)
-    );
-    s.disconnect(0)?;
-    s.admit(1, request(4))?;
-    assert_eq!(s.queue[0].req.id, 4);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn stale_background_arrival_cannot_extend_the_budget() -> Result<()> {
-    let (_root, mut s) = server(4096, 1)?;
-    s.cfg.admission.target_us = Some(500);
-    s.cfg.clock = Clock::Sampled;
-    let _client = connect(&s)?;
-    s.accept()?;
-    s.controller.as_mut().unwrap().stop();
-    let tick = s.controller.as_ref().unwrap().last_tick_us();
-    thread::sleep(Duration::from_millis(4));
+    // A zero budget never starts the clock. Only the first positive GET fits.
     s.admit(
         0,
         Request {
-            budget: 1_000,
-            ..request(1)
+            budget: 0,
+            ..req(0, 1)
         },
-    )?;
-    assert_eq!(s.queue[0].end.0, tick + 1_000);
-    assert_eq!(s.clock_reads.get(), 0);
+    );
+    assert_eq!(timing(&s), (0, 0, 0));
+    s.admit(0, req(1, 1));
+    s.admit(0, req(2, 2));
+    s.admit(0, req(3, 3));
+    assert_eq!(
+        (
+            s.stats.admitted,
+            s.stats.expired_on_arrival,
+            s.stats.overload_replies,
+            s.stats.dropped_full
+        ),
+        (1, 1, 1, 1)
+    );
     s.dispatch()?;
-    assert_eq!((s.stats.dropped_dispatch, s.stats.file_reads), (1, 0));
-    assert_eq!(s.get_count(), 0);
+    assert!(s.queue.is_empty());
+    assert_eq!(s.reads.pending(), 1);
+    s.write_ready(0);
+    let mut header = [0; HEADER];
+    client.read_exact(&mut header)?;
+    assert_eq!(header, wire::header(2, Status::Rejected, 0));
+    assert_eq!(timing(&s), (1, 0, 0));
+    reap_all(&mut s)?;
+    assert_eq!(timing(&s), (1, 0, 0));
+    assert_eq!(s.admission.outstanding(), 1);
+    s.write_ready(0);
+    client.read_exact(&mut header)?;
+    assert_eq!(header, wire::header(1, Status::Hit, 4096));
+    let mut body = vec![0; 4096];
+    let mut expected = vec![0; 4096];
+    client.read_exact(&mut body)?;
+    fixture::pattern(1, &mut expected);
+    assert_eq!(body, expected);
+    assert_eq!((s.stats.completed, s.stats.file_reads), (1, 1));
+    assert_eq!(timing(&s), (2, 1, 0));
+    drained(&s);
     Ok(())
 }
 
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
-fn receive_shares_time_only_within_one_read() -> Result<()> {
-    let (_root, mut s) = server(4096, 1)?;
-    s.cfg.clock = Clock::Receive;
-    let _client = connect(&s)?;
+fn busy_window_spans_many_empty_fifos_until_the_final_socket_write() -> Result<()> {
+    let (_tmp, mut s) = server(0, &[])?;
+    let mut held = connect(&s)?;
+    let mut fast = connect(&s)?;
     s.accept()?;
-    let mut arrival = None;
-    s.admit_frame(0, request(1), &mut arrival)?;
-    s.admit_frame(0, request(2), &mut arrival)?;
-    s.admit_frame(0, request(3), &mut None)?;
-    assert_eq!(s.queue[0].arrived, s.queue[1].arrived);
-    assert_eq!(s.clock_reads.get(), 2);
+    s.admit(0, req(0, 0));
+    s.dispatch()?;
+    // Keep a ready zero-byte hit on stream 0 while stream 1 retires 10,000 misses.
+    for group in 0..1000 {
+        for i in 1..=10 {
+            s.admit(1, req(group * 10 + i, 100));
+        }
+        s.dispatch()?;
+        assert!(s.queue.is_empty());
+        s.write_ready(1);
+        let mut replies = [0; 10 * HEADER];
+        fast.read_exact(&mut replies)?;
+        for (i, h) in replies.as_chunks::<HEADER>().0.iter().enumerate() {
+            assert_eq!(*h, wire::header(group * 10 + 1 + i as u64, Status::Miss, 0));
+        }
+        if group < 999 {
+            assert_eq!(timing(&s), (1, 0, 0));
+        }
+    }
+    assert_eq!(timing(&s), (2, 0, 1));
+    assert_eq!(s.admission.outstanding(), 1);
+    s.write_ready(0);
+    let mut header = [0; HEADER];
+    held.read_exact(&mut header)?;
+    assert_eq!(header, wire::header(0, Status::Hit, 0));
+    assert_eq!(timing(&s), (3, 1, 1));
+    assert_eq!((s.stats.completed, s.stats.file_reads), (10_001, 0));
+    drained(&s);
     Ok(())
 }
 
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
-fn adaptive_contraction_leaves_capacity_for_a_different_stream() -> Result<()> {
-    let (_root, mut s) = server(4096, 2)?;
-    s.cfg.admission.target_us = Some(500);
-    s.cfg.admission.control_us = Some(800);
-    s.cfg.admission.max_outstanding = Some(4);
-    let (gate, mut unlock) = io::pipe()?;
-    s.ring.gate = Some((4096, gate));
-    let mut slow = connect(&s)?;
-    let mut healthy = connect(&s)?;
-    healthy.set_read_timeout(Some(Duration::from_millis(250)))?;
-    let handle = thread::spawn(move || s.run());
-    slow.write_all(&[query(1, 2_000_000, 1), query(2, 2_000_000, 2)].concat())?;
-    check(&mut slow, 2, 2, 4096)?;
-    // Only the gated GET remains. Give the controller several stall windows.
-    thread::sleep(Duration::from_millis(60));
-    healthy.write_all(&query(3, 2_000_000, 3))?;
-    let passed = check(&mut healthy, 3, 3, 4096);
-    unlock.write_all(&[1])?;
-    check(&mut slow, 1, 1, 4096)?;
-    drop(slow);
-    drop(healthy);
-    let stats = handle.join().unwrap()?;
-    passed?;
-    assert_eq!(stats.completed, 3);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn fair_share_reserves_room_and_redistributes_idle_capacity() -> Result<()> {
-    let (_root, mut s) = server(4096, 2)?;
-    s.cfg.admission.max_outstanding = Some(4);
-    s.cfg.admission.fair_share = true;
-    let _a = connect(&s)?;
-    let _b = connect(&s)?;
+fn disconnect_releases_queued_ready_and_in_flight_gets_once() -> Result<()> {
+    let (_tmp, mut s) = server(8193, &["--depth", "1"])?;
+    let _first = connect(&s)?;
+    let mut second = connect(&s)?;
     s.accept()?;
-    s.contenders = 2;
-    for id in 1..=4 {
-        s.admit(0, request(id))?;
-    }
-    assert_eq!((s.get_count(), s.stats.untimed_drops), (2, 2));
-    s.admit(1, request(5))?;
-    assert_eq!(s.get_count(), 3);
-    s.disconnect(1)?;
-    s.contenders = 1;
-    s.admit(0, request(6))?;
-    s.admit(0, request(7))?;
-    assert_eq!(s.get_count(), 4);
+    s.admit(0, req(1, 100));
+    s.admit(0, req(2, 0));
+    s.admit(0, req(3, 1));
+    s.admit(1, req(4, 2));
+    s.dispatch()?;
+    assert_eq!(
+        (s.conns[0].ready.len(), s.reads.pending(), s.queue.len()),
+        (1, 1, 2)
+    );
+    s.disconnect(0);
+    s.disconnect(0);
+    assert_eq!((s.stats.canceled, s.admission.outstanding()), (2, 2));
+    assert_eq!(s.queue[0].id, 4);
+    reap_all(&mut s)?;
+    assert_eq!(s.stats.canceled, 3);
+    assert_eq!(timing(&s), (1, 0, 0));
+    s.dispatch()?;
+    reap_all(&mut s)?;
+    s.write_ready(1);
+    let mut frame = vec![0; HEADER + 8193];
+    second.read_exact(&mut frame)?;
+    let mut expected = vec![0; 8193];
+    fixture::pattern(2, &mut expected);
+    assert_eq!(frame[..HEADER], wire::header(4, Status::Hit, 8193));
+    assert_eq!(frame[HEADER..], expected);
+    drained(&s);
     Ok(())
 }
 
-mod batching;
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn short_vectored_write_retires_only_complete_frames() -> Result<()> {
+    let (_tmp, mut s) = server(64, &[])?;
+    let mut client = connect(&s)?;
+    s.accept()?;
+    s.admit(0, req(1, 100));
+    s.admit(0, req(2, 0));
+    s.dispatch()?;
+    reap_all(&mut s)?;
+    // Simulate crossing the first frame and stopping inside the second header.
+    s.written(0, HEADER + 3);
+    assert_eq!((s.stats.completed, s.conns[0].sent), (1, 3));
+    assert_eq!(timing(&s), (1, 0, 0));
+    assert_eq!(s.reads.available(), s.cfg.buffers - 1);
+    s.write_ready(0);
+    let mut bytes = [0; HEADER + 64 - 3];
+    client.read_exact(&mut bytes)?;
+    assert_eq!(bytes[..HEADER - 3], wire::header(2, Status::Hit, 64)[3..]);
+    let mut expected = [0; 64];
+    fixture::pattern(0, &mut expected);
+    assert_eq!(bytes[HEADER - 3..], expected);
+    drained(&s);
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
-fn admission_only_also_handles_linked_and_multichunk_splices() -> Result<()> {
-    for bytes in [4093, 149_999] {
-        let (_root, mut s) = server(bytes, 1)?;
-        s.cfg.clock = Clock::Admission;
-        s.cfg.admission.target_us = Some(700);
-        s.cfg.linked = true;
-        let mut client = connect(&s)?;
-        let handle = thread::spawn(move || s.run());
-        client.write_all(&query(1, 1, 2))?;
-        check(&mut client, 1, 2, bytes)?;
-        client.write_all(&query(2, 1, 90))?;
-        check(&mut client, 2, 90, 0)?;
-        drop(client);
-        let stats = handle.join().unwrap()?;
-        assert_eq!((stats.completed, stats.hit_completions), (2, 1));
-        assert_eq!((stats.infeasible, stats.dropped_output), (0, 0));
+fn stream_handles_split_requests_repeated_keys_and_shutdown() -> Result<()> {
+    let (_tmp, s) = server(4079, &["--clients", "1"])?;
+    let mut peer = connect(&s)?;
+    let worker = std::thread::spawn(move || s.run());
+    let batch = [
+        wire::query(12, 1, 1),
+        wire::query(20, 1, 4),
+        wire::query(44, 1, 1),
+    ]
+    .concat();
+    // The middle write crosses both an ID and a request boundary.
+    peer.write_all(&batch[..3])?;
+    peer.write_all(&batch[3..batch.len() - 2])?;
+    peer.write_all(&batch[batch.len() - 2..])?;
+    let mut bytes = vec![0; 3 * HEADER + 2 * 4079];
+    peer.read_exact(&mut bytes)?;
+    let mut expected = vec![0; 4079];
+    fixture::pattern(1, &mut expected);
+    let mut ids = Vec::new();
+    let mut remaining = &bytes[..];
+    while !remaining.is_empty() {
+        let r = wire::reply(remaining)?.expect("complete test reply");
+        ids.push(r.id);
+        if r.id == 20 {
+            assert_eq!(r.status, Status::Miss);
+        } else {
+            assert_eq!(r.status, Status::Hit);
+            assert_eq!(r.body, expected);
+        }
+        remaining = &remaining[HEADER + r.body.len()..];
     }
+    ids.sort_unstable();
+    assert_eq!(ids, [12, 20, 44]);
+    // A malformed next request closes the stream without another admission.
+    let mut bad = wire::query(46, 1, 0);
+    bad[16..18].fill(0);
+    peer.write_all(&bad)?;
+    let mut tail = [0];
+    assert_eq!(peer.read(&mut tail)?, 0);
+    drop(peer);
+    let stats = worker.join().unwrap()?;
+    assert_eq!(
+        (stats.completed, stats.framing_errors, stats.file_reads),
+        (3, 1, 2)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn single_busy_stream_is_bounded_and_does_not_starve_its_neighbor() -> Result<()> {
+    let (_tmp, mut s) = server(
+        33,
+        &["--buffers", "4", "--depth", "2", "--per-connection", "2"],
+    )?;
+    let _slow = connect(&s)?;
+    let mut fast = connect(&s)?;
+    s.accept()?;
+    for id in 0..10 {
+        s.admit(0, req(id, 1));
+    }
+    assert_eq!((s.stats.admitted, s.stats.dropped_full), (2, 8));
+    s.dispatch()?;
+    reap_all(&mut s)?;
+    s.conns[0].blocked = true;
+    s.write_ready(0);
+    assert_eq!(s.reads.available(), 2);
+    s.admit(1, req(42, 3));
+    s.dispatch()?;
+    reap_all(&mut s)?;
+    s.write_ready(1);
+    let mut bytes = [0; HEADER + 33];
+    fast.read_exact(&mut bytes)?;
+    assert_eq!(bytes[..HEADER], wire::header(42, Status::Hit, 33));
+    assert_eq!(s.admission.outstanding(), 2);
+    s.disconnect(0);
+    assert_eq!((s.stats.completed, s.stats.canceled), (1, 2));
+    drained(&s);
     Ok(())
 }

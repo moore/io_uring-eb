@@ -1,5 +1,0 @@
-case,server,repeats,exits,windows,drains,count_windows,count_exits,count_exit_pct,mean_exits,max_exits,idle_resets,idle_refusals,pressure_windows,busy_us,mean_busy_limit,lowest,highest,increases,decreases,final,mean_depth,estimate_us,reactor_clocks,clocks_per_exit,reads,samples,shared_probe_reads,sample_mean_us,reference_us,mae_us,cohort_mae_us
-short100,retire,6,698030.5,34886.5,34886.5,0.0,0.0,0.0,20.007433,1340.0,0.0,0.0,30.0,6915375.0,26.197814,17.0,32.0,16.5,7.0,20.0,2.3957,24.048052,69773.0,0.099987,663121.0,0.0,0.0,,,,
-short100,retire-predict,6,684974.0,34438.5,34438.0,0.0,0.0,0.0,19.410052,1900.0,1.5,15005.0,0.0,6770114.5,32.0,32.0,32.0,0.0,0.0,32.0,2.516543,24.976137,82130.0,0.119923,650725.0,0.0,0.0,,,,
-short300,retire,6,352923.0,10564.5,10542.0,24.0,240000.0,67.056186,33.364638,10000.0,0.0,0.0,10564.5,6957877.5,4.245218,1.0,32.0,1045.5,963.5,2.0,4.284247,70.001493,21106.5,0.059966,335713.5,0.0,0.0,,,,
-short300,retire-predict,6,20478.0,72.0,70.0,2.0,20000.0,96.618565,284.416667,10000.0,68.0,2040527.0,70.5,191260.5,15.361364,1.0,32.0,1.0,6.5,1.0,15.659785,111.359945,2040669.0,99.628614,19388.5,0.0,0.0,,,,

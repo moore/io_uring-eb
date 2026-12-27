@@ -1,17 +1,15 @@
 //! One controller per load generator. Decisions only use events already
 //! observed on its streams. No rate schedule or server state enters the policy.
-use serde::Serialize;
 
 use super::{Bench, MS, SEC};
 
 const PERIOD_NS: u64 = 20 * MS;
-const MAX_TRACE: usize = 2048;
 const ENTER_HZ: u64 = 10_000;
 const EXIT_HZ: u64 = 8_500;
 // Stop waiting on an idle stream without waiting for a whole feedback period.
 pub(super) const IDLE_NS: u64 = SEC.div_ceil(EXIT_HZ);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Pace {
     pub(super) live: u64,
     pub(super) batch: usize,
@@ -19,16 +17,9 @@ pub(super) struct Pace {
 
 impl Pace {
     fn initial(cfg: &Bench) -> Self {
-        if cfg.adaptive_client {
-            Self {
-                live: cfg.max_live.min(8),
-                batch: 1,
-            }
-        } else {
-            Self {
-                live: cfg.max_live,
-                batch: cfg.batch_size,
-            }
+        Self {
+            live: cfg.max_live.min(8),
+            batch: 1,
         }
     }
 
@@ -79,36 +70,18 @@ impl Pace {
     }
 }
 
-#[derive(Default, Clone, Copy, Debug, Serialize)]
+#[derive(Default, Clone, Copy, Debug)]
 pub(super) struct Events {
     offered: u64,
     pub(super) good: u64,
     sent: u64,
     writes: u64,
-    largest_write: usize,
-    live_at_write: u64,
     pub(super) queue_ns: u64,
-}
-
-#[derive(Serialize)]
-struct Window {
-    end_ns: u64,
-    #[serde(flatten)]
-    events: Events,
-    pace: Pace,
-    next: Pace,
-}
-
-#[derive(Default, Serialize)]
-pub(super) struct Trace {
-    count: usize,
-    windows: Vec<Window>,
 }
 
 pub(super) struct Feedback {
     pub(super) pace: Pace,
     pub(super) events: Events,
-    pub(super) trace: Trace,
     start: u64,
     starts: usize,
 }
@@ -118,45 +91,27 @@ impl Feedback {
         Self {
             pace: Pace::initial(cfg),
             events: Events::default(),
-            trace: Trace::default(),
             start: 0,
             starts: 0,
         }
     }
 
-    pub(super) fn written(&mut self, n: usize, previous: u64) {
+    pub(super) fn written(&mut self, n: usize) {
         if n == 0 {
             return;
         }
         self.events.sent += n as u64;
         self.events.writes += 1;
-        self.events.largest_write = self.events.largest_write.max(n);
-        self.events.live_at_write = self.events.live_at_write.max(previous + n as u64);
     }
 
-    pub(super) fn tick(&mut self, cfg: &Bench, now: u64, offered: usize, done: bool) {
+    pub(super) fn tick(&mut self, cfg: &Bench, now: u64, offered: usize) {
         let elapsed = now - self.start;
-        if !done && elapsed < PERIOD_NS {
+        if elapsed < PERIOD_NS {
             return;
         }
         let mut events = std::mem::take(&mut self.events);
         events.offered = (offered - self.starts) as u64;
-        let pace = self.pace;
-        let next = if done {
-            pace
-        } else {
-            pace.adjust(cfg, elapsed, events)
-        };
-        self.trace.count += 1;
-        if cfg.client_trace && self.trace.windows.len() < MAX_TRACE {
-            self.trace.windows.push(Window {
-                end_ns: now,
-                events,
-                pace,
-                next,
-            });
-        }
-        self.pace = next;
+        self.pace = self.pace.adjust(cfg, elapsed, events);
         self.start = now;
         self.starts = offered;
     }

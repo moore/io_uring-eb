@@ -1,7 +1,0 @@
-case,server,repeats,windows,direct_windows,carried_windows,empty_endpoints,zero_estimates,endpoint_us,chosen_us,reference_us,endpoint_mae_us,chosen_mae_us,samples,exits,sampled_exit_pct,disabled_windows,timed_gets,admissions,timed_pct,reads,timely,predicted_refusals,capacity_drops,late_answers,late_refusals
-burst,retire,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,480613.5,0.0,456558.5,480587.0,0.0,748.5,37.5,0.0
-burst,retire-midpoint,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,479344.0,0.0,455432.0,479322.0,0.0,814.5,16.0,0.0
-rate450,retire,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,2668204.5,0.0,2534809.5,2668172.0,0.0,738.0,4.0,0.0
-rate450,retire-midpoint,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,2674431.0,0.0,2540805.0,2674389.5,0.0,703.5,51.5,0.0
-target125,retire,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,2560780.5,0.0,2432416.0,2560284.0,0.0,13339.5,77.5,0.0
-target125,retire-midpoint,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,2567185.5,0.0,2438959.0,2567142.0,0.0,14068.5,61.5,0.0

@@ -1,7 +1,0 @@
-case,policy,interval,server,repeats,offered,on_time,skipped,unsent,late,unanswered_sent,rejections
-tight300,auto4_q4_live8,steady,admission,6,18000000,17324343,455621,0,6562,213474,0
-tight300,auto4_q4_live8,steady,admission-full,6,18000000,17458768,381321,112,5564,154235,0
-tight300,auto4_q4_live8,steady,clock,6,18000000,9319121,7146111,36,687872,846858,2
-tight300,auto4_q4_live8,steady,full,6,18000000,8787540,7490043,41,755639,966735,2
-tight300,auto4_q4_live8,steady,off,6,18000000,1540242,12324063,114,2574528,1560817,236
-tight300,auto4_q4_live8,steady,redis,6,18000000,8230943,7354374,190,2414493,0,0

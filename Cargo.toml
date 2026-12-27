@@ -12,10 +12,6 @@ slab = "0.4"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-lmdb = { version = "0.14", package = "lmdb-rkv", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
-
-[features]
-lmdb = ["dep:lmdb"]

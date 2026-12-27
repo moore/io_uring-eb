@@ -1,7 +1,0 @@
-case,server,repeats,windows,direct_windows,carried_windows,empty_endpoints,zero_estimates,endpoint_us,chosen_us,reference_us,endpoint_mae_us,chosen_mae_us,samples,exits,sampled_exit_pct,disabled_windows,timed_gets,admissions,timed_pct,reads,timely,predicted_refusals,capacity_drops,late_answers,late_refusals
-short100,retire,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,699912.0,0.0,664919.5,646902.0,0.0,0.0,53079.0,0.0
-short100,retire-predict,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,698615.5,0.0,663624.0,661825.0,826.0,0.0,37247.5,11.5
-short100,retire-predict-long,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,421927.5,0.0,400827.5,412150.5,278032.0,0.0,11170.5,2985.5
-short300,retire,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,1321520.0,0.0,1257455.5,767108.0,0.0,777935.0,553507.0,0.0
-short300,retire-predict,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,1322505.5,0.0,1258312.5,771411.0,1655.5,775498.0,552202.5,935.5
-short300,retire-predict-long,6,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,0.0,1298850.0,0.0,1235656.5,749185.0,2147.5,782037.5,551673.5,1198.0

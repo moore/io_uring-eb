@@ -1,2 +1,0 @@
-case,interval,comparison,pairs,delta_on_time_s,low,high,positive,delta_p99_us
-confirm60,steady,feedback_auto_minus_refill,5,0.0,0.0,0.0,0,-108.087

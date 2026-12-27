@@ -8,14 +8,10 @@ use std::{
 
 use anyhow::{Result, ensure};
 
-use super::{Bench, resp, wire};
+use super::{Bench, wire};
 
 pub(super) const MAX_BATCH: usize = 64;
-pub(super) const FRAME: usize = if wire::QUERY > resp::QUERY {
-    wire::QUERY
-} else {
-    resp::QUERY
-};
+pub(super) const FRAME: usize = wire::QUERY;
 
 pub(super) struct LiveLimit {
     cap: usize,
@@ -33,15 +29,12 @@ impl LiveLimit {
     }
 
     pub(super) fn full(&self) -> bool {
-        self.cap != 0 && self.used.load(Relaxed) == self.cap
+        self.used.load(Relaxed) == self.cap
     }
 
     // This counter is independent of the generator-local attempt records.
     // Reserve once per batch, even when several generators refill together.
     pub(super) fn reserve(&self, requested: usize) -> usize {
-        if self.cap == 0 {
-            return requested;
-        }
         let mut used = self.used.load(Relaxed);
         loop {
             let n = requested.min(self.cap - used);
@@ -64,32 +57,25 @@ impl LiveLimit {
     }
 
     pub(super) fn release(&self, n: usize) {
-        if self.cap != 0 && n != 0 {
+        if n != 0 {
             assert!(self.used.fetch_sub(n, Relaxed) >= n);
         }
     }
 
-    pub(super) fn peak_after_drain(&self) -> Option<usize> {
+    pub(super) fn peak_after_drain(&self) -> usize {
         assert_eq!(self.used.load(Relaxed), 0);
-        (self.cap != 0).then(|| self.peak.load(Relaxed))
+        self.peak.load(Relaxed)
     }
 }
 
 #[derive(Default)]
 pub(super) struct Queue {
     pub(super) ids: VecDeque<usize>,
-    // Once blocked by capacity, do not start a new collection timer as
-    // replies arrive. Fill every available slot until the backlog drains.
-    pub(super) ready: bool,
 }
 
 impl Queue {
     pub(super) fn pop(&mut self) -> usize {
-        let id = self.ids.pop_front().unwrap();
-        if self.ids.is_empty() {
-            self.ready = false;
-        }
-        id
+        self.ids.pop_front().unwrap()
     }
 
     pub(super) fn should_flush(
@@ -99,11 +85,7 @@ impl Queue {
         width: usize,
         room: usize,
     ) -> bool {
-        // Ordinary refills use every slot. The full-group policy can wait
-        // briefly for enough slots but can never override the time limit.
-        let full = cfg.prefer_full_groups();
-        (!full && self.ready)
-            || (self.ids.len() >= width && (!full || room >= width))
+        (self.ids.len() >= width && room >= width)
             || oldest_age_ns >= cfg.batch_wait_us.min(cfg.deadline_us) * 1000
             || oldest_age_ns >= cfg.deadline_us * 500
     }
@@ -129,13 +111,8 @@ impl Output {
         self.left != 0
     }
 
-    pub(super) fn send(
-        &mut self,
-        writer: &mut impl Write,
-        bytes: &[u8],
-        frame: usize,
-    ) -> Result<usize> {
-        debug_assert!(!self.pending() && !bytes.is_empty() && bytes.len().is_multiple_of(frame));
+    pub(super) fn send(&mut self, writer: &mut impl Write, bytes: &[u8]) -> Result<usize> {
+        debug_assert!(!self.pending() && !bytes.is_empty() && bytes.len().is_multiple_of(FRAME));
         let n = write_some(writer, bytes)?;
         if n == 0 {
             self.blocked += 1;
@@ -143,8 +120,8 @@ impl Output {
         }
         self.writes += 1;
         self.partial += usize::from(n < bytes.len());
-        let started = n.div_ceil(frame);
-        self.left = started * frame - n;
+        let started = n.div_ceil(FRAME);
+        self.left = started * FRAME - n;
         self.tail[..self.left].copy_from_slice(&bytes[n..n + self.left]);
         self.largest = self.largest.max(started);
         if started > 1 {

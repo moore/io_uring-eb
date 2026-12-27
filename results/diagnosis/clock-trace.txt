@@ -1,8 +1,0 @@
-rep,readers,thread,reads,empty_ns,instant_ns
-strace: Process 3517562 attached
-1,1,0,1000,53500,34909987
-% time     seconds  usecs/call     calls    errors syscall
------- ----------- ----------- --------- --------- ----------------
-100.00    0.004214           4      1004           clock_gettime
------- ----------- ----------- --------- --------- ----------------
-100.00    0.004214           4      1004           total

@@ -1,6 +1,0 @@
-case,policy,interval,server,repeats,offered,on_time,skipped,unsent,late,unanswered_sent,rejections
-rate100,auto16,steady,retire-audit,4,2000000,1999523,0,0,60,417,0
-rate20,auto16,steady,retire-audit,4,400000,399683,0,0,108,209,0
-rate300,auto16,steady,retire-audit,4,6000000,3815559,2184373,0,61,7,0
-rate450,auto16,steady,retire-audit,4,9000000,3819881,5180115,0,4,0,0
-rate60,auto16,steady,retire-audit,4,1200000,1200000,0,0,0,0,0

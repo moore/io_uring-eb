@@ -1,3 +1,0 @@
-case,server,repeats,windows,direct_windows,carried_windows,empty_endpoints,zero_estimates,endpoint_us,chosen_us,reference_us,endpoint_mae_us,chosen_mae_us,samples,exits,sampled_exit_pct,disabled_windows,timed_gets,admissions,timed_pct,reads,timely,predicted_refusals,capacity_drops,late_answers,late_refusals
-rate300,hybrid-audit,4,59.0,0.0,0.0,0.0,0.0,489.282174,488.771186,493.794364,44.899294,44.976397,0.0,1105026.0,0.0,59.0,1293341.5,1293341.5,100.0,1228695.0,1292155.0,0.0,55452.5,1165.0,0.0
-rate450,hybrid-audit,4,59.0,0.0,0.0,0.0,0.0,476.475906,476.008475,482.319733,43.895279,43.92546,0.0,1118886.0,0.0,59.0,1295330.0,1295330.0,100.0,1231100.0,1291336.5,0.0,70777.0,3671.5,0.0

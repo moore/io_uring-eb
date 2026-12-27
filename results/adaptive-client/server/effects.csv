@@ -1,2 +1,0 @@
-case,interval,comparison,pairs,delta_on_time_s,low,high,positive,delta_p99_us
-server200,steady,auto16_feedback_minus_fixed,5,-3501.8,-7204.3,-40.967,0,-70.005

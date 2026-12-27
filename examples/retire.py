@@ -121,7 +121,7 @@ class Connection:
 @contextmanager
 def server(binary, snapshot, clients, target_us=None):
     """Start a disposable server and collect its counters after the clients close."""
-    args = [binary, "serve", snapshot, "--preset", "retire",
+    args = [binary, "serve", snapshot,
             "--addr", "127.0.0.1:0", "--clients", str(clients)]
     if target_us is not None:
         args.extend(["--target-us", str(target_us)])
@@ -165,18 +165,19 @@ def demo(binary, path, target_us=None):
     fixture = path / "fixture"
     subprocess.run([binary, "build", fixture], check=True)
     with server(binary, fixture, 8, target_us) as (addr, final):
-        raw = subprocess.check_output([binary, "bench", "--addr", addr, "--preset", "retire",
+        raw = subprocess.check_output([binary, "bench", "--addr", addr,
                                        "--rates", "20000,450000,20000"], text=True, timeout=30)
     phases = [r for r in map(json.loads, raw.splitlines()) if r["kind"] == "phase"]
     report(phases, final)
 
 
 def report(phases, final):
-    ctrl, retire, stats = final["controller"], final["retirement"], final["stats"]
+    ctrl, stats = final["admission"], final["stats"]
     if (not stats["admitted"] or sum(p["sent"] for p in phases) != stats["received"]
-            or ctrl["total_departures"] != stats["admitted"] or final["outstanding"]
-            or final["clock_reads"] != 2 * retire["drains"] + retire["count_windows"]
-            or stats["dropped_dispatch"] or stats["dropped_output"] or stats["io_errors"]):
+            or stats["received"] != stats["admitted"] + stats["dropped_full"]
+            or ctrl["retired"] != stats["admitted"] or ctrl["outstanding"]
+            or ctrl["clock_reads"] != 2 * ctrl["drains"] + ctrl["count_windows"]
+            or stats["io_errors"] or stats["framing_errors"] or stats["canceled"]):
         raise RuntimeError("server counters did not reconcile")
     print("\n4 KiB fixture, 2 ms deadline, one second per phase")
     print(" offered    timely   timely %   limited   rejected   timeout   timely p99")
@@ -188,17 +189,17 @@ def report(phases, final):
         print(f'{p["offered"]:8,d}  {good:8,d}   {good/p["offered"]:8.2%}'
               f'  {p["limited"]:8,d}   {p["rejected"]:8,d}  {p["timeouts"]:8,d}'
               f'   {p99:>10}')
-    mean_us = ctrl["total_area_twice_us"] / (2 * ctrl["total_departures"])
+    mean_us = ctrl["estimated_total_us"] / ctrl["retired"]
     print(f'Estimated mean server time across all phases {mean_us:,.1f} µs '
           f'(target {ctrl["target_us"]:,} µs).')
     print(f'Admission limit started at {ctrl["initial"]}, ranged from {ctrl["lowest"]} to '
           f'{ctrl["highest"]} and ended at {ctrl["limit"]} GETs '
           f'({ctrl["increases"]:,} increases, {ctrl["decreases"]:,} decreases).')
     print(f'{stats["received"]:,} received, {stats["dropped_full"]:,} dropped at capacity, '
-          f'{ctrl["total_departures"]:,} retired.')
-    print(f'{retire["drains"]:,} drains, {retire["count_windows"]:,} windows of '
-          f'{retire["interval_gets"]:,} GETs while busy, '
-          f'{final["clock_reads"]:,} policy clock reads.')
+          f'{ctrl["retired"]:,} retired.')
+    print(f'{ctrl["drains"]:,} drains, {ctrl["count_windows"]:,} windows of '
+          f'10,000 GETs while busy, '
+          f'{ctrl["clock_reads"]:,} policy clock reads.')
 
 
 def main():

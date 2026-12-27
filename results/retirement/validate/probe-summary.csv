@@ -1,8 +1,0 @@
-case,server,repeats,windows,direct_windows,carried_windows,empty_endpoints,zero_estimates,endpoint_us,chosen_us,reference_us,endpoint_mae_us,chosen_mae_us,samples,exits,sampled_exit_pct,disabled_windows,timed_gets,admissions,timed_pct,reads,timely,predicted_refusals,capacity_drops,late_answers,late_refusals
-rate100,retire-midpoint-check,4,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,2341.5,599328.5,0.390687,569360.0,599143.5,0.0,671.5,185.0,0.0
-rate20,retire-midpoint-check,4,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,469.0,119977.5,0.390907,113980.0,119974.0,0.0,0.0,3.5,0.0
-rate300,retire-midpoint-check,4,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,7016.0,1796154.0,0.390629,1706395.0,1796124.5,0.0,749.0,29.5,0.0
-rate450,retire-midpoint-check,4,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,10300.0,2636980.0,0.390607,2505222.0,2636963.0,0.0,750.0,20.5,0.0
-rate60,retire-midpoint-check,4,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,1406.0,360000.0,0.390556,342000.0,360000.0,0.0,0.0,0.0,0.0
-rate600,retire-midpoint-check,4,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,10541.0,2698411.0,0.390635,2563597.5,2698336.5,0.0,1365.5,38.0,0.0
-target125,retire-midpoint-check,4,0.0,0.0,0.0,0.0,0.0,,,,,,0.0,0.0,,0.0,9801.5,2509219.0,0.390606,2383695.5,2509105.0,0.0,21772.0,71.5,0.0
