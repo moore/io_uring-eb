@@ -23,6 +23,11 @@ use crate::{
 
 const MAX_CONNECTIONS: usize = 128;
 const MAX_WRITE: usize = 32;
+const READ_BYTES: usize = 1024;
+// Even a one-byte key needs a header. Leave room to refuse every GET in
+// one read, independently of the slots used by admitted work.
+const MIN_REQUEST: usize = wire::REQUEST + 1;
+const NAK_SLOTS: usize = READ_BYTES.div_ceil(MIN_REQUEST);
 
 #[derive(Args, Debug)]
 pub struct Config {
@@ -37,9 +42,6 @@ pub struct Config {
     /// Maximum queued and active requests on each connection.
     #[arg(long, default_value_t = 16)]
     per_connection: usize,
-    /// Send a best-effort REJECTED frame when an overloaded stream has room.
-    #[arg(long)]
-    reject_overload: bool,
     /// Maximum simultaneous io_uring file reads.
     #[arg(long, default_value_t = 32)]
     depth: usize,
@@ -56,8 +58,10 @@ struct Stats {
     received: u64,
     admitted: u64,
     expired_on_arrival: u64,
-    dropped_full: u64,
-    overload_replies: u64,
+    rejected_full: u64,
+    naks_sent: u64,
+    naks_canceled: u64,
+    max_pending_naks: usize,
     completed: u64,
     canceled: u64,
     file_reads: u64,
@@ -96,11 +100,27 @@ struct Connection {
     input: Vec<u8>,
     closed: bool,
     outstanding: usize,
-    rejecting: bool,
+    pending_naks: usize,
     ready: VecDeque<Frame>,
     // Only the front frame may have been partially sent.
     sent: usize,
     blocked: bool,
+}
+
+impl Connection {
+    fn read_size(&self) -> usize {
+        // Input holds at most one partial GET. Its last byte could complete
+        // one request, then each extra request needs at least MIN_REQUEST.
+        ((NAK_SLOTS - self.pending_naks) * MIN_REQUEST).min(READ_BYTES)
+    }
+
+    fn events(&self) -> i16 {
+        let mut events = if self.blocked { libc::POLLOUT } else { 0 };
+        if self.pending_naks < NAK_SLOTS {
+            events |= libc::POLLIN;
+        }
+        events
+    }
 }
 
 struct Server {
@@ -183,8 +203,8 @@ impl Server {
                 input: Vec::with_capacity(2048),
                 closed: false,
                 outstanding: 0,
-                rejecting: false,
-                ready: VecDeque::with_capacity(self.cfg.per_connection),
+                pending_naks: 0,
+                ready: VecDeque::with_capacity(self.cfg.per_connection + NAK_SLOTS),
                 sent: 0,
                 blocked: false,
             });
@@ -194,9 +214,11 @@ impl Server {
 
     fn receive(&mut self, conn: usize) {
         // Bound per-turn parsing work even on a stream with a continuous sender.
-        let mut buf = [0; 1024];
+        let mut buf = [0; READ_BYTES];
         let c = &mut self.conns[conn];
-        match c.stream.read(&mut buf) {
+        let size = c.read_size();
+        debug_assert!(size > 0);
+        match c.stream.read(&mut buf[..size]) {
             Ok(0) => return self.disconnect(conn),
             Ok(n) => c.input.extend_from_slice(&buf[..n]),
             Err(e)
@@ -228,24 +250,21 @@ impl Server {
 
     fn admit(&mut self, conn: usize, req: Request) {
         self.stats.received += 1;
-        if req.budget == 0 {
-            self.stats.expired_on_arrival += 1;
-            return;
-        }
         let c = &mut self.conns[conn];
         // Leave one slot for a different stream when the ceiling allows it.
         let peer_limit = self.cfg.admission.max_outstanding.saturating_sub(1).max(1);
-        let room = c.outstanding < peer_limit
-            && c.outstanding + usize::from(c.rejecting) < self.cfg.per_connection;
-        if !self.admission.admit(room) {
-            if self.cfg.reject_overload && room && !c.rejecting {
-                c.rejecting = true;
-                c.ready
-                    .push_back(Frame::Rejected(wire::header(req.id, Status::Rejected, 0)));
-                self.stats.overload_replies += 1;
+        let room = c.outstanding < peer_limit.min(self.cfg.per_connection);
+        if req.budget == 0 || !self.admission.admit(room) {
+            if req.budget == 0 {
+                self.stats.expired_on_arrival += 1;
             } else {
-                self.stats.dropped_full += 1;
+                self.stats.rejected_full += 1;
             }
+            debug_assert!(c.pending_naks < NAK_SLOTS);
+            c.ready
+                .push_back(Frame::Rejected(wire::header(req.id, Status::Rejected, 0)));
+            c.pending_naks += 1;
+            self.stats.max_pending_naks = self.stats.max_pending_naks.max(c.pending_naks);
             return;
         }
         c.outstanding += 1;
@@ -352,7 +371,12 @@ impl Server {
     fn release(&mut self, conn: usize, frame: Frame, sent: bool) {
         match frame {
             Frame::Rejected(_) => {
-                self.conns[conn].rejecting = false;
+                self.conns[conn].pending_naks -= 1;
+                if sent {
+                    self.stats.naks_sent += 1;
+                } else {
+                    self.stats.naks_canceled += 1;
+                }
                 return;
             }
             Frame::Value(data) => self.reads.recycle(data),
@@ -409,12 +433,7 @@ impl Server {
                     continue;
                 }
                 runnable |= !c.blocked && !c.ready.is_empty();
-                let events = if c.blocked {
-                    libc::POLLIN | libc::POLLOUT
-                } else {
-                    libc::POLLIN
-                };
-                fds.push(interest(c.stream.as_raw_fd(), events));
+                fds.push(interest(c.stream.as_raw_fd(), c.events()));
                 order.push(id);
             }
             // With no runnable work, sleep until a socket or the ring is ready.
@@ -431,8 +450,10 @@ impl Server {
                 if fd.revents & libc::POLLOUT != 0 {
                     self.conns[id].blocked = false;
                 }
-                if fd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+                if fd.revents & libc::POLLIN != 0 {
                     self.receive(id);
+                } else if fd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                    self.disconnect(id);
                 }
             }
             if fds[0].revents != 0 {
@@ -449,7 +470,13 @@ impl Server {
                         && self.reads.pending() == 0
                         && self.reads.available() == self.cfg.buffers
                         && self.admission.outstanding() == 0
-                        && self.stats.admitted == self.stats.completed + self.stats.canceled,
+                        && self.stats.admitted == self.stats.completed + self.stats.canceled
+                        && self.stats.received
+                            == self.stats.admitted
+                                + self.stats.rejected_full
+                                + self.stats.expired_on_arrival
+                        && self.stats.rejected_full + self.stats.expired_on_arrival
+                            == self.stats.naks_sent + self.stats.naks_canceled,
                     "resource leak at shutdown"
                 );
                 println!(

@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 QUERY = struct.Struct("!QQHQ")  # request ID, remaining µs, key length, key
 HEADER = struct.Struct("!QBI")  # request ID, status, body length
 MAX_BODY = 16 * 1024 * 1024
+MAX_WINDOW = 16
 
 
 def write_snapshot(directory, records):
@@ -53,6 +54,8 @@ class Connection:
             self.stream.close()
             raise
         self.next_id = 1
+        self.window = MAX_WINDOW
+        self._good = 0
 
     def __enter__(self):
         return self
@@ -69,8 +72,9 @@ class Connection:
         if not isinstance(deadline_us, int) or not 1 <= deadline_us < 2**64:
             raise ValueError("expected a positive integer µs budget")
         end = start + deadline_us * 1000
-        if not 1 <= len(keys) <= 16:
+        if not 1 <= len(keys) <= MAX_WINDOW:
             raise ValueError("expected 1–16 keys")
+        keys = tuple(keys)
         if any(not isinstance(k, int) or not 0 <= k < 2**64 for k in keys):
             raise ValueError("keys must be unsigned 64-bit integers")
 
@@ -94,23 +98,41 @@ class Connection:
         first = self.next_id
         replies = [None] * len(keys)
         try:
-            budget = remaining() // 1000
-            request = b"".join(QUERY.pack(first + i, budget, 8, key) for i, key in enumerate(keys))
-            self.next_id += len(keys)
-            self.stream.settimeout(remaining() / 1e9)
-            self.stream.sendall(request)
-            for _ in keys:
-                ident, status, size = HEADER.unpack(read_exactly(HEADER.size))
-                i = ident - first
-                if not 0 <= i < len(keys) or replies[i] is not None:
-                    raise ValueError("unknown or duplicate reply ID")
-                if status > 2 or size > MAX_BODY or (status != 0 and size):
-                    raise ValueError("invalid reply status or length")
-                if status == 0:
-                    replies[i] = Reply("hit", read_exactly(size))
-                else:
-                    replies[i] = Reply("miss" if status == 1 else "rejected")
-            remaining()  # A complete but late frame still fails the deadline.
+            start_index = 0
+            while start_index < len(keys):
+                # Send only new IDs. All groups share the original deadline.
+                stop = min(start_index + self.window, len(keys))
+                group = range(start_index, stop)
+                budget = remaining() // 1000
+                if not budget:
+                    raise TimeoutError("insufficient time to send another GET")
+                request = b"".join(QUERY.pack(first + i, budget, 8, keys[i]) for i in group)
+                self.next_id += len(group)
+                self.stream.settimeout(remaining() / 1e9)
+                self.stream.sendall(request)
+                refused = False
+                for _ in group:
+                    ident, status, size = HEADER.unpack(read_exactly(HEADER.size))
+                    i = ident - first
+                    if i not in group or replies[i] is not None:
+                        raise ValueError("unknown or duplicate reply ID")
+                    if status > 2 or size > MAX_BODY or (status != 0 and size):
+                        raise ValueError("invalid reply status or length")
+                    if status == 0:
+                        replies[i] = Reply("hit", read_exactly(size))
+                    else:
+                        refused |= status == 2
+                        replies[i] = Reply("miss" if status == 1 else "rejected")
+                remaining()  # A complete but late frame still fails the deadline.
+                if refused:
+                    self.window = max(1, len(group) - max(1, len(group) // 4))
+                    self._good = 0
+                elif self.window < MAX_WINDOW:
+                    self._good += len(group)
+                    if self._good >= MAX_WINDOW:
+                        self._good -= MAX_WINDOW
+                        self.window += 1
+                start_index = stop
             return replies
         except BaseException:
             # A partial frame or a late reply must never leak into the next call.
@@ -167,14 +189,17 @@ def demo(binary, path, target_us=None):
     with server(binary, fixture, 8, target_us) as (addr, final):
         raw = subprocess.check_output([binary, "bench", "--addr", addr,
                                        "--rates", "20000,450000,20000"], text=True, timeout=30)
-    phases = [r for r in map(json.loads, raw.splitlines()) if r["kind"] == "phase"]
-    report(phases, final)
+    rows = list(map(json.loads, raw.splitlines()))
+    report([r for r in rows if r["kind"] == "phase"], final, rows[0])
 
 
-def report(phases, final):
+def report(phases, final, client):
     ctrl, stats = final["admission"], final["stats"]
     if (not stats["admitted"] or sum(p["sent"] for p in phases) != stats["received"]
-            or stats["received"] != stats["admitted"] + stats["dropped_full"]
+            or stats["received"] != stats["admitted"] + stats["rejected_full"]
+            or stats["rejected_full"] != stats["naks_sent"] or stats["naks_canceled"]
+            or stats["naks_sent"] != client["naks"] or client["unanswered"]
+            or stats["admitted"] != client["verified_hits"] + client["verified_misses"]
             or ctrl["retired"] != stats["admitted"] or ctrl["outstanding"]
             or ctrl["clock_reads"] != 2 * ctrl["drains"] + ctrl["count_windows"]
             or stats["io_errors"] or stats["framing_errors"] or stats["canceled"]):
@@ -195,8 +220,11 @@ def report(phases, final):
     print(f'Admission limit started at {ctrl["initial"]}, ranged from {ctrl["lowest"]} to '
           f'{ctrl["highest"]} and ended at {ctrl["limit"]} GETs '
           f'({ctrl["increases"]:,} increases, {ctrl["decreases"]:,} decreases).')
-    print(f'{stats["received"]:,} received, {stats["dropped_full"]:,} dropped at capacity, '
-          f'{ctrl["retired"]:,} retired.')
+    print(f'{stats["received"]:,} received, {ctrl["retired"]:,} retired, '
+          f'{client["naks"]:,} NAKs including late replies, {client["unanswered"]:,} unanswered.')
+    print(f'Client windows shrank {client["window_cuts"]:,} times and '
+          f'grew {client["window_increases"]:,} times. '
+          f'The smallest ended at {client["final_min_window"]} GETs.')
     print(f'{ctrl["drains"]:,} drains, {ctrl["count_windows"]:,} windows of '
           f'10,000 GETs while busy, '
           f'{ctrl["clock_reads"]:,} policy clock reads.')

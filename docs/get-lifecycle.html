@@ -337,7 +337,7 @@ footer .pairs{margin:10px 0;gap:5px 18px}
   </details>
   <details id="shed" data-start="0">
     <summary>Server at capacity</summary>
-    <p>Only admitted GETs count toward the retirement interval. Clients must handle overload even when the server cannot send an explicit reply.</p>
+    <p>Each refusal gets a 13-byte NAK. Only admitted GETs contribute to the server's latency estimate.</p>
     <ol>
       <li data-label="Send a GET">
         <span class="kicker">Client</span>
@@ -348,38 +348,54 @@ footer .pairs{margin:10px 0;gap:5px 18px}
       <li data-label="Decline before enqueue">
         <span class="kicker">Server · Admission</span>
         <h3>The server records pressure</h3>
-        <p>There is no capacity for ID 12. The server leaves it out of the FIFO. The next estimate can use this evidence of demand.</p>
-        <data value="live dropped">GET 12 · Live · Dropped · 0 B</data>
+        <p>There is no capacity for ID 12. Its NAK goes directly to the ready replies. No GET slot, file buffer or clock read is needed.</p>
+        <data value="live rejected">GET 12 · Live · Rejection ready · 13 B</data>
       </li>
-      <li data-label="Timeout">
+      <li data-label="Send the NAK">
+        <span class="kicker">Server · TCP</span>
+        <h3>The server sends status 2</h3>
+        <p>The socket accepts the ID, status and zero body length. The header slot is free again. No GET retired.</p>
+        <data value="live refused">GET 12 · Live · Rejection sent · 0 B</data>
+      </li>
+      <li data-label="Reduce the window">
         <span class="kicker">Client</span>
-        <h3>No reply reaches the client</h3>
-        <p>At the deadline the client frees its slot. The outcome is unknown, so the lookup cannot count as a confirmed miss.</p>
-        <data value="timed dropped">GET 12 · Timed out · Dropped · 0 B</data>
+        <h3>The client knows ID 12 never ran</h3>
+        <p>The NAK arrives before the deadline. The client releases ID 12, records a rejection and shrinks this stream's window. It leaves other requests in flight.</p>
+        <data value="refused refused">GET 12 · Rejected · Rejection sent · 0 B</data>
       </li>
     </ol>
   </details>
   <details id="reject" data-start="0">
-    <summary>Explicit overload reply</summary>
-    <p>With --reject-overload, a connection can have one rejection header pending if there is room.</p>
+    <summary>Two NAKs in one burst</summary>
+    <p>The client cuts the window once for the GETs it had already sent. Timely hits and misses on newer requests allow it to grow again.</p>
     <ol>
       <li data-label="Decline before enqueue">
         <span class="kicker">Server · Admission</span>
-        <h3>No read is needed</h3>
-        <p>The global limit is full. The stream can accept a 13-byte rejection header. This frame has no GET slot.</p>
+        <h3>Two refusals need two headers</h3>
+        <p>This server allows four GETs per stream and all four slots are in use. Both new IDs get a NAK. The headers have their own space.</p>
         <data value="live rejected">GET 12 · Live · Rejection ready · 13 B</data>
+        <data value="live rejected">GET 20 · Live · Rejection ready · 13 B</data>
       </li>
-      <li data-label="Send the header">
+      <li data-label="Send both NAKs">
         <span class="kicker">Server · TCP</span>
-        <h3>The socket accepts the rejection</h3>
-        <p>The server releases the header. No GET retired and the controller has no new latency observation.</p>
+        <h3>One write carries both replies</h3>
+        <p>The socket accepts all 26 bytes. If a slow reader fills the 54 header slots, the server pauses input on that stream until space returns.</p>
         <data value="live refused">GET 12 · Live · Rejection sent · 0 B</data>
+        <data value="live refused">GET 20 · Live · Rejection sent · 0 B</data>
       </li>
-      <li data-label="Release the live slot">
+      <li data-label="Cut once">
         <span class="kicker">Client</span>
-        <h3>The request was refused</h3>
-        <p>The client receives REJECTED in time. It can release a live slot and count the refusal separately from misses and timeouts.</p>
+        <h3>The first NAK reduces concurrency</h3>
+        <p>The client reduces the window from 16 GETs to 12. It remembers the last ID it already sent on this stream. The next batch can contain at most 12 GETs.</p>
         <data value="refused refused">GET 12 · Rejected · Rejection sent · 0 B</data>
+        <data value="live refused">GET 20 · Live · Rejection sent · 0 B</data>
+      </li>
+      <li data-label="Release the second ID">
+        <span class="kicker">Client</span>
+        <h3>ID 20 used the same window</h3>
+        <p>ID 20 was already in flight. Its NAK frees one slot and leaves the limit at 12. After 16 newer timely answers, the limit can grow to 13. Neither ID is retried.</p>
+        <data value="refused refused">GET 12 · Rejected · Rejection sent · 0 B</data>
+        <data value="refused refused">GET 20 · Rejected · Rejection sent · 0 B</data>
       </li>
     </ol>
   </details>
@@ -466,7 +482,6 @@ const states = {
   partial: {bytes:4109,output:"5 bytes sent",writer:true},
   refused: {output:"Rejection sent"},
   rejected: {bytes:13,output:"Rejection ready",rejection:true},
-  dropped: {output:"Dropped"},
   retired: {output:"Retired"}
 };
 const client = {

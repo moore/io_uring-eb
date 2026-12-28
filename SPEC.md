@@ -32,7 +32,7 @@ checks the configured [buffer budget](DESIGN.md#bounded-resources).
 
 An eight-byte numeric key makes a 26-byte request. Other valid key
 lengths miss. An invalid length closes the connection. A zero budget
-causes a silent drop. Use distinct IDs on each stream, including for
+causes an immediate refusal. Use distinct IDs on each stream, including for
 repeated keys. A timed-out request can still produce a late reply.
 
 ## Reply
@@ -48,7 +48,7 @@ repeated keys. A timed-out request can still produce a late reply.
 | --- | ---: | --- |
 | Hit | 0 | The key exists. An empty body is a valid value. |
 | Miss | 1 | The key is absent. The body is empty. |
-| Rejected | 2 | The server refused admission. The body is empty. |
+| Rejected (NAK) | 2 | The server refused admission. The body is empty. |
 
 ## Timing and failure
 
@@ -58,11 +58,18 @@ allows. It estimates mean server time on a full drain or after 10,000
 retirements and uses the result to adjust capacity. The client decides
 whether the complete reply arrived on time.
 
-At capacity, the server can drop a request silently. With
-`--reject-overload` a stream with room can carry one pending rejection
-header. Rejections consume no GET or file read slot. A timeout or
-disconnect leaves the outcome unknown. Clients must distinguish this
-from a confirmed miss.
+Each well-formed GET refused at admission gets its own 13-byte negative
+acknowledgment (NAK), even when a single write contains several refusals.
+The server echoes the ID, sets status 2 and sends no body. A refusal
+consumes no GET or file read slot. The server pauses input on a stream
+when its bounded space for pending NAKs fills.
+
+A NAK confirms the server did no lookup. A sender with a positive
+budget can treat it as a signal to reduce concurrency on that stream.
+Sending a zero budget also produces a NAK, regardless of load. The
+server makes no promise that a reply will arrive before the deadline.
+A timeout or disconnect leaves any unanswered outcome unknown. Only
+status 1 confirms a miss.
 
 One stream may carry many requests. Replies may arrive out of order.
 Consume the full header and body before processing the next reply.

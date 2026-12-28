@@ -21,7 +21,7 @@ use crate::{
 
 mod adaptive;
 mod pacing;
-use adaptive::{Feedback, Pace};
+use adaptive::{Feedback, Pace, Window};
 use pacing::{FRAME, LiveLimit, MAX_BATCH, Output, Queue};
 
 #[derive(Args)]
@@ -95,7 +95,7 @@ pub struct Bench {
     /// Shared cap across all generators and connections.
     #[arg(long, default_value_t = 256)]
     max_live_total: usize,
-    /// Waiting GETs per connection (defaults to batch-size).
+    /// Fixed waiting GETs per connection (defaults to one batch capped by the NAK window).
     #[arg(long)]
     backlog: Option<usize>,
     /// Maximum GETs per write.
@@ -134,8 +134,8 @@ const SEC: u64 = 1_000_000_000;
 const MAX_ATTEMPTS: usize = 10_000_000;
 
 impl Bench {
-    fn queue_capacity(&self) -> usize {
-        self.backlog.unwrap_or(self.batch_size)
+    fn queue_capacity(&self, window: u64) -> usize {
+        self.backlog.unwrap_or(self.batch_size.min(window as usize))
     }
 
     fn validate_pacing(&self) -> Result<()> {
@@ -144,7 +144,8 @@ impl Bench {
             "batch-size must be 2..{MAX_BATCH}"
         );
         ensure!(
-            (self.batch_size..=4096).contains(&self.queue_capacity()),
+            self.backlog
+                .is_none_or(|n| (self.batch_size..=4096).contains(&n)),
             "backlog must be at least batch-size and at most 4096"
         );
         ensure!(
@@ -171,6 +172,7 @@ impl Bench {
 struct Peer {
     stream: TcpStream,
     input: Vec<u8>,
+    window: Window,
     outstanding: u64,
     // Unlike the deadline window, this slot is only freed by an actual reply.
     owed: u64,
@@ -180,10 +182,11 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(stream: TcpStream) -> Self {
+    fn new(stream: TcpStream, max_live: u64) -> Self {
         Self {
             stream,
             input: Vec::with_capacity(65_536),
+            window: Window::new(max_live),
             outstanding: 0,
             owed: 0,
             queue: Queue::default(),
@@ -369,12 +372,14 @@ impl<'a> Client<'a> {
             return Ok(());
         }
         let p = &mut self.peers[conn];
-        let capacity = self.cfg.queue_capacity();
+        // After a cut, keep queued IDs and let them drain. Avoid building
+        // up many windows of waiting work on a congested connection.
+        let capacity = self.cfg.queue_capacity(p.window.limit);
         let sparse = p
             .last_start
             .replace(start)
             .is_some_and(|previous| start - previous >= adaptive::IDLE_NS);
-        let pace = self.feedback.pace;
+        let pace = p.window.pace(self.feedback.pace);
         let room = p.room(pace);
         let blocked = room == 0 || p.output.pending() || self.limit.full();
         if p.queue.ids.len() >= capacity {
@@ -410,8 +415,9 @@ impl<'a> Client<'a> {
         let p = &mut self.peers[conn];
         debug_assert!(!p.output.pending());
         let id_for = |i: usize| (i * cfg.generators + self.shard + 1) as u64;
+        let pace = p.window.pace(self.feedback.pace);
         while !p.queue.ids.is_empty() {
-            let room = p.room(self.feedback.pace).min(p.queue.ids.len());
+            let room = p.room(pace).min(p.queue.ids.len());
             if room == 0 {
                 break;
             }
@@ -448,6 +454,9 @@ impl<'a> Client<'a> {
                 .release(reserved - result.as_ref().copied().unwrap_or(0));
             let started = result?;
             self.feedback.written(started);
+            if started > 0 {
+                p.window.sent(id_for(p.queue.ids[started - 1]));
+            }
             for _ in 0..started {
                 let i = p.queue.pop();
                 self.attempts[i].depart(now, Outcome::Pending);
@@ -485,7 +494,7 @@ impl<'a> Client<'a> {
             let Some(&i) = p.queue.ids.front() else {
                 continue;
             };
-            let pace = self.feedback.pace;
+            let pace = p.window.pace(self.feedback.pace);
             let room = p.room(pace);
             if room == 0 || self.limit.full() {
                 continue;
@@ -557,9 +566,15 @@ impl<'a> Client<'a> {
             if a.finish(now, self.deadline, reply.status)? {
                 peer.outstanding -= 1;
                 self.pending -= 1;
-                if matches!(a.outcome, Outcome::Hit | Outcome::Miss) {
-                    self.feedback.events.good += 1;
-                }
+            }
+            if reply.status == Status::Rejected {
+                // Even a late NAK conveys pressure. Only finish() can release
+                // a live slot, and a late reply never earns growth credit.
+                peer.window.nak(id, self.feedback.pace);
+                self.feedback.events.naks += 1;
+            } else if matches!(a.outcome, Outcome::Hit | Outcome::Miss) {
+                peer.window.success(id);
+                self.feedback.events.good += 1;
             }
             peer.owed -= 1;
             self.unanswered -= 1;
@@ -620,9 +635,9 @@ impl<'a> Client<'a> {
                 && self.waiting == 0
                 && self.partial == 0
             {
-                // Give late frames a brief chance to arrive. Overload can be silent.
+                // Give late frames a brief chance to arrive.
                 let end = *drain_start.get_or_insert(now);
-                if now - end >= 20 * MS {
+                if self.unanswered == 0 || now - end >= 20 * MS {
                     break;
                 }
             }
@@ -761,8 +776,8 @@ pub fn bench(cfg: Bench) -> Result<()> {
         let stream = TcpStream::connect(cfg.addr)?;
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
-        let mut peer = Peer::new(stream);
-        peer.queue.ids.reserve(cfg.queue_capacity());
+        let mut peer = Peer::new(stream, cfg.max_live);
+        peer.queue.ids.reserve(cfg.queue_capacity(cfg.max_live));
         clients[i % cfg.generators].peers.push(peer);
     }
     let ready = Barrier::new(cfg.generators);
@@ -784,6 +799,7 @@ pub fn bench(cfg: Bench) -> Result<()> {
         })?;
     }
     let mut outputs = Vec::with_capacity(cfg.connections);
+    let mut windows = Vec::with_capacity(cfg.connections);
     for client in &mut clients {
         for peer in client.peers.drain(..) {
             ensure!(
@@ -791,6 +807,7 @@ pub fn bench(cfg: Bench) -> Result<()> {
                 "unresolved outgoing requests"
             );
             outputs.push(peer.output);
+            windows.push(peer.window);
         }
     }
     let report = json!({"kind":"client", "cpu_us":crate::net::cpu_us(),
@@ -805,6 +822,10 @@ pub fn bench(cfg: Bench) -> Result<()> {
                "partial_writes": outputs.iter().map(|o| o.partial).sum::<usize>(),
                "blocked_writes": outputs.iter().map(|o| o.blocked).sum::<usize>(),
                "peak_live_per_stream": clients.iter().map(|c| c.peak_live_per_stream).max(),
+               "naks": windows.iter().map(|w| w.naks).sum::<u64>(),
+               "window_cuts": windows.iter().map(|w| w.cuts).sum::<u64>(),
+               "window_increases": windows.iter().map(|w| w.increases).sum::<u64>(),
+               "final_min_window": windows.iter().map(|w| w.limit).min(),
                "verified_hits": clients.iter().map(|c| c.verified_hits).sum::<u64>(),
                "verified_misses": clients.iter().map(|c| c.verified_misses).sum::<u64>(),
                "unanswered": clients.iter().map(|c| c.unanswered).sum::<usize>()});

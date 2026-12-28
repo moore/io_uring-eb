@@ -98,6 +98,7 @@ connection's input buffer.
 | --- | ---: | --- |
 | Accepted connections | 128 | The peer disconnects and all its reads return. |
 | GETs per connection | 16 | A reply finishes or work is canceled. |
+| Pending NAKs per connection | 54 | A full rejection header is written or the connection closes. |
 | File reads in flight | 32 | A complete read or error is reaped. |
 | Read buffers | 64 | The reply finishes, or the kernel releases a canceled read. |
 | Response buffer budget | 64 MiB | The fixed pool lasts for the server lifetime. |
@@ -115,7 +116,27 @@ before starting another. When a connection closes, the reactor releases
 queued and ready work, then waits for any outstanding kernel reads
 before recycling their buffers and connection ID.
 
-## What the client measures
+## Refusing a GET
+
+The server queues a 13-byte `Rejected` header for every refused ID.
+It goes straight to the stream's ready replies, bypassing the GET FIFO,
+lookup and file read. The same vectored write can carry several NAKs
+and successful replies. A partial write always resumes the current frame.
+Sending or canceling a NAK never retires a GET or reads the server clock.
+
+The smallest valid request is 19 bytes. If the first byte of a read
+finishes a partial request, the remaining 1,023 bytes can contain at
+most 53 more. The server therefore reserves 54 header slots separately
+from GET capacity. With fewer slots free, it reads at most 19 bytes per
+free slot. With none free it stops reading that stream until a header
+finishes. Other clients can continue.
+
+The final counters distinguish capacity refusals (`rejected_full`) from
+zero budgets (`expired_on_arrival`). Their sum equals `naks_sent` plus
+`naks_canceled`. Cancellation means the stream closed before the server
+finished writing a refusal. Only admitted GETs contribute to `retired`.
+
+## How the sender reacts
 
 The [load generator](src/client.rs) assigns start times independently
 of replies. It adjusts the number of live GETs and the size of outgoing
@@ -124,10 +145,83 @@ hold 16 live and 16 waiting GETs by default. Collection ends by 1 ms or
 half the original deadline, whichever comes first. Sparse traffic can
 go immediately.
 
+Each connection also has a [window](src/client/adaptive.rs) that starts
+at `--max-live`. The smaller of this window and the generator's demand
+estimate limits both the number in flight and the batch size.
+By default each stream queues at most one more batch, capped by its
+window. This keeps a small window from leaving many batches waiting
+on the client. An explicit `--backlog` fixes the waiting capacity.
+
+1. On a NAK, reduce the effective limit by a quarter, rounding the
+   reduction down with a minimum of one. Always allow at least one
+   GET. For example, a window of 16 becomes 12. Existing GETs keep
+   their slots and queued requests keep their original deadlines. If
+   the FIFO exceeds its new capacity, let it drain before adding work.
+2. Remember the last ID sent on this connection at the cut. IDs increase
+   in send order. All replies through that ID belong to the old window,
+   even if they arrive out of order. They still resolve individual
+   requests, but cannot cause another cut or earn growth.
+3. Add one slot after a window's worth of newer, timely hits and misses,
+   with a minimum of 16 such replies per step. Stop at `--max-live`.
+   A new NAK resets the growth count. No GET is retried.
+
+The [synchronous client](examples/retire.py) sends one group at a time.
+It uses the size of the group that encountered a refusal for the cut.
+It waits for all its replies before sending the next group.
+
+## What the client measures
+
 Each phase reports verified hits and misses, client skips, explicit
-rejections and timeouts. A late reply stays in the timeout count. It
-cannot free a second live slot. The p99 covers timely replies only.
+rejections and timeouts. A late NAK still signals pressure but stays
+in the timeout count. It cannot free a second live slot. The `client`
+row counts all NAKs, including late ones, plus window cuts, increases
+and the smallest final window. The p99 covers timely hits and misses.
 Compare the timely fraction across **all offered starts** when tuning.
+
+## NAK experiment
+
+We compared [the previous client and server](https://github.com/moore/io_uring-eb/tree/17b83849bf024dbc9077d816b61d74bcb60b2e8be0d66f5a31a72c917cfc081a),
+the updated server with the previous client, and both updated together.
+The previous client understands status 2 and releases its slot. Only the
+updated client uses NAKs to shrink its connection window and waiting queue.
+
+Each run offered **20k → 450k → 20k GETs/s**, one second per phase, with
+eight connections, four generators, 4 KiB values, 5% scheduled misses
+and a 2 ms deadline. We used Linux loopback on a Ryzen 9 5900HX, with
+the server pinned to CPU 4 and the generators restricted to CPUs 8, 10,
+12 and 14. We rotated run order and matched seeds 42 through 46.
+
+Each column shows the median over five runs for the **450,000 scheduled
+starts** in the middle second. The columns can come from different runs
+and need not sum to 450,000. NAKs here count only timely refusals.
+
+| Server setting | Version | Timely hits + misses | NAKs | Client skips | Timeouts | p99 µs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Defaults | Previous | 442,531 | 0 | 6,901 | 640 | 554 |
+| Defaults | NAKs only | 443,556 | 3,683 | 2,505 | 0 | 507 |
+| Defaults | NAKs + backoff | 441,475 | 862 | 7,418 | 0 | 515 |
+| 4 per connection | Previous | 69,015 | 0 | 318,894 | 62,267 | 1,069 |
+| 4 per connection | NAKs only | 138,395 | 308,734 | 1,862 | 0 | 622 |
+| 4 per connection | NAKs + backoff | 260,457 | 13,064 | 176,479 | 0 | 356 |
+| 16 globally | Previous | 142,583 | 0 | 275,579 | 31,838 | 1,649 |
+| 16 globally | NAKs only | 256,282 | 191,666 | 917 | 0 | 360 |
+| 16 globally | NAKs + backoff | 194,905 | 17,986 | 237,015 | 0 | 266 |
+| 125 µs target | Previous | 435,516 | 0 | 13,177 | 1,259 | 699 |
+| 125 µs target | NAKs only | 432,715 | 12,905 | 4,430 | 0 | 566 |
+| 125 µs target | NAKs + backoff | 442,188 | 1,308 | 6,515 | 0 | 469 |
+
+At the defaults, the change in timely answers was smaller than the
+run-to-run variation. Backoff helped most with a limit of four GETs per
+connection. With 16 slots **shared** across eight connections, the
+previous client got more timely answers from the updated server. Backoff
+cut the median NAK count by 91% there, but the client skipped many more
+starts. Its writes averaged fewer than two GETs across the three phases,
+down from over six. These loopback results depend on batching and load.
+
+Across all phases of the 20 runs with both sides updated, every one of
+7,662,824 sent GETs got a reply, including 171,123 NAKs. One shared-limit
+spike had 244 late replies. Those count as timeouts despite the replies
+eventually arriving. A connection failure can still leave GETs unanswered.
 
 The [earlier measurements](https://github.com/moore/io_uring-eb/blob/347f409c7a410910c3ae7f5a06e9567b7a3e0dba8432bc265004299b473a213d/RETIREMENT.md)
 describe the experiments that led to these defaults. The current

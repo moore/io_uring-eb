@@ -62,9 +62,48 @@ class ExampleTests(unittest.TestCase):
         self.assertGreater(timeouts[0], timeouts[-1])
         self.assertEqual(db.stream.recv_into.call_count, 11)
 
+    def test_multiple_naks_cut_once_and_new_groups_share_one_deadline(self):
+        data = frame(4, 2) + frame(3, 1) + frame(2, 2) + frame(1, 1)
+        data += b"".join(frame(i, 1) for i in range(5, 21))
+        with self.client(data, read_ns=1000) as db:
+            self.assertEqual(db.get_many([1, 2, 3, 4]),
+                             [Reply("miss"), Reply("rejected")] * 2)
+            self.assertEqual(db.window, 3)
+            self.assertEqual(db.get_many(range(16)), [Reply("miss")] * 16)
+            self.assertEqual(db.window, 4)
+            sends = [list(retire.QUERY.iter_unpack(call.args[0]))
+                     for call in db.stream.sendall.call_args_list]
+            self.assertEqual(list(map(len, sends)), [4, 3, 3, 3, 3, 3, 1])
+            self.assertEqual([q[0] for group in sends for q in group], list(range(1, 21)))
+            budgets = [group[0][1] for group in sends[1:]]
+            self.assertEqual(budgets[0], 2000)
+            self.assertTrue(all(a > b for a, b in zip(budgets, budgets[1:])))
+
+    def test_unsent_id_in_a_later_group_cannot_be_acknowledged(self):
+        with self.client(frame(1, 2) + frame(3, 1)) as db:
+            self.assertEqual(db.get_many([7]), [Reply("rejected")])
+            self.assertEqual(db.window, 1)
+            with self.assertRaises(ValueError):
+                db.get_many([7, 8])
+            db.stream.close.assert_called_once()
+
+    def test_smaller_groups_do_not_restart_the_deadline(self):
+        db = self.client(frame(1, 2) + frame(2, 1) + frame(3, 1) + frame(4, 1),
+                         read_ns=250_000)
+        self.assertEqual(db.get_many([7]), [Reply("rejected")])
+        # Each header needs 1.25 ms in five fragments. Only one group
+        # will finish within the 2 ms shared by the three new GETs.
+        with self.assertRaises(TimeoutError):
+            db.get_many([2, 3, 4])
+        sent = [retire.QUERY.unpack(call.args[0])[:2]
+                for call in db.stream.sendall.call_args_list]
+        self.assertEqual(sent, [(1, 2000), (2, 2000), (3, 750)])
+        db.stream.close.assert_called_once()
+
     def test_bad_ids_status_lengths_or_eof_discard_stream(self):
         for data in [frame(0, 1), frame(3, 1), frame(1, 1) * 2, frame(1, 3),
-                     frame(1, 1, b"x"), struct.pack("!QBI", 1, 0, retire.MAX_BODY + 1),
+                     frame(1, 1, b"x"), frame(1, 2, b"x"),
+                     struct.pack("!QBI", 1, 0, retire.MAX_BODY + 1),
                      frame(1, 0, b"partial")[:-1]]:
             with self.subTest(data=data):
                 db = self.client(data)
@@ -97,18 +136,24 @@ class ExampleTests(unittest.TestCase):
 class ReportTests(unittest.TestCase):
     def test_busy_boundary_and_drain_share_a_clock_read(self):
         phase = dict(offered=10_005, sent=10_003, hits=10_000, misses=1,
-                     limited=2, rejected=0, timeouts=2, p99_us=450)
+                     limited=2, rejected=1, timeouts=1, p99_us=450)
+        client = dict(naks=2, unanswered=0, window_cuts=1, window_increases=1,
+                      final_min_window=9, verified_hits=10_000, verified_misses=1)
         summary = dict(
-            stats=dict(admitted=10_001, received=10_003, dropped_full=2,
+            stats=dict(admitted=10_001, received=10_003, rejected_full=2,
+                       naks_sent=2, naks_canceled=0,
                        io_errors=0, framing_errors=0, canceled=0),
             admission=dict(retired=10_001, outstanding=0, drains=1, count_windows=1,
                            clock_reads=3, estimated_total_us=100_010, target_us=700,
                            initial=32, lowest=32, highest=34, limit=34, increases=1, decreases=0),
         )
         with redirect_stdout(StringIO()) as output:
-            retire.report([phase], summary)
+            retire.report([phase], summary, client)
+        self.assertIn("2 NAKs including late replies", output.getvalue())
         self.assertIn("3 policy clock reads", output.getvalue())
         self.assertIn("10.0 µs", output.getvalue())
+        with self.assertRaises(RuntimeError):
+            retire.report([phase], summary, dict(client, naks=1))
         summary["admission"]["clock_reads"] += 1
         with self.assertRaises(RuntimeError):
-            retire.report([phase], summary)
+            retire.report([phase], summary, client)

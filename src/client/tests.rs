@@ -91,12 +91,16 @@ fn adaptive_client_defaults_and_queue_bounds() {
     assert_eq!(
         (
             cfg.max_live,
-            cfg.queue_capacity(),
+            cfg.queue_capacity(cfg.max_live),
             cfg.batch_size,
             cfg.batch_wait_us
         ),
         (16, 16, 16, 1000)
     );
+    assert_eq!(cfg.queue_capacity(3), 3);
+    assert_eq!(cfg.queue_capacity(32), 16);
+    let fixed = config(&["--rates", "20000", "--backlog", "32"]);
+    assert_eq!(fixed.queue_capacity(3), 32);
 }
 
 #[test]
@@ -184,13 +188,13 @@ fn split_writes_commit_exactly_the_touched_frames() -> Result<()> {
     Ok(())
 }
 
-fn socket_pair() -> Result<(Peer, TcpStream)> {
+fn socket_pair(cfg: &Bench) -> Result<(Peer, TcpStream)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let tx = TcpStream::connect(listener.local_addr()?)?;
     let (rx, _) = listener.accept()?;
     tx.set_read_timeout(Some(Duration::from_secs(2)))?;
     rx.set_read_timeout(Some(Duration::from_secs(2)))?;
-    Ok((Peer::new(tx), rx))
+    Ok((Peer::new(tx, cfg.max_live), rx))
 }
 
 fn read_get(rx: &mut TcpStream) -> Result<wire::Request> {
@@ -220,7 +224,7 @@ fn grouped_refill_is_fifo_and_preserves_original_deadlines() -> Result<()> {
     ]);
     let limit = LiveLimit::new(2);
     let mut c = Client::new(&cfg, 0, 6, &limit);
-    let (peer, mut rx) = socket_pair()?;
+    let (peer, mut rx) = socket_pair(&cfg)?;
     c.peers.push(peer);
     c.start = Instant::now() - Duration::from_millis(10);
     for _ in 0..6 {
@@ -230,13 +234,13 @@ fn grouped_refill_is_fifo_and_preserves_original_deadlines() -> Result<()> {
     assert_eq!(c.attempts[5].outcome, Outcome::Limited);
     c.refill(c.now(), false)?;
     assert_eq!(c.peers[0].output.writes, 2);
-    // A fragmented rejection frees its slot only at the end of the frame.
-    rx.write_all(&wire::header(2, Status::Rejected, 0))?;
+    // A fragmented reply frees its slot only at the end of the frame.
+    rx.write_all(&wire::header(2, Status::Miss, 0))?;
     for _ in 0..HEADER {
         assert!(limit.full());
         c.receive(0, &mut [0; 1])?;
     }
-    assert_eq!(c.attempts[1].outcome, Outcome::Rejected);
+    assert_eq!(c.attempts[1].outcome, Outcome::Miss);
     assert!(!limit.full());
     c.refill(c.now(), false)?;
     assert_eq!((c.pending, c.waiting, c.peers[0].output.writes), (2, 2, 3));
@@ -282,8 +286,8 @@ fn silence_expires_waiting_and_late_id_cannot_release_a_new_slot() -> Result<()>
     ]);
     let limit = LiveLimit::new(cfg.max_live_total);
     let mut c = Client::new(&cfg, 0, 4, &limit);
-    let (one, mut rx) = socket_pair()?;
-    let (two, mut other) = socket_pair()?;
+    let (one, mut rx) = socket_pair(&cfg)?;
+    let (two, mut other) = socket_pair(&cfg)?;
     c.peers.extend([one, two]);
     c.start = Instant::now() - Duration::from_secs(2);
     c.offer(0, 0)?;
@@ -299,9 +303,13 @@ fn silence_expires_waiting_and_late_id_cannot_release_a_new_slot() -> Result<()>
     c.refill(c.now(), false)?;
     assert_eq!(read_get(&mut other)?.id, 3);
     assert!(limit.full());
-    rx.write_all(&wire::header(1, Status::Miss, 0))?;
-    c.receive(0, &mut [0; HEADER])?;
+    rx.write_all(&wire::header(1, Status::Rejected, 0))?;
+    while c.unanswered > 1 {
+        c.receive(0, &mut [0; HEADER])?;
+    }
     assert_eq!(c.attempts[0].outcome, Outcome::Late);
+    assert_eq!((c.peers[0].window.naks, c.peers[0].window.cuts), (1, 1));
+    assert_eq!(c.feedback.events.good, 0);
     assert!(limit.full());
     other.write_all(&wire::header(3, Status::Miss, 0))?;
     c.receive(1, &mut [0; HEADER])?;
@@ -415,7 +423,7 @@ fn shrinking_the_window_preserves_old_slots_and_releases_on_reply() -> Result<()
     ]);
     let limit = LiveLimit::new(4);
     let mut c = Client::new(&cfg, 0, 5, &limit);
-    let (peer, mut rx) = socket_pair()?;
+    let (peer, mut rx) = socket_pair(&cfg)?;
     c.peers.push(peer);
     c.feedback.pace = Pace { live: 4, batch: 4 };
     for _ in 0..4 {
@@ -457,7 +465,7 @@ fn a_sparse_stream_stops_collecting_before_the_next_tick() -> Result<()> {
     ]);
     let limit = LiveLimit::new(32);
     let mut c = Client::new(&cfg, 0, 2, &limit);
-    let (peer, mut rx) = socket_pair()?;
+    let (peer, mut rx) = socket_pair(&cfg)?;
     c.peers.push(peer);
     c.feedback.pace = Pace {
         live: 32,
@@ -475,5 +483,135 @@ fn a_sparse_stream_stops_collecting_before_the_next_tick() -> Result<()> {
     assert_eq!(c.feedback.pace.batch, 16);
     c.expire(c.deadline + 1_000_000);
     assert_eq!(limit.peak_after_drain(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_nak_only_cuts_once_for_everything_already_in_flight() {
+    let demand = Pace {
+        live: 16,
+        batch: 16,
+    };
+    let mut w = Window::new(16);
+    w.sent(42);
+    w.nak(31, demand);
+    let after = w.pace(demand);
+    assert_eq!((after.live, after.batch), (12, 12));
+    // The last response in this burst can be for an older GET. Even if
+    // more GETs have started, old replies neither cut nor earn recovery.
+    w.sent(60);
+    w.nak(42, demand);
+    w.nak(22, demand);
+    for id in 1..22 {
+        w.success(id);
+    }
+    assert_eq!(w.pace(demand), after);
+    assert_eq!((w.naks, w.cuts, w.increases), (3, 1, 0));
+    w.nak(43, demand);
+    assert!(w.pace(demand).live < after.live);
+    assert_eq!(w.cuts, 2);
+    // A change in generator demand cannot undo a cut.
+    let sparse = Pace { live: 1, batch: 1 };
+    assert_eq!(w.pace(sparse), sparse);
+    assert!(w.pace(demand).live < after.live);
+    // Repeated pressure still permits one probe. Sustained useful replies
+    // can restore the original cap but never exceed it.
+    for id in 61..=100 {
+        w.sent(id);
+        w.nak(id, demand);
+    }
+    assert_eq!(w.pace(demand), sparse);
+    for id in 101..=115 {
+        w.sent(id);
+        w.success(id);
+    }
+    assert_eq!(w.pace(demand), sparse);
+    w.sent(116);
+    w.success(116);
+    assert_eq!(w.limit, 2);
+    for id in 117..=400 {
+        w.sent(id);
+        w.success(id);
+    }
+    assert_eq!(w.increases, 15);
+    assert_eq!(w.pace(demand), demand);
+}
+
+#[test]
+fn responsive_naks_do_not_trigger_the_shared_stall_rule() {
+    let cfg = config(&["--connections", "2", "--generators", "1", "--rates", "100"]);
+    let mut f = Feedback::new(&cfg);
+    f.written(1000);
+    f.events.naks = 900;
+    f.events.good = 100;
+    f.tick(&cfg, 20 * MS, 1000);
+    assert_eq!((f.pace.live, f.pace.batch), (16, 16));
+}
+
+#[test]
+#[ignore = "requires loopback TCP"]
+fn a_fragmented_nak_clips_refills_only_on_the_affected_stream() -> Result<()> {
+    let cfg = config(&[
+        "--generators",
+        "1",
+        "--connections",
+        "2",
+        "--rates",
+        "100",
+        "--max-live",
+        "2",
+        "--batch-size",
+        "2",
+        "--deadline-us",
+        "10000000",
+        "--batch-wait-us",
+        "1000000",
+        "--miss-every",
+        "1",
+    ]);
+    let limit = LiveLimit::new(4);
+    let mut c = Client::new(&cfg, 0, 7, &limit);
+    let (one, mut rx) = socket_pair(&cfg)?;
+    let (two, mut other) = socket_pair(&cfg)?;
+    c.peers.extend([one, two]);
+    c.feedback.pace = Pace { live: 2, batch: 2 };
+    for conn in [0, 0, 1, 1, 0, 0] {
+        c.offer(conn, 0)?;
+    }
+    for id in 1..=4 {
+        assert_eq!(read_get(if id < 3 { &mut rx } else { &mut other })?.id, id);
+    }
+    rx.write_all(&wire::header(2, Status::Rejected, 0))?;
+    for _ in 0..HEADER {
+        assert!(limit.full());
+        assert_eq!(c.peers[0].window.limit, 2);
+        c.receive(0, &mut [0; 1])?;
+    }
+    assert_eq!(c.attempts[1].outcome, Outcome::Rejected);
+    assert_eq!(c.peers[0].window.limit, 1);
+    assert_eq!(c.peers[1].window.limit, 2);
+    c.offer(0, 0)?;
+    assert_eq!(c.attempts[6].outcome, Outcome::Limited);
+    c.refill(0, false)?;
+    assert_eq!((c.pending, c.waiting), (3, 2));
+    // No retransmit. Once the old GET finishes, the reduced batch target
+    // permits the queued ID to go immediately, before any timer fires.
+    rx.write_all(&wire::header(1, Status::Miss, 0))?;
+    while c.peers[0].outstanding > 0 {
+        c.receive(0, &mut [0; HEADER])?;
+    }
+    c.refill(0, false)?;
+    assert_eq!(read_get(&mut rx)?.id, 5);
+    assert_eq!((c.pending, c.waiting), (3, 1));
+    assert_eq!(c.feedback.events.good, 1);
+    rx.write_all(&wire::header(5, Status::Miss, 0))?;
+    while c.peers[0].outstanding > 0 {
+        c.receive(0, &mut [0; HEADER])?;
+    }
+    c.refill(0, false)?;
+    assert_eq!(read_get(&mut rx)?.id, 6);
+    assert_eq!((c.pending, c.waiting), (3, 0));
+    c.expire(c.deadline);
+    assert_eq!(limit.peak_after_drain(), 4);
     Ok(())
 }
