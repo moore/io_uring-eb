@@ -1,9 +1,8 @@
-//! A bounded-duration load generator. Each start is assigned to its original
-//! time bin, even if it times out or completes during the next load step.
+//! A rate-capped, window-limited generator. Each GET belongs to the time
+//! bin of the write that started it, even if it finishes in another phase.
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
-    os::fd::AsRawFd,
     sync::{Barrier, OnceLock},
     thread,
     time::{Duration, Instant},
@@ -15,14 +14,14 @@ use serde_json::json;
 
 use crate::{
     fixture::pattern,
-    net::{interest, wait},
+    net::{Interest, MAX_CONNECTIONS, Reactor},
     wire::{self, HEADER, Reply, Status},
 };
 
 mod adaptive;
 mod pacing;
-use adaptive::{Feedback, Pace, Window};
-use pacing::{FRAME, LiveLimit, MAX_BATCH, Output, Queue};
+use adaptive::Window;
+use pacing::{FRAME, LiveLimit, MAX_BATCH, Output, Pacer};
 
 #[derive(Args)]
 pub struct Get {
@@ -92,23 +91,17 @@ pub struct Bench {
     /// Maximum unexpired GETs per connection.
     #[arg(long, default_value_t = 16)]
     max_live: u64,
-    /// Shared cap across all generators and connections.
-    #[arg(long, default_value_t = 256)]
+    /// Shared cap across generators and connections (four full default writes).
+    #[arg(long, default_value_t = 64)]
     max_live_total: usize,
-    /// Fixed waiting GETs per connection (defaults to one batch capped by the NAK window).
-    #[arg(long)]
-    backlog: Option<usize>,
     /// Maximum GETs per write.
     #[arg(long, default_value_t = 16)]
     batch_size: usize,
-    /// Maximum time to collect GETs, capped at half the oldest deadline.
-    #[arg(long, default_value_t = 1000)]
-    batch_wait_us: u64,
     #[arg(long, default_value_t = 4096)]
     records: u64,
     #[arg(long, default_value_t = 4096)]
     bytes: u32,
-    /// Aggregate GETs/s for each successive phase.
+    /// Aggregate GETs/s ceiling per phase. A full window pauses generation.
     #[arg(long, value_delimiter = ',', required = true)]
     rates: Vec<u64>,
     #[arg(long, default_value_t = 8)]
@@ -122,7 +115,7 @@ pub struct Bench {
     sample_ms: u64,
     #[arg(long, default_value_t = 2000)]
     deadline_us: u64,
-    /// Every Nth request misses. Zero disables misses.
+    /// Every Nth GET on each generator misses. Zero disables misses.
     #[arg(long, default_value_t = 20)]
     miss_every: u64,
     #[arg(long, default_value_t = 42)]
@@ -134,29 +127,28 @@ const SEC: u64 = 1_000_000_000;
 const MAX_ATTEMPTS: usize = 10_000_000;
 
 impl Bench {
-    fn queue_capacity(&self, window: u64) -> usize {
-        self.backlog.unwrap_or(self.batch_size.min(window as usize))
+    fn starts(&self, phase: usize) -> usize {
+        (self.rates[phase] * self.phase_ms).div_ceil(1000) as usize
     }
 
     fn validate_pacing(&self) -> Result<()> {
         ensure!(
-            (2..=MAX_BATCH).contains(&self.batch_size),
-            "batch-size must be 2..{MAX_BATCH}"
+            (1..=MAX_BATCH).contains(&self.batch_size),
+            "batch-size must be 1..{MAX_BATCH}"
         );
         ensure!(
-            self.backlog
-                .is_none_or(|n| (self.batch_size..=4096).contains(&n)),
-            "backlog must be at least batch-size and at most 4096"
-        );
-        ensure!(
-            self.max_live >= 2 && self.max_live_total > 0 && self.batch_wait_us > 0,
-            "max-live must be at least 2, max-live-total and batch-wait-us must be positive"
+            self.max_live > 0 && self.max_live_total > 0,
+            "max-live and max-live-total must be positive"
         );
         Ok(())
     }
 
     fn key(&self, id: u64) -> u64 {
-        if self.miss_every > 0 && id.is_multiple_of(self.miss_every) {
+        // Workers make progress independently. Using the interleaved wire
+        // ID for misses would give just one of four workers all the misses
+        // for --miss-every 20, biasing the mix when windows differ.
+        let ordinal = (id - 1) / self.generators as u64 + 1;
+        if self.miss_every > 0 && ordinal.is_multiple_of(self.miss_every) {
             return self.records;
         }
         // SplitMix64 gives the same workload for each replay, independent of
@@ -171,46 +163,43 @@ impl Bench {
 
 struct Peer {
     stream: TcpStream,
+    send_mss: usize,
     input: Vec<u8>,
     window: Window,
     outstanding: u64,
     // Unlike the deadline window, this slot is only freed by an actual reply.
     owed: u64,
-    queue: Queue,
-    last_start: Option<u64>,
     output: Output,
 }
 
 impl Peer {
-    fn new(stream: TcpStream, max_live: u64) -> Self {
-        Self {
+    fn new(stream: TcpStream, max_live: u64) -> Result<Self> {
+        let send_mss = socket2::SockRef::from(&stream).tcp_mss()? as usize;
+        Ok(Self {
             stream,
-            input: Vec::with_capacity(65_536),
+            send_mss,
+            input: Vec::new(),
             window: Window::new(max_live),
             outstanding: 0,
             owed: 0,
-            queue: Queue::default(),
-            last_start: None,
             output: Output::default(),
-        }
+        })
     }
 
-    fn room(&self, pace: Pace) -> usize {
-        // Shrinking the limit never revokes a live slot.
-        pace.live
-            .saturating_sub(self.outstanding)
-            .min(pace.batch as u64) as usize
+    // The initial send MSS is a sizing hint. TCP can still merge or split
+    // writes, and the path can change after the connection is established.
+    fn width(&self, target: usize) -> usize {
+        target
+            .min((self.send_mss / FRAME).max(1))
+            .min(self.window.limit as usize)
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Outcome {
-    Waiting,
     Pending,
-    Limited,
-    Unsent,
     Timeout,
-    Late,
+    Late(Status),
     Hit,
     Miss,
     Rejected,
@@ -218,8 +207,6 @@ enum Outcome {
 
 struct Attempt {
     start: u64,
-    lag: u64,
-    queue_ns: Option<u64>,
     latency: u64,
     conn: usize,
     outcome: Outcome,
@@ -227,17 +214,14 @@ struct Attempt {
 
 #[derive(Default)]
 struct Counts {
-    offered: u64,
-    limited: u64,
     hits: u64,
     misses: u64,
     rejected: u64,
-    unsent: u64,
-    late: u64,
+    unanswered: u64,
+    late_naks: u64,
     latency: Vec<u64>,
-    lag: Vec<u64>,
-    queued: Vec<u64>,
-    queue_expired: u64,
+    late_answers: Vec<u64>,
+    nak_latency: Vec<u64>,
 }
 
 fn quantile(sorted: &[u64], thousandths: usize) -> Option<f64> {
@@ -247,20 +231,17 @@ fn quantile(sorted: &[u64], thousandths: usize) -> Option<f64> {
 
 impl Counts {
     fn record(&mut self, a: &Attempt) {
-        self.offered += 1;
-        if let Some(wait) = a.queue_ns {
-            self.queued.push(wait);
-            self.queue_expired += u64::from(a.outcome == Outcome::Unsent);
-        }
-        if !matches!(a.outcome, Outcome::Limited | Outcome::Unsent) {
-            self.lag.push(a.lag);
-        }
         match a.outcome {
-            Outcome::Limited => self.limited += 1,
-            Outcome::Unsent => self.unsent += 1,
-            Outcome::Timeout => (),
-            Outcome::Late => self.late += 1,
-            Outcome::Rejected => self.rejected += 1,
+            Outcome::Timeout => self.unanswered += 1,
+            Outcome::Late(Status::Rejected) => {
+                self.nak_latency.push(a.latency);
+                self.late_naks += 1;
+            }
+            Outcome::Late(_) => self.late_answers.push(a.latency),
+            Outcome::Rejected => {
+                self.nak_latency.push(a.latency);
+                self.rejected += 1;
+            }
             Outcome::Hit | Outcome::Miss => {
                 self.latency.push(a.latency);
                 if a.outcome == Outcome::Hit {
@@ -269,30 +250,51 @@ impl Counts {
                     self.misses += 1
                 }
             }
-            Outcome::Pending | Outcome::Waiting => panic!("unresolved request"),
+            Outcome::Pending => panic!("unresolved request"),
         }
     }
 
-    fn report(mut self, cfg: &Bench, phase: usize, start_ms: u64, duration_ms: u64, kind: &str) {
+    fn report(mut self, cfg: &Bench, phase: usize, start_ms: u64, wait_ns: Option<u64>) {
+        let (kind, duration_ms) = if wait_ns.is_some() {
+            ("phase", cfg.phase_ms)
+        } else {
+            ("sample", cfg.sample_ms)
+        };
         self.latency.sort_unstable();
-        self.lag.sort_unstable();
-        self.queued.sort_unstable();
+        self.nak_latency.sort_unstable();
         let good = self.hits + self.misses;
-        let timeouts = self.offered - good - self.rejected - self.limited;
+        let late = self.late_answers.len() as u64 + self.late_naks;
+        let timeouts = late + self.unanswered;
+        let sent = good + self.rejected + timeouts;
         let load = cfg.rates[phase];
-        let row = json!({
+        let offset = start_ms - phase as u64 * cfg.phase_ms;
+        let target = |ms: u64| (ms * load).div_ceil(1000);
+        let mut row = json!({
             "kind": kind, "phase": phase, "load": load, "start_ms": start_ms, "ms": duration_ms,
-            "offered": self.offered, "sent": self.offered - self.unsent - self.limited,
-            "limited": self.limited,
-            "queued": self.queued.len(), "queue_expired": self.queue_expired,
-            "queue_ns": self.queued.iter().sum::<u64>(), "queue_p99_us": quantile(&self.queued,990),
-            "unsent": self.unsent, "hits": self.hits, "misses": self.misses,
-            "rejected": self.rejected, "timeouts": timeouts, "late": self.late,
+            "target": target(offset + duration_ms) - target(offset),
+            "sent": sent, "send_rate": sent as f64 * 1000.0 / duration_ms as f64,
+            "hits": self.hits, "misses": self.misses, "rejected": self.rejected,
+            "timeouts": timeouts, "late": late, "late_naks": self.late_naks,
+            "unanswered": self.unanswered,
             "goodput": good as f64 * 1000.0 / duration_ms as f64,
             "useful_bytes": self.hits * cfg.bytes as u64,
             "p50_us": quantile(&self.latency,500), "p99_us": quantile(&self.latency,990),
-            "p999_us": quantile(&self.latency,999), "lag_p99_us": quantile(&self.lag,990),
+            "p999_us": quantile(&self.latency,999),
+            "nak_p50_us": quantile(&self.nak_latency,500),
+            "nak_p99_us": quantile(&self.nak_latency,990),
         });
+        // The deadline censors timely percentiles. Include every verified
+        // answer, even a late one, in a second p99. NAKs are never answers.
+        if !self.late_answers.is_empty() {
+            self.latency.extend(self.late_answers);
+            self.latency.sort_unstable();
+        }
+        row["answer_p99_us"] = json!(quantile(&self.latency, 990));
+        if let Some(ns) = wait_ns {
+            let capacity = cfg.generators as u64 * duration_ms * MS;
+            row["window_wait_ns"] = json!(ns);
+            row["window_wait_pct"] = json!(100.0 * ns as f64 / capacity as f64);
+        }
         println!("{row}");
     }
 }
@@ -303,13 +305,12 @@ struct Client<'a> {
     cfg: &'a Bench,
     shard: usize,
     peers: Vec<Peer>,
+    reactor: Reactor,
     attempts: Vec<Attempt>,
     first_live: usize,
     limit: &'a LiveLimit,
-    feedback: Feedback,
-    waiting: usize,
+    window_wait_ns: Vec<u64>,
     partial: usize,
-    peak_waiting: usize,
     rotate: usize,
     pending: usize,
     unanswered: usize,
@@ -323,18 +324,17 @@ struct Client<'a> {
 }
 
 impl<'a> Client<'a> {
-    fn new(cfg: &'a Bench, shard: usize, capacity: usize, limit: &'a LiveLimit) -> Self {
-        Self {
+    fn new(cfg: &'a Bench, shard: usize, capacity: usize, limit: &'a LiveLimit) -> Result<Self> {
+        Ok(Self {
             cfg,
             shard,
             peers: Vec::new(),
+            reactor: Reactor::new()?,
             attempts: Vec::with_capacity(capacity),
             first_live: 0,
             limit,
-            feedback: Feedback::new(cfg),
-            waiting: 0,
+            window_wait_ns: Vec::with_capacity(cfg.rates.len()),
             partial: 0,
-            peak_waiting: 0,
             rotate: 0,
             pending: 0,
             unanswered: 0,
@@ -345,190 +345,107 @@ impl<'a> Client<'a> {
             deadline: cfg.deadline_us * 1000,
             start: Instant::now(),
             expected: vec![0; cfg.bytes as usize],
-        }
+        })
     }
 
     fn now(&self) -> u64 {
         self.start.elapsed().as_nanos() as u64
     }
 
-    fn offer(&mut self, conn: usize, start: u64) -> Result<()> {
-        let index = self.attempts.len();
-        ensure!(
-            index < MAX_ATTEMPTS,
-            "split the experiment into smaller runs"
-        );
-        let now = self.now();
-        let age = now - start;
-        self.attempts.push(Attempt {
-            start,
-            conn,
-            lag: age,
-            queue_ns: None,
-            latency: 0,
-            outcome: Outcome::Unsent,
-        });
-        if self.deadline.saturating_sub(age) < 1000 {
+    // A generator creates GETs only once both the connection and the shared
+    // window can take them. Rotate by write so a busy peer cannot block others.
+    fn generate(&mut self, pace: &mut Pacer, now: u64) -> Result<()> {
+        let width = pace.due(now);
+        if width == 0 {
             return Ok(());
         }
-        let p = &mut self.peers[conn];
-        // After a cut, keep queued IDs and let them drain. Avoid building
-        // up many windows of waiting work on a congested connection.
-        let capacity = self.cfg.queue_capacity(p.window.limit);
-        let sparse = p
-            .last_start
-            .replace(start)
-            .is_some_and(|previous| start - previous >= adaptive::IDLE_NS);
-        let pace = p.window.pace(self.feedback.pace);
-        let room = p.room(pace);
-        let blocked = room == 0 || p.output.pending() || self.limit.full();
-        if p.queue.ids.len() >= capacity {
-            self.attempts[index].outcome = Outcome::Limited;
+        if self.limit.full() {
+            pace.blocked(now);
             return Ok(());
         }
-        // A direct send uses the same framing and credit path as a refill.
-        // Only attempts left in the FIFO after this turn count as queued.
-        self.attempts[index].outcome = Outcome::Waiting;
-        p.queue.ids.push_back(index);
-        self.waiting += 1;
-        let first = p.queue.ids[0];
-        if !blocked
-            && (sparse
-                || p.queue.should_flush(
-                    self.cfg,
-                    now - self.attempts[first].start,
-                    pace.batch,
-                    room,
-                ))
-        {
-            self.flush(conn, Some(now))?;
-        }
-        if self.attempts[index].outcome == Outcome::Waiting {
-            self.attempts[index].queue_ns = Some(0);
-            self.peak_waiting = self.peak_waiting.max(self.peers[conn].queue.ids.len());
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self, conn: usize, mut arrival: Option<u64>) -> Result<()> {
-        let cfg = self.cfg;
-        let p = &mut self.peers[conn];
-        debug_assert!(!p.output.pending());
-        let id_for = |i: usize| (i * cfg.generators + self.shard + 1) as u64;
-        let pace = p.window.pace(self.feedback.pace);
-        while !p.queue.ids.is_empty() {
-            let room = p.room(pace).min(p.queue.ids.len());
-            if room == 0 {
+        let peers = self.peers.len();
+        for offset in 0..peers {
+            let conn = (self.rotate + offset) % peers;
+            let p = &mut self.peers[conn];
+            // Allow the NAK window to shrink our next write. When only
+            // part of that group fits, wait for credits without creating it.
+            let reserved = p.width(width);
+            if p.window.limit.saturating_sub(p.outstanding) < reserved as u64 || p.output.pending()
+            {
+                continue;
+            }
+            if !self.limit.reserve(reserved) {
                 break;
             }
-            let now = arrival
-                .take()
-                .unwrap_or_else(|| self.start.elapsed().as_nanos() as u64);
-            // The budget of each untouched frame is recalculated on every
-            // attempt. All deadlines have the same duration and are FIFO.
-            while let Some(&i) = p.queue.ids.front() {
-                if self.deadline.saturating_sub(now - self.attempts[i].start) >= 1000 {
-                    break;
-                }
-                p.queue.pop();
-                self.waiting -= 1;
-                self.attempts[i].depart(now, Outcome::Unsent);
-            }
-            if p.queue.ids.is_empty() {
-                break;
-            }
-            let reserved = self.limit.reserve(room.min(p.queue.ids.len()));
-            if reserved == 0 {
-                break;
-            }
+            let first = self.attempts.len();
+            let id_for = |i: usize| (i * self.cfg.generators + self.shard + 1) as u64;
             let mut frames = [[0; FRAME]; MAX_BATCH];
             let data = &mut frames[..reserved];
-            for (out, &i) in data.iter_mut().zip(&p.queue.ids) {
-                let id = id_for(i);
-                let key = cfg.key(id);
-                let us = (self.deadline - (now - self.attempts[i].start)) / 1000;
-                *out = wire::query(id, us, key);
+            for (i, out) in data.iter_mut().enumerate() {
+                let id = id_for(first + i);
+                *out = wire::query(id, self.cfg.deadline_us, self.cfg.key(id));
+            }
+            // Timestamp the write, not the rate tick or credit reservation.
+            // WouldBlock starts nothing. A short write starts only touched IDs.
+            let sent_at = self.start.elapsed().as_nanos() as u64;
+            if sent_at >= pace.end {
+                self.limit.release(reserved);
+                return Ok(());
             }
             let result = p.output.send(&mut p.stream, data.as_flattened());
             self.limit
                 .release(reserved - result.as_ref().copied().unwrap_or(0));
             let started = result?;
-            self.feedback.written(started);
-            if started > 0 {
-                p.window.sent(id_for(p.queue.ids[started - 1]));
+            self.rotate = (conn + 1) % peers;
+            if started == 0 {
+                return Ok(());
             }
-            for _ in 0..started {
-                let i = p.queue.pop();
-                self.attempts[i].depart(now, Outcome::Pending);
-                self.feedback.events.queue_ns += self.attempts[i].queue_ns.unwrap_or(0);
+            pace.sent(sent_at, started);
+            p.window.sent(id_for(first + started - 1));
+            self.attempts.extend((0..started).map(|_| Attempt {
+                start: sent_at,
+                conn,
+                latency: 0,
+                outcome: Outcome::Pending,
+            }));
+            if p.output.pending() {
+                self.reactor
+                    .change(&p.stream, conn, Interest::IN | Interest::OUT)?;
+                self.partial += 1;
             }
-            self.waiting -= started;
-            self.partial += usize::from(p.output.pending());
             self.unanswered += started;
             self.peak_unanswered = self.peak_unanswered.max(self.unanswered);
             p.outstanding += started as u64;
             self.peak_live_per_stream = self.peak_live_per_stream.max(p.outstanding);
             p.owed += started as u64;
             self.pending += started;
-            if started < reserved || p.output.pending() {
-                break;
-            }
+            return Ok(());
         }
+        pace.blocked(now);
         Ok(())
     }
 
-    fn refill(&mut self, now: u64, ending: bool) -> Result<()> {
-        if self.waiting == 0 && self.partial == 0 {
-            return Ok(());
+    fn finish_write(&mut self, conn: usize) -> Result<()> {
+        let peer = &mut self.peers[conn];
+        debug_assert!(peer.output.pending());
+        peer.output.finish(&mut peer.stream)?;
+        if !peer.output.pending() {
+            self.partial -= 1;
+            self.reactor.change(&peer.stream, conn, Interest::IN)?;
         }
-        for offset in 0..self.peers.len() {
-            let conn = (self.rotate + offset) % self.peers.len();
-            let p = &mut self.peers[conn];
-            if p.output.pending() {
-                p.output.finish(&mut p.stream)?;
-                if p.output.pending() {
-                    continue;
-                }
-                self.partial -= 1;
-            }
-            let Some(&i) = p.queue.ids.front() else {
-                continue;
-            };
-            let pace = p.window.pace(self.feedback.pace);
-            let room = p.room(pace);
-            if room == 0 || self.limit.full() {
-                continue;
-            }
-            if ending
-                || p.last_start
-                    .is_some_and(|last| now - last >= adaptive::IDLE_NS)
-                || p.queue
-                    .should_flush(self.cfg, now - self.attempts[i].start, pace.batch, room)
-            {
-                self.flush(conn, None)?;
-            }
-        }
-        self.rotate = (self.rotate + 1) % self.peers.len();
         Ok(())
     }
 
     fn expire(&mut self, now: u64) {
         let before = self.pending;
         while let Some(a) = self.attempts.get_mut(self.first_live) {
-            if matches!(a.outcome, Outcome::Pending | Outcome::Waiting) {
+            if a.outcome == Outcome::Pending {
                 if now - a.start < self.deadline {
                     break;
                 }
-                let p = &mut self.peers[a.conn];
-                if a.outcome == Outcome::Waiting {
-                    assert_eq!(p.queue.pop(), self.first_live);
-                    self.waiting -= 1;
-                    a.depart(now, Outcome::Unsent);
-                } else {
-                    p.outstanding -= 1;
-                    self.pending -= 1;
-                    a.outcome = Outcome::Timeout;
-                }
+                self.peers[a.conn].outstanding -= 1;
+                self.pending -= 1;
+                a.outcome = Outcome::Timeout;
             }
             self.first_live += 1;
         }
@@ -570,11 +487,9 @@ impl<'a> Client<'a> {
             if reply.status == Status::Rejected {
                 // Even a late NAK conveys pressure. Only finish() can release
                 // a live slot, and a late reply never earns growth credit.
-                peer.window.nak(id, self.feedback.pace);
-                self.feedback.events.naks += 1;
+                peer.window.nak(id);
             } else if matches!(a.outcome, Outcome::Hit | Outcome::Miss) {
                 peer.window.success(id);
-                self.feedback.events.good += 1;
             }
             peer.owed -= 1;
             self.unanswered -= 1;
@@ -589,39 +504,22 @@ impl<'a> Client<'a> {
         let loads = &cfg.rates;
         let phase_ns = cfg.phase_ms * MS;
         let duration = phase_ns * loads.len() as u64;
-        let mut fds: Vec<_> = self
-            .peers
-            .iter()
-            .map(|peer| interest(peer.stream.as_raw_fd(), libc::POLLIN))
-            .collect();
+        let mut events = Vec::with_capacity(self.peers.len().min(256));
         let mut scratch = vec![0; 65536];
-        let mut phase = 0;
-        let mut in_phase = self.shard as u64;
+        let mut pace = Some(Pacer::new(cfg, 0, self.shard));
         let mut drain_start = None;
         ready.wait();
         self.start = *epoch.get_or_init(Instant::now);
         loop {
             let now = self.now();
-            if now < duration {
-                self.feedback.tick(cfg, now, self.attempts.len());
-            }
             self.expire(now);
-            self.refill(now, now >= duration)?;
-            // Limit catch-up bursts so responses also get polled when behind.
-            for _ in 0..64 {
-                let Some(rate) = loads.get(phase) else { break };
-                let delta = in_phase * SEC / rate;
-                if delta >= phase_ns {
-                    phase += 1;
-                    in_phase = self.shard as u64;
-                    continue;
-                }
-                let scheduled = phase as u64 * phase_ns + delta;
-                if scheduled > now {
-                    break;
-                }
-                self.offer(self.attempts.len() % self.peers.len(), scheduled)?;
-                in_phase += cfg.generators as u64;
+            while pace.as_ref().is_some_and(|p| now >= p.end) {
+                self.window_wait_ns.push(pace.take().unwrap().finish());
+                let phase = self.window_wait_ns.len();
+                pace = (phase < loads.len()).then(|| Pacer::new(cfg, phase, self.shard));
+            }
+            if let Some(p) = &mut pace {
+                self.generate(p, now)?;
             }
             if now >= duration && self.partial > 0 {
                 ensure!(
@@ -629,26 +527,28 @@ impl<'a> Client<'a> {
                     "stalled partial request after 10 s"
                 );
             }
-            if now >= duration
-                && phase >= loads.len()
-                && self.pending == 0
-                && self.waiting == 0
-                && self.partial == 0
-            {
+            if now >= duration && self.pending == 0 && self.partial == 0 {
                 // Give late frames a brief chance to arrive.
                 let end = *drain_start.get_or_insert(now);
                 if self.unanswered == 0 || now - end >= 20 * MS {
                     break;
                 }
             }
-            // Poll continuously on a dedicated load-generator CPU so the
-            // refill timer is not rounded to a millisecond under silence.
-            let timeout = i32::from(drain_start.is_some());
-            wait(&mut fds, timeout)?;
-            for (conn, fd) in fds.iter().enumerate() {
-                if fd.revents != 0 {
-                    // A single TCP read can release many live slots. Drain
-                    // ready replies before the next pass refills the FIFO.
+            // Use a dedicated generator CPU. While blocked we continue
+            // to consume replies, including NAKs that change the next window.
+            let timeout = rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: if drain_start.is_some() { MS as _ } else { 0 },
+            };
+            self.reactor.wait(&mut events, Some(&timeout))?;
+            for event in &events {
+                let conn = event.data.u64() as usize;
+                let flags = event.flags;
+                if flags.contains(Interest::OUT) {
+                    self.finish_write(conn)?;
+                }
+                // Process all available feedback before generating more.
+                if flags.intersects(Interest::IN | Interest::ERR | Interest::HUP) {
                     while self.receive(conn, &mut scratch)? {}
                 }
             }
@@ -675,25 +575,16 @@ impl<'a> Client<'a> {
                         total.record(a);
                     }
                 }
-                sample.report(cfg, phase, ms, cfg.sample_ms, "sample");
+                sample.report(cfg, phase, ms, None);
             }
-            total.report(cfg, phase, start, cfg.phase_ms, "phase");
+            let wait_ns = clients.iter().map(|c| c.window_wait_ns[phase]).sum();
+            total.report(cfg, phase, start, Some(wait_ns));
         }
         assert!(streams.iter_mut().all(|s| s.next().is_none()));
     }
 }
 
 impl Attempt {
-    fn depart(&mut self, now: u64, outcome: Outcome) {
-        debug_assert_eq!(self.outcome, Outcome::Waiting);
-        let age = now - self.start;
-        if let Some(wait) = &mut self.queue_ns {
-            *wait = age - self.lag;
-        }
-        self.lag = age;
-        self.outcome = outcome;
-    }
-
     // Returns true exactly when the received frame releases a window slot.
     fn finish(&mut self, now: u64, deadline: u64, status: Status) -> Result<bool> {
         let was_live = self.outcome == Outcome::Pending;
@@ -703,7 +594,7 @@ impl Attempt {
         );
         self.latency = now - self.start;
         self.outcome = if !was_live || self.latency >= deadline {
-            Outcome::Late
+            Outcome::Late(status)
         } else {
             match status {
                 Status::Hit => Outcome::Hit,
@@ -732,7 +623,9 @@ fn verify(cfg: &Bench, reply: &Reply<'_>, expected: &mut [u8]) -> Result<()> {
 pub fn bench(cfg: Bench) -> Result<()> {
     cfg.validate_pacing()?;
     ensure!(
-        (1..=128).contains(&cfg.connections) && cfg.records > 0 && cfg.bytes <= wire::MAX_BODY,
+        (1..=MAX_CONNECTIONS).contains(&cfg.connections)
+            && cfg.records > 0
+            && cfg.bytes <= wire::MAX_BODY,
         "invalid workload dimensions"
     );
     ensure!(
@@ -750,12 +643,12 @@ pub fn bench(cfg: Bench) -> Result<()> {
         "invalid load schedule"
     );
     ensure!(
-        cfg.generators > 0 && cfg.connections.is_multiple_of(cfg.generators),
-        "generators must evenly divide connections"
+        (1..=128).contains(&cfg.generators) && cfg.connections.is_multiple_of(cfg.generators),
+        "generators must evenly divide connections and be in 1..128"
     );
     let mut starts = 0usize;
-    for rate in &cfg.rates {
-        let count = (rate * cfg.phase_ms).div_ceil(1000) as usize;
+    for phase in 0..cfg.rates.len() {
+        let count = cfg.starts(phase);
         ensure!(
             count.is_multiple_of(cfg.generators),
             "the number of starts per phase must divide evenly across generators"
@@ -766,19 +659,19 @@ pub fn bench(cfg: Bench) -> Result<()> {
         starts <= MAX_ATTEMPTS,
         "split the experiment into smaller runs"
     );
-    // Assign streams round-robin. Global ID i+1 always goes to stream
-    // i % connections and has the same key and start time for any shard count.
+    // Interleave worker IDs for constant-time reply lookup. Each worker
+    // rotates writes across its streams as their windows allow.
     let limit = LiveLimit::new(cfg.max_live_total);
     let mut clients: Vec<_> = (0..cfg.generators)
         .map(|shard| Client::new(&cfg, shard, starts / cfg.generators, &limit))
-        .collect();
+        .collect::<Result<_>>()?;
     for i in 0..cfg.connections {
         let stream = TcpStream::connect(cfg.addr)?;
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
-        let mut peer = Peer::new(stream, cfg.max_live);
-        peer.queue.ids.reserve(cfg.queue_capacity(cfg.max_live));
-        clients[i % cfg.generators].peers.push(peer);
+        let worker = &mut clients[i % cfg.generators];
+        worker.reactor.add(&stream, worker.peers.len())?;
+        worker.peers.push(Peer::new(stream, cfg.max_live)?);
     }
     let ready = Barrier::new(cfg.generators);
     let epoch = OnceLock::new();
@@ -798,23 +691,31 @@ pub fn bench(cfg: Bench) -> Result<()> {
             Ok(())
         })?;
     }
+    let mut min_send_mss = usize::MAX;
+    let mut max_send_mss = 0;
     let mut outputs = Vec::with_capacity(cfg.connections);
     let mut windows = Vec::with_capacity(cfg.connections);
     for client in &mut clients {
         for peer in client.peers.drain(..) {
             ensure!(
-                peer.queue.ids.is_empty() && !peer.output.pending() && peer.outstanding == 0,
+                !peer.output.pending() && peer.outstanding == 0,
                 "unresolved outgoing requests"
             );
+            min_send_mss = min_send_mss.min(peer.send_mss);
+            max_send_mss = max_send_mss.max(peer.send_mss);
             outputs.push(peer.output);
             windows.push(peer.window);
         }
     }
     let report = json!({"kind":"client", "cpu_us":crate::net::cpu_us(),
                "elapsed_us": clients[0].now()/1000,
+               "sent_per_generator": clients.iter().map(|c| c.attempts.len()).collect::<Vec<_>>(),
                "sum_worker_peaks": clients.iter().map(|c| c.peak_unanswered).sum::<usize>(),
                "peak_live_total": limit.peak_after_drain(),
-               "peak_waiting_per_stream": clients.iter().map(|c| c.peak_waiting).max(),
+               "timing": "write_to_reply", "deadline_us": cfg.deadline_us,
+               "sent_per_stream": outputs.iter().map(|o| o.started).collect::<Vec<_>>(),
+               "min_send_mss": min_send_mss,
+               "max_send_mss": max_send_mss,
                "request_writes": outputs.iter().map(|o| o.writes).sum::<usize>(),
                "group_writes": outputs.iter().map(|o| o.groups).sum::<usize>(),
                "grouped_gets": outputs.iter().map(|o| o.grouped).sum::<usize>(),

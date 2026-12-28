@@ -3,7 +3,7 @@
 use std::{
     fs::File,
     io,
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -66,8 +66,8 @@ impl Reads {
         })
     }
 
-    pub fn fd(&self) -> RawFd {
-        self.ring.as_raw_fd()
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.ring.as_fd()
     }
 
     pub fn pending(&self) -> usize {

@@ -4,7 +4,6 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::fd::AsRawFd,
     path::PathBuf,
 };
 
@@ -16,12 +15,18 @@ use slab::Slab;
 use crate::{
     admission::{self, Admission},
     fixture::{Record, Snapshot},
-    net::{interest, wait},
+    net::{Interest, MAX_CONNECTIONS, Reactor},
     transfer::Reads,
     wire::{self, HEADER, Request, Status},
 };
 
-const MAX_CONNECTIONS: usize = 128;
+const LISTENER: usize = usize::MAX;
+const COMPLETIONS: usize = usize::MAX - 1;
+const ACCEPT_BURST: usize = 64;
+// Alternate small groups of ready sockets with dispatch and retirement.
+// A large set of arrivals can otherwise consume every credit before any
+// completed reply gets a turn to return one.
+const EVENT_BURST: usize = 4;
 const MAX_WRITE: usize = 32;
 const READ_BYTES: usize = 1024;
 // Even a one-byte key needs a header. Leave room to refuse every GET in
@@ -37,6 +42,9 @@ pub struct Config {
     /// Exit once this many accepted connections have disconnected and drained.
     #[arg(long, default_value_t = 0)]
     clients: usize,
+    /// Maximum simultaneous streams, including those draining a file read.
+    #[arg(long, default_value_t = 4096)]
+    max_connections: usize,
     #[command(flatten)]
     admission: admission::Options,
     /// Maximum queued and active requests on each connection.
@@ -59,14 +67,21 @@ struct Stats {
     admitted: u64,
     expired_on_arrival: u64,
     rejected_full: u64,
+    rejected_blocked: u64,
     naks_sent: u64,
+    naks_before_dispatch: u64,
     naks_canceled: u64,
     max_pending_naks: usize,
+    max_connections: usize,
+    fd_limit_pauses: u64,
     completed: u64,
     canceled: u64,
     file_reads: u64,
     output_calls: u64,
     grouped_calls: u64,
+    blocked_writes: u64,
+    max_blocked_streams: usize,
+    max_blocked_buffers: usize,
     io_errors: u64,
     framing_errors: u64,
     max_queued: usize,
@@ -105,6 +120,8 @@ struct Connection {
     // Only the front frame may have been partially sent.
     sent: usize,
     blocked: bool,
+    scheduled: bool,
+    registered: Option<Interest>,
 }
 
 impl Connection {
@@ -114,18 +131,35 @@ impl Connection {
         ((NAK_SLOTS - self.pending_naks) * MIN_REQUEST).min(READ_BYTES)
     }
 
-    fn events(&self) -> i16 {
-        let mut events = if self.blocked { libc::POLLOUT } else { 0 };
-        if self.pending_naks < NAK_SLOTS {
-            events |= libc::POLLIN;
+    // Only needed on write-block transitions. Headers use no file buffer.
+    fn held_buffers(&self) -> usize {
+        self.ready
+            .iter()
+            .filter(|frame| matches!(frame, Frame::Value(_)))
+            .count()
+    }
+
+    fn events(&self) -> Interest {
+        let mut flags = Interest::empty();
+        if self.blocked {
+            flags |= Interest::OUT;
         }
-        events
+        if self.pending_naks < NAK_SLOTS {
+            flags |= Interest::IN;
+        }
+        flags
     }
 }
 
 struct Server {
     cfg: Config,
     listener: TcpListener,
+    listening: bool,
+    waiting_for_fd: bool,
+    reactor: Reactor,
+    writers: VecDeque<usize>,
+    blocked_streams: usize,
+    blocked_buffers: usize,
     index: HashMap<u64, Record>,
     reads: Reads,
     accepted: usize,
@@ -149,6 +183,10 @@ pub fn serve(cfg: Config) -> Result<()> {
 impl Server {
     fn new(cfg: Config) -> Result<Self> {
         let admission = Admission::new(&cfg.admission)?;
+        ensure!(
+            (1..=MAX_CONNECTIONS).contains(&cfg.max_connections),
+            "max-connections must be 1..{MAX_CONNECTIONS}"
+        );
         ensure!((2..=2048).contains(&cfg.buffers), "buffers must be 2..2048");
         ensure!(
             (1..=cfg.buffers).contains(&cfg.depth),
@@ -169,13 +207,22 @@ impl Server {
         let reads = Reads::new(data, cfg.depth, cfg.buffers, size)?;
         let listener = TcpListener::bind(cfg.addr)?;
         listener.set_nonblocking(true)?;
+        let reactor = Reactor::new()?;
+        reactor.add(&listener, LISTENER)?;
+        reactor.add(reads.fd(), COMPLETIONS)?;
         Ok(Self {
             listener,
+            listening: true,
+            waiting_for_fd: false,
+            reactor,
+            writers: VecDeque::new(),
+            blocked_streams: 0,
+            blocked_buffers: 0,
             index,
             reads,
             admission,
             accepted: 0,
-            conns: Slab::with_capacity(MAX_CONNECTIONS),
+            conns: Slab::new(),
             queue: VecDeque::with_capacity(cfg.admission.max_outstanding),
             stats: Stats::default(),
             cfg,
@@ -183,33 +230,68 @@ impl Server {
     }
 
     fn accepting(&self) -> bool {
-        self.conns.len() < MAX_CONNECTIONS
+        !self.waiting_for_fd
+            && self.conns.len() < self.cfg.max_connections
             && (self.cfg.clients == 0 || self.accepted < self.cfg.clients)
     }
 
     fn accept(&mut self) -> Result<()> {
-        while self.accepting() {
+        for _ in 0..ACCEPT_BURST {
+            if !self.accepting() {
+                break;
+            }
             let stream = match self.listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    continue;
+                }
+                // A user's descriptor limit can be lower than --max-connections.
+                // Pause the listener until an accepted socket actually closes.
+                Err(e) if e.raw_os_error() == Some(libc::EMFILE) && !self.conns.is_empty() => {
+                    self.waiting_for_fd = true;
+                    self.stats.fd_limit_pauses += 1;
+                    break;
+                }
                 Err(e) => return Err(e.into()),
             };
             stream.set_nonblocking(true)?;
             stream.set_nodelay(true)?;
-            self.accepted += 1;
-            self.conns.insert(Connection {
+            let entry = self.conns.vacant_entry();
+            self.reactor.add(&stream, entry.key())?;
+            entry.insert(Connection {
                 stream,
-                input: Vec::with_capacity(2048),
+                input: Vec::new(),
                 closed: false,
                 outstanding: 0,
                 pending_naks: 0,
-                ready: VecDeque::with_capacity(self.cfg.per_connection + NAK_SLOTS),
+                ready: VecDeque::new(),
                 sent: 0,
                 blocked: false,
+                scheduled: false,
+                registered: Some(Interest::IN),
             });
+            self.accepted += 1;
+            self.stats.max_connections = self.stats.max_connections.max(self.conns.len());
         }
         Ok(())
+    }
+
+    fn read_ready(&mut self, conn: usize) {
+        self.receive(conn);
+        let c = &self.conns[conn];
+        if c.pending_naks > 0 && !c.blocked {
+            // Send this read's refusals together, before reading another
+            // stream or submitting file work. Resume any partial frame first.
+            let before = self.stats.naks_sent;
+            self.write_ready(conn);
+            self.stats.naks_before_dispatch += self.stats.naks_sent - before;
+        }
     }
 
     fn receive(&mut self, conn: usize) {
@@ -253,18 +335,25 @@ impl Server {
         let c = &mut self.conns[conn];
         // Leave one slot for a different stream when the ceiling allows it.
         let peer_limit = self.cfg.admission.max_outstanding.saturating_sub(1).max(1);
-        let room = c.outstanding < peer_limit.min(self.cfg.per_connection);
+        // Dispatch requires a free file buffer even to start the next
+        // lookup. If every buffer is stuck behind TCP backpressure, a
+        // larger admission window cannot make that FIFO move.
+        let blocked = c.blocked || self.blocked_buffers == self.cfg.buffers;
+        let room = !blocked && c.outstanding < peer_limit.min(self.cfg.per_connection);
         if req.budget == 0 || !self.admission.admit(room) {
             if req.budget == 0 {
                 self.stats.expired_on_arrival += 1;
             } else {
                 self.stats.rejected_full += 1;
+                self.stats.rejected_blocked += u64::from(blocked);
             }
             debug_assert!(c.pending_naks < NAK_SLOTS);
-            c.ready
-                .push_back(Frame::Rejected(wire::header(req.id, Status::Rejected, 0)));
             c.pending_naks += 1;
             self.stats.max_pending_naks = self.stats.max_pending_naks.max(c.pending_naks);
+            self.reply(
+                conn,
+                Frame::Rejected(wire::header(req.id, Status::Rejected, 0)),
+            );
             return;
         }
         c.outstanding += 1;
@@ -296,9 +385,7 @@ impl Server {
                 } else {
                     Status::Miss
                 };
-                self.conns[work.conn]
-                    .ready
-                    .push_back(Frame::Empty(wire::header(work.id, status, 0)));
+                self.reply(work.conn, Frame::Empty(wire::header(work.id, status, 0)));
             }
         }
         self.reads.flush()
@@ -315,30 +402,96 @@ impl Server {
             if self.conns[id].closed {
                 self.reads.recycle(done.frame);
                 self.retire(id, false);
+                if self.conns[id].outstanding == 0 {
+                    self.schedule(id);
+                }
             } else {
-                self.conns[id].ready.push_back(Frame::Value(done.frame));
+                self.reply(id, Frame::Value(done.frame));
             }
         }
         Ok(())
     }
 
-    fn write_replies(&mut self, order: &[usize]) -> Result<()> {
+    // Keep at most one entry per stream for the normal write pass and
+    // interest updates. Closed slots use the same list.
+    fn schedule(&mut self, id: usize) {
+        if !self.conns[id].scheduled {
+            self.conns[id].scheduled = true;
+            self.writers.push_back(id);
+        }
+    }
+
+    fn reply(&mut self, id: usize, frame: Frame) {
+        if self.conns[id].blocked && matches!(frame, Frame::Value(_)) {
+            self.hold_buffers(1);
+        }
+        self.conns[id].ready.push_back(frame);
+        self.schedule(id);
+    }
+
+    fn write_replies(&mut self) -> Result<()> {
         // Cached reads can finish during submission. Pick up those hits
         // before writing misses and NAKs, without waiting for slower reads.
         if self.reads.pending() != 0 {
             self.complete()?;
             // A short or interrupted read may need another submission
-            // before the reactor can safely sleep in poll.
+            // before the reactor can safely wait for more events.
             self.reads.flush()?;
         }
-        for &conn in order {
-            self.write_ready(conn);
+        // Process only the snapshot at entry. A partial write can be
+        // retried next turn without starving the other ready streams.
+        for _ in 0..self.writers.len() {
+            let id = self.writers.pop_front().unwrap();
+            self.write_ready(id);
+            let c = &mut self.conns[id];
+            c.scheduled = false;
+            if c.closed {
+                if c.registered.take().is_some() {
+                    self.reactor.remove(&c.stream)?;
+                }
+                // The ID remains reserved until the last read completes.
+                if c.outstanding == 0 {
+                    self.conns.remove(id);
+                    self.waiting_for_fd = false;
+                }
+                continue;
+            }
+            let flags = c.events();
+            if c.registered != Some(flags) {
+                self.reactor.change(&c.stream, id, flags)?;
+                c.registered = Some(flags);
+            }
+            if !c.ready.is_empty() && !c.blocked {
+                self.schedule(id);
+            }
         }
         Ok(())
     }
 
-    // One nonblocking vectored write per stream per turn. Only already-ready
-    // frames are included, in the order in which they became available.
+    fn hold_buffers(&mut self, count: usize) {
+        self.blocked_buffers += count;
+        debug_assert!(self.blocked_buffers <= self.cfg.buffers);
+        self.stats.max_blocked_buffers = self.stats.max_blocked_buffers.max(self.blocked_buffers);
+    }
+
+    fn block_writer(&mut self, id: usize) {
+        debug_assert!(!self.conns[id].blocked);
+        self.conns[id].blocked = true;
+        self.blocked_streams += 1;
+        self.hold_buffers(self.conns[id].held_buffers());
+        self.stats.blocked_writes += 1;
+        self.stats.max_blocked_streams = self.stats.max_blocked_streams.max(self.blocked_streams);
+    }
+
+    fn unblock_writer(&mut self, id: usize) {
+        debug_assert!(self.conns[id].blocked);
+        self.conns[id].blocked = false;
+        self.blocked_streams -= 1;
+        self.blocked_buffers -= self.conns[id].held_buffers();
+    }
+
+    // One vectored write per call, in order of readiness. A stream can
+    // get an early write for NAKs and a second write after dispatch.
     fn write_ready(&mut self, conn: usize) {
         let c = &mut self.conns[conn];
         if c.ready.is_empty() || c.blocked {
@@ -360,7 +513,7 @@ impl Server {
         };
         match result {
             Ok(n) if n > 0 => self.written(conn, n),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => c.blocked = true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.block_writer(conn),
             _ => {
                 self.stats.io_errors += 1;
                 self.disconnect(conn);
@@ -417,6 +570,9 @@ impl Server {
         }
         c.closed = true;
         let _ = c.stream.shutdown(Shutdown::Both);
+        if c.blocked {
+            self.unblock_writer(conn);
+        }
         let before = self.queue.len();
         self.queue.retain(|work| work.conn != conn);
         for _ in self.queue.len()..before {
@@ -425,61 +581,63 @@ impl Server {
         while let Some(frame) = self.conns[conn].ready.pop_front() {
             self.release(conn, frame, false);
         }
-        // Reads owned by the kernel retain the connection ID until reaped.
+        self.schedule(conn);
     }
 
-    fn run(mut self) -> Result<Stats> {
-        let mut fds = Vec::with_capacity(MAX_CONNECTIONS + 2);
-        let mut order = Vec::with_capacity(MAX_CONNECTIONS);
+    fn run(self) -> Result<Stats> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?
+            .block_on(self.serve_async())
+    }
+
+    async fn serve_async(mut self) -> Result<Stats> {
+        let mut batch = self.reactor.subscribe(EVENT_BURST)?;
         let mut first = 0;
         loop {
-            fds.clear();
-            order.clear();
-            let listener = if self.accepting() {
-                self.listener.as_raw_fd()
-            } else {
-                -1
-            };
-            fds.push(interest(listener, libc::POLLIN));
-            fds.push(interest(self.reads.fd(), libc::POLLIN));
-            let mut runnable = !self.queue.is_empty() && self.reads.can_start();
-            for (id, c) in &self.conns {
-                if c.closed {
-                    continue;
-                }
-                runnable |= !c.blocked && !c.ready.is_empty();
-                fds.push(interest(c.stream.as_raw_fd(), c.events()));
-                order.push(id);
-            }
-            // With no runnable work, sleep until a socket or the ring is ready.
-            wait(&mut fds, if runnable { 0 } else { -1 })?;
+            let runnable =
+                !self.writers.is_empty() || (!self.queue.is_empty() && self.reads.can_start());
+            let events = batch.next(runnable).await?;
             self.complete()?;
-            // Rotate first access to admission capacity across streams.
-            first = (first + 1) % order.len().max(1);
-            for i in (first..order.len()).chain(0..first) {
-                let id = order[i];
-                let fd = &fds[2 + i];
-                if self.conns[id].closed {
-                    continue;
+            // Reorder only the ready batch. Slab slots cannot be reused
+            // until every event from this batch has been consumed.
+            first = (first + 1) % events.len().max(1);
+            for event in events[first..].iter().chain(&events[..first]) {
+                let id = event.data.u64() as usize;
+                let flags = event.flags;
+                match id {
+                    LISTENER => self.accept()?,
+                    COMPLETIONS => (),
+                    _ if self.conns[id].closed => (),
+                    _ => {
+                        if flags.contains(Interest::OUT) {
+                            self.unblock_writer(id);
+                            self.schedule(id);
+                        }
+                        if flags.contains(Interest::IN) {
+                            self.read_ready(id);
+                        } else if flags.intersects(Interest::ERR | Interest::HUP) {
+                            self.disconnect(id);
+                        }
+                    }
                 }
-                if fd.revents & libc::POLLOUT != 0 {
-                    self.conns[id].blocked = false;
-                }
-                if fd.revents & libc::POLLIN != 0 {
-                    self.receive(id);
-                } else if fd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
-                    self.disconnect(id);
-                }
-            }
-            if fds[0].revents != 0 {
-                self.accept()?;
             }
             self.dispatch()?;
-            self.write_replies(&order)?;
-            self.conns.retain(|_, c| !c.closed || c.outstanding > 0);
+            self.write_replies()?;
+            if self.listening != self.accepting() {
+                self.listening = self.accepting();
+                if self.listening {
+                    self.reactor.add(&self.listener, LISTENER)?;
+                } else {
+                    self.reactor.remove(&self.listener)?;
+                }
+            }
             if self.cfg.clients != 0 && self.accepted == self.cfg.clients && self.conns.is_empty() {
                 ensure!(
                     self.queue.is_empty()
+                        && self.blocked_streams == 0
+                        && self.blocked_buffers == 0
+                        && self.writers.is_empty()
                         && self.reads.pending() == 0
                         && self.reads.available() == self.cfg.buffers
                         && self.admission.outstanding() == 0

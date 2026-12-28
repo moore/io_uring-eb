@@ -21,7 +21,7 @@ struct Cli {
 enum Command {
     /// Fetch one numeric fixture key.
     Get(client::Get),
-    /// Run a verified rate schedule and emit JSON lines.
+    /// Generate verified GETs as send windows allow and emit JSON lines.
     Bench(client::Bench),
     /// Serve the in-memory index and immutable file over TCP.
     Serve(server::Config),

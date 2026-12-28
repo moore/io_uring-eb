@@ -196,17 +196,17 @@ footer .pairs{margin:10px 0;gap:5px 18px}
         <data value="none">GET 12 · Idle · 0 B</data>
         <data value="none">GET 20 · Idle · 0 B</data>
       </li>
-      <li data-label="Collect two GETs">
+      <li data-label="Reserve two slots">
         <span class="kicker">Client</span>
-        <h3>Two IDs enter the client queue</h3>
-        <p>ID 12 looks up key 783. ID 20 looks up key 4096. Each has a deadline that already includes time spent waiting to send.</p>
-        <data value="waiting">GET 12 · Client FIFO · 0 B</data>
-        <data value="waiting">GET 20 · Client FIFO · 0 B</data>
+        <h3>Both GETs fit the send window</h3>
+        <p>With two slots available, the sender builds a request for key 783 and another for key 4096. Neither deadline has started.</p>
+        <data value="reserved">GET 12 · Reserved · 0 B</data>
+        <data value="reserved">GET 20 · Reserved · 0 B</data>
       </li>
       <li data-label="Write 52 bytes">
         <span class="kicker">Client</span>
         <h3>Two requests share one write</h3>
-        <p>Each 26-byte request carries an ID, a remaining budget and an eight-byte key. TCP may split or combine the frames.</p>
+        <p>The write starts both deadlines. Each 26-byte request includes an ID, the full budget and an eight-byte key. TCP may split or combine frames.</p>
         <data value="live">GET 12 · Live · 0 B</data>
         <data value="live">GET 20 · Live · 0 B</data>
       </li>
@@ -309,29 +309,37 @@ footer .pairs{margin:10px 0;gap:5px 18px}
       </li>
     </ol>
   </details>
-  <details id="unsent" data-start="0">
-    <summary>Client queue and deadline</summary>
-    <p>The benchmark keeps skipped and unsent GETs in the number of offered requests.</p>
+  <details id="window" data-start="0">
+    <summary>Backpressure at the generator</summary>
+    <p>A full window pauses generation. No request waits in a client FIFO or spends its deadline waiting for space.</p>
     <ol>
       <li data-label="Wait for capacity">
         <span class="kicker">Client</span>
-        <h3>All live slots are occupied</h3>
-        <p>ID 12 fits in the short waiting FIFO. The original deadline continues to run.</p>
-        <data value="waiting">GET 12 · Client FIFO · 0 B</data>
+        <h3>GET 12 occupies the last slot</h3>
+        <p>Earlier NAKs reduced this stream to one slot. The generator is ready to send again, but it must process replies first. GET 20 does not exist yet.</p>
+        <data value="live reading">GET 12 · Reading · 4,109 B</data>
+        <data value="future">GET 20 · Not generated · 0 B</data>
       </li>
-      <li data-label="Skip a new start">
+      <li data-label="Release the slot">
         <span class="kicker">Client</span>
-        <h3>The waiting FIFO fills</h3>
-        <p>No waiting slot remains when ID 20 is scheduled. The client counts a skip. No bytes for ID 20 cross the network.</p>
-        <data value="waiting">GET 12 · Client FIFO · 0 B</data>
-        <data value="skip">GET 20 · Skipped · 0 B</data>
+        <h3>The full reply frees the slot</h3>
+        <p>The server has finished writing the hit. The generator receives and verifies it. The time spent blocked appears in the window wait measurement.</p>
+        <data value="hit retired">GET 12 · Verified hit · 0 B</data>
+        <data value="future">GET 20 · Not generated · 0 B</data>
       </li>
-      <li data-label="Expire in the FIFO">
+      <li data-label="Generate one GET">
         <span class="kicker">Client</span>
-        <h3>ID 12 runs out of time</h3>
-        <p>The client removes the untouched request. Neither GET consumed a server slot or triggered a clock read on the server.</p>
-        <data value="expired">GET 12 · Unsent · 0 B</data>
-        <data value="skip">GET 20 · Skipped · 0 B</data>
+        <h3>GET 20 starts with its full budget</h3>
+        <p>The generator takes the slot, builds one new request and starts its deadline at the socket write. There is no backlog to replay.</p>
+        <data value="hit retired">GET 12 · Verified hit · 0 B</data>
+        <data value="live">GET 20 · Live · 0 B</data>
+      </li>
+      <li data-label="Receive the miss">
+        <span class="kicker">Client</span>
+        <h3>The generator can send again</h3>
+        <p>The complete miss for GET 20 arrives on time. It releases its slot and counts toward recovery of the send window.</p>
+        <data value="hit retired">GET 12 · Verified hit · 0 B</data>
+        <data value="miss retired">GET 20 · Verified miss · 0 B</data>
       </li>
     </ol>
   </details>
@@ -354,7 +362,7 @@ footer .pairs{margin:10px 0;gap:5px 18px}
       <li data-label="Send the NAK">
         <span class="kicker">Server · TCP</span>
         <h3>The server sends status 2</h3>
-        <p>The socket accepts the ID, status and zero body length. The header slot is free again. No GET retired.</p>
+        <p>The server tries to write the NAK before reading another stream or starting new file work. Here the socket accepts all 13 bytes and frees the header slot. No GET retired.</p>
         <data value="live refused">GET 12 · Live · Rejection sent · 0 B</data>
       </li>
       <li data-label="Reduce the window">
@@ -485,8 +493,9 @@ const states = {
   retired: {output:"Retired"}
 };
 const client = {
-  none:"—", waiting:"In FIFO", live:"Live", timed:"Timed out", late:"Late reply",
-  skip:"Skipped", expired:"Unsent", lost:"Disconnected", refused:"Rejected",
+  none:"—", reserved:"Reserved", future:"Not generated", live:"Live",
+  timed:"Timed out", late:"Late reply",
+  lost:"Disconnected", refused:"Rejected",
   hit:"Verified hit", miss:"Verified miss"
 };
 // Read the same steps a script-free preview displays. Never hide the guide

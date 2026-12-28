@@ -199,21 +199,27 @@ def report(phases, final, client):
             or stats["received"] != stats["admitted"] + stats["rejected_full"]
             or stats["rejected_full"] != stats["naks_sent"] or stats["naks_canceled"]
             or stats["naks_sent"] != client["naks"] or client["unanswered"]
+            or sum(p["rejected"] + p["late_naks"] for p in phases) != client["naks"]
             or stats["admitted"] != client["verified_hits"] + client["verified_misses"]
             or ctrl["retired"] != stats["admitted"] or ctrl["outstanding"]
             or ctrl["clock_reads"] != 2 * ctrl["drains"] + ctrl["count_windows"]
             or stats["io_errors"] or stats["framing_errors"] or stats["canceled"]):
         raise RuntimeError("server counters did not reconcile")
-    print("\n4 KiB fixture, 2 ms deadline, one second per phase")
-    print(" offered    timely   timely %   limited   rejected   timeout   timely p99")
+    print("\n4 KiB values, 2 ms from write to reply, one second per phase")
+    print("  target      sent    timely    of sent   rejected   timeout   window wait    answer p99")
     for p in phases:
         good = p["hits"] + p["misses"]
-        if good + p["limited"] + p["rejected"] + p["timeouts"] != p["offered"]:
+        if (good + p["rejected"] + p["timeouts"] != p["sent"]
+                or p["sent"] > p["target"] or p["late"] + p["unanswered"] != p["timeouts"]
+                or p["late_naks"] > p["late"] or not 0 <= p["window_wait_pct"] <= 100):
             raise RuntimeError("client counters did not reconcile")
-        p99 = "—" if p["p99_us"] is None else f'{p["p99_us"]:,.1f} µs'
-        print(f'{p["offered"]:8,d}  {good:8,d}   {good/p["offered"]:8.2%}'
-              f'  {p["limited"]:8,d}   {p["rejected"]:8,d}  {p["timeouts"]:8,d}'
-              f'   {p99:>10}')
+        timely = f'{good / p["sent"]:.2%}' if p["sent"] else "—"
+        p99 = "—" if p["answer_p99_us"] is None else f'{p["answer_p99_us"]:,.1f} µs'
+        print(f'{p["target"]:8,d}  {p["sent"]:8,d}  {good:8,d}  {timely:>9}'
+              f'  {p["rejected"]:9,d}  {p["timeouts"]:8,d}'
+              f'  {p["window_wait_pct"]:10.2f}%  {p99:>12}')
+    print("Window wait is the share of generator time blocked on send capacity.")
+    print("Answer p99 includes late hits and misses. Rejected counts timely NAKs.")
     mean_us = ctrl["estimated_total_us"] / ctrl["retired"]
     print(f'Estimated mean server time across all phases {mean_us:,.1f} µs '
           f'(target {ctrl["target_us"]:,} µs).')

@@ -32,8 +32,8 @@ checks the configured [buffer budget](DESIGN.md#bounded-resources).
 
 An eight-byte numeric key makes a 26-byte request. Other valid key
 lengths miss. An invalid length closes the connection. A zero budget
-causes an immediate refusal. Use distinct IDs on each stream, including for
-repeated keys. A timed-out request can still produce a late reply.
+causes an immediate refusal. Use distinct IDs on each stream, including
+for repeated keys. A timed-out request can still produce a late reply.
 
 ## Reply
 
@@ -52,17 +52,28 @@ repeated keys. A timed-out request can still produce a late reply.
 
 ## Timing and failure
 
-The client starts its deadline before local queueing and sends a remaining
-duration. The server admits a positive-budget GET only when capacity
-allows. It estimates mean server time on a full drain or after 10,000
-retirements and uses the result to adjust capacity. The client decides
-whether the complete reply arrived on time.
+A request carries a remaining duration in microseconds. The benchmark
+reserves send capacity before generating a GET, sends the full budget
+and times the write through receipt of the complete reply. Applications
+may use a shared deadline and send a reduced budget, as the Python
+example does across multiple writes.
+
+An incomplete frame holds no admission slot. As soon as a GET is
+complete, the server checks its budget, global and per-stream capacity
+and whether output on the stream is blocked.
+A blocked stream cannot admit another GET until it becomes writable.
+If blocked streams hold every read buffer, the server also refuses
+new arrivals before lookup. It estimates mean time on a full drain
+or after 10,000 retirements and adjusts capacity from that estimate.
+The client decides whether the complete reply arrived on time.
 
 Each well-formed GET refused at admission gets its own 13-byte negative
 acknowledgment (NAK), even when a single write contains several refusals.
 The server echoes the ID, sets status 2 and sends no body. A refusal
-consumes no GET or file read slot. The server pauses input on a stream
-when its bounded space for pending NAKs fills.
+consumes no GET or file read slot. The server tries to write refusals
+from one read together before dispatching more file work. A partial
+reply must finish before another frame can start. Input pauses on a
+stream when its bounded space for pending NAKs fills.
 
 A NAK confirms the server did no lookup. A sender with a positive
 budget can treat it as a signal to reduce concurrency on that stream.
