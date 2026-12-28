@@ -15,14 +15,14 @@ use crate::{
     wire::{self, HEADER, Status},
 };
 
-struct Read {
-    conn: usize,
+struct Read<T> {
+    conn: T,
     frame: Vec<u8>,
     offset: u64,
     filled: usize,
 }
 
-impl Read {
+impl<T> Read<T> {
     fn advance(&mut self, result: i32) -> io::Result<bool> {
         if result == -libc::EINTR {
             return Ok(false);
@@ -39,21 +39,23 @@ impl Read {
     }
 }
 
-pub struct Completion {
-    pub conn: usize,
+pub struct Completion<T = usize> {
+    pub conn: T,
     pub frame: Vec<u8>,
     pub result: io::Result<()>,
 }
 
-pub struct Reads {
+/// Each read carries its connection handle through the kernel completion.
+/// The handle can keep the socket alive across a concurrent disconnect.
+pub struct Reads<T = usize> {
     ring: IoUring,
     file: File,
     depth: usize,
-    pending: Slab<Read>,
+    pending: Slab<Read<T>>,
     free: Vec<Vec<u8>>,
 }
 
-impl Reads {
+impl<T> Reads<T> {
     pub fn new(file: File, depth: usize, buffers: usize, frame_size: usize) -> Result<Self> {
         let ring = IoUring::new(depth as u32)
             .context("io_uring_setup failed (check kernel and sandbox policy)")?;
@@ -86,7 +88,7 @@ impl Reads {
         self.free.push(frame);
     }
 
-    pub fn start(&mut self, conn: usize, id: u64, record: Record) -> Result<()> {
+    pub fn start(&mut self, conn: T, id: u64, record: Record) -> Result<()> {
         debug_assert!(self.can_start() && record.len != 0);
         let mut frame = self.free.pop().unwrap();
         frame.resize(HEADER + record.len as usize, 0);
@@ -128,7 +130,7 @@ impl Reads {
         Ok(())
     }
 
-    pub fn reap(&mut self) -> Result<Option<Completion>> {
+    pub fn reap(&mut self) -> Result<Option<Completion<T>>> {
         while let Some(cqe) = {
             let mut cq = self.ring.completion();
             ensure!(cq.overflow() == 0, "completion queue overflow");
@@ -158,7 +160,7 @@ impl Reads {
     }
 }
 
-impl Drop for Reads {
+impl<T> Drop for Reads<T> {
     fn drop(&mut self) {
         // Only possible on a fatal reactor failure. Ring teardown may finish
         // asynchronously, so never free memory the kernel could still write.

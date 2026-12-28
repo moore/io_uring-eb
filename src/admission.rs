@@ -1,5 +1,5 @@
-//! The reactor owns one controller. A GET is outstanding from enqueue
-//! through the final socket write or cancellation, including time in I/O.
+//! The receiver owns admission. A GET stays outstanding from enqueue until
+//! the receiver processes the writer’s completion or cancellation receipt.
 use std::time::Instant;
 
 use anyhow::{Result, ensure};

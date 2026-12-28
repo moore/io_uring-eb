@@ -192,7 +192,7 @@ footer .pairs{margin:10px 0;gap:5px 18px}
       <li data-label="Open connection">
         <span class="kicker">TCP</span>
         <h3>One connection carries both requests</h3>
-        <p>The reactor accepts a stream. No GET has arrived, so no admission clock has started.</p>
+        <p>The receiver accepts a stream. No GET has arrived, so no admission clock has started.</p>
         <data value="none">GET 12 · Idle · 0 B</data>
         <data value="none">GET 20 · Idle · 0 B</data>
       </li>
@@ -211,37 +211,44 @@ footer .pairs{margin:10px 0;gap:5px 18px}
         <data value="live">GET 20 · Live · 0 B</data>
       </li>
       <li data-label="Enqueue both">
-        <span class="kicker">Server · Clock read 1</span>
+        <span class="kicker">Receiver · Clock read 1</span>
         <h3>The first GET starts the interval</h3>
-        <p>The server admits ID 12 into an idle system and reads the clock. ID 20 also fits. It joins the FIFO without another timestamp.</p>
+        <p>The receiver admits ID 12 into an idle system and reads the clock. ID 20 also fits. It joins the FIFO without another timestamp.</p>
         <data value="live fifo">GET 12 · Live · Server FIFO · 0 B</data>
         <data value="live fifo">GET 20 · Live · Server FIFO · 0 B</data>
       </li>
       <li data-label="Dequeue 12">
-        <span class="kicker">Server · Index</span>
+        <span class="kicker">Query worker · Index</span>
         <h3>A hit needs a file read</h3>
         <p>The index points to a 4,096-byte value at offset 3,207,168. The server takes one buffer and prepares a positional read.</p>
         <data value="live prepared">GET 12 · Live · Read prepared · 4,109 B</data>
         <data value="live fifo">GET 20 · Live · Server FIFO · 0 B</data>
       </li>
       <li data-label="Dequeue 20">
-        <span class="kicker">Server · Index</span>
+        <span class="kicker">Query worker · Index</span>
         <h3>The FIFO is empty with two GETs outstanding</h3>
         <p>Key 4096 is absent. Its 13-byte miss header is ready now. ID 12 still needs its value. Both GETs count toward the limit.</p>
         <data value="live prepared">GET 12 · Live · Read prepared · 4,109 B</data>
         <data value="live miss">GET 20 · Live · Miss ready · 13 B</data>
       </li>
       <li data-label="Submit the read">
-        <span class="kicker">Server · io_uring</span>
+        <span class="kicker">Query worker · io_uring</span>
         <h3>The kernel owns the hit buffer</h3>
-        <p>The server checks for completed reads before writing. If ID 12 is ready, both replies can share one write. Here the hit is still pending, so the miss goes out alone.</p>
+        <p>The query worker and writer run independently. If the writer picks up both replies together, they can share one write. Here the hit is still pending, so the miss goes out alone.</p>
         <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
         <data value="live miss">GET 20 · Live · Miss ready · 13 B</data>
       </li>
       <li data-label="Send the miss">
-        <span class="kicker">Server · TCP</span>
+        <span class="kicker">Writer · TCP</span>
+        <h3>The writer returns a receipt</h3>
+        <p>The socket accepts the complete 13-byte miss. The writer sends a receipt to the receiver. The client may still be waiting for the bytes.</p>
+        <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
+        <data value="live receipt">GET 20 · Live · Receipt pending · 0 B</data>
+      </li>
+      <li data-label="Retire the miss">
+        <span class="kicker">Receiver · Admission</span>
         <h3>ID 20 retires first</h3>
-        <p>The socket accepts the entire header. The controller records depth 2, then releases one slot. The client can still be waiting for the bytes.</p>
+        <p>The receiver processes the receipt. The controller records depth 2 and releases one slot. ID 12 still needs its file read.</p>
         <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
         <data value="live retired">GET 20 · Live · Retired · 0 B</data>
       </li>
@@ -253,16 +260,16 @@ footer .pairs{margin:10px 0;gap:5px 18px}
         <data value="miss retired">GET 20 · Verified miss · Retired · 0 B</data>
       </li>
       <li data-label="Reap the read">
-        <span class="kicker">Server · io_uring</span>
+        <span class="kicker">Query worker · io_uring</span>
         <h3>The hit still occupies a slot</h3>
         <p>The read returns 4,096 bytes. The kernel releases the buffer. The server queues the reply and keeps the buffer through the final write.</p>
         <data value="live ready">GET 12 · Live · Reply ready · 4,109 B</data>
         <data value="miss retired">GET 20 · Verified miss · Retired · 0 B</data>
       </li>
       <li data-label="Send the hit">
-        <span class="kicker">Server · Clock read 2</span>
+        <span class="kicker">Receiver · Clock read 2</span>
         <h3>ID 12 drains the server</h3>
-        <p>The socket accepts the 4,109-byte frame. The controller records depth 1 and reads the clock. If 100 µs elapsed, depths 2 and 1 imply a mean of 75 µs.</p>
+        <p>The writer finishes the 4,109-byte frame and the receiver processes its receipt. The controller records depth 1 and reads the clock. If 100 µs elapsed, depths 2 and 1 imply a mean of 75 µs.</p>
         <data value="live retired">GET 12 · Live · Retired · 0 B</data>
         <data value="miss retired">GET 20 · Verified miss · Retired · 0 B</data>
       </li>
@@ -280,30 +287,30 @@ footer .pairs{margin:10px 0;gap:5px 18px}
     <p>A busy boundary reuses one clock reading to end the current interval and start the next. The table shows only the two selected GETs.</p>
     <ol>
       <li data-label="Still busy">
-        <span class="kicker">Server · Admission</span>
+        <span class="kicker">Receiver · Admission</span>
         <h3>9,999 GETs have retired in this interval</h3>
         <p>ID 12 still needs a file read. A miss for ID 20 is ready. There are two outstanding GETs in this example.</p>
         <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
         <data value="live miss">GET 20 · Live · Miss ready · 13 B</data>
       </li>
       <li data-label="Retire number 10,000">
-        <span class="kicker">Server · Clock read</span>
+        <span class="kicker">Receiver · Clock read</span>
         <h3>The server updates its estimate</h3>
-        <p>Writing ID 20 brings the count to 10,000. The controller uses the elapsed time and all 10,000 observed depths to adjust the admission limit. ID 12 keeps its slot.</p>
+        <p>Processing the receipt for ID 20 brings the count to 10,000. The controller uses the elapsed time and all 10,000 observed depths to adjust the admission limit. ID 12 keeps its slot.</p>
         <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
         <data value="live retired">GET 20 · Live · Retired · 0 B</data>
       </li>
       <li data-label="Carry one GET">
-        <span class="kicker">Server · io_uring</span>
+        <span class="kicker">Query worker · io_uring</span>
         <h3>ID 12 belongs to the live population</h3>
         <p>The new interval starts with one GET outstanding. Its file read completes. The controller still has zero retirements in this new interval.</p>
         <data value="live ready">GET 12 · Live · Reply ready · 4,109 B</data>
         <data value="miss retired">GET 20 · Verified miss · Retired · 0 B</data>
       </li>
       <li data-label="Drain">
-        <span class="kicker">Server · Clock read</span>
+        <span class="kicker">Receiver · Clock read</span>
         <h3>One more retirement ends the interval</h3>
-        <p>The socket accepts the reply for ID 12. The server updates on this single retirement and stops measuring until another GET enters.</p>
+        <p>The receiver gets the writer’s receipt for ID 12. The server updates on this single retirement and stops measuring until another GET enters.</p>
         <data value="live retired">GET 12 · Live · Retired · 0 B</data>
         <data value="miss retired">GET 20 · Verified miss · Retired · 0 B</data>
       </li>
@@ -353,16 +360,22 @@ footer .pairs{margin:10px 0;gap:5px 18px}
         <p>ID 12 arrives with a positive budget. Other requests already occupy the global admission limit.</p>
         <data value="live">GET 12 · Live · 0 B</data>
       </li>
-      <li data-label="Decline before enqueue">
-        <span class="kicker">Server · Admission</span>
+      <li data-label="Refuse admission">
+        <span class="kicker">Receiver · Admission</span>
         <h3>The server records pressure</h3>
-        <p>There is no capacity for ID 12. Its NAK goes directly to the ready replies. No GET slot, file buffer or clock read is needed.</p>
+        <p>There is no GET capacity for ID 12. The receiver queues a refusal in the same FIFO using a separate credit. No GET slot or clock read is needed.</p>
+        <data value="live refusal">GET 12 · Live · Refusal queued · 0 B</data>
+      </li>
+      <li data-label="Forward the refusal">
+        <span class="kicker">Query worker</span>
+        <h3>The worker skips lookup and file I/O</h3>
+        <p>The worker forwards a 13-byte NAK. Writer pickup returns the global refusal credit. The stream still owes a reply for ID 12.</p>
         <data value="live rejected">GET 12 · Live · Rejection ready · 13 B</data>
       </li>
       <li data-label="Send the NAK">
-        <span class="kicker">Server · TCP</span>
+        <span class="kicker">Writer · TCP</span>
         <h3>The server sends status 2</h3>
-        <p>The server tries to write the NAK before reading another stream or starting new file work. Here the socket accepts all 13 bytes and frees the header slot. No GET retired.</p>
+        <p>The socket accepts all 13 bytes. The receiver gets the receipt and frees the stream’s header slot. No GET retired.</p>
         <data value="live refused">GET 12 · Live · Rejection sent · 0 B</data>
       </li>
       <li data-label="Reduce the window">
@@ -377,15 +390,15 @@ footer .pairs{margin:10px 0;gap:5px 18px}
     <summary>Two NAKs in one burst</summary>
     <p>The client cuts the window once for the GETs it had already sent. Timely hits and misses on newer requests allow it to grow again.</p>
     <ol>
-      <li data-label="Decline before enqueue">
-        <span class="kicker">Server · Admission</span>
+      <li data-label="Refuse admission">
+        <span class="kicker">Receiver · Admission</span>
         <h3>Two refusals need two headers</h3>
-        <p>This server allows four GETs per stream and all four slots are in use. Both new IDs get a NAK. The headers have their own space.</p>
+        <p>This server allows four GETs per stream and all four slots are in use. The query worker forwards both NAKs using their own credits.</p>
         <data value="live rejected">GET 12 · Live · Rejection ready · 13 B</data>
         <data value="live rejected">GET 20 · Live · Rejection ready · 13 B</data>
       </li>
       <li data-label="Send both NAKs">
-        <span class="kicker">Server · TCP</span>
+        <span class="kicker">Writer · TCP</span>
         <h3>One write carries both replies</h3>
         <p>The socket accepts all 26 bytes. If a slow reader fills the 54 header slots, the server pauses input on that stream until space returns.</p>
         <data value="live refused">GET 12 · Live · Rejection sent · 0 B</data>
@@ -412,13 +425,13 @@ footer .pairs{margin:10px 0;gap:5px 18px}
     <p>The client enforces the deadline. Accepted server work can finish late.</p>
     <ol>
       <li data-label="Read a value">
-        <span class="kicker">Server · io_uring</span>
+        <span class="kicker">Query worker · io_uring</span>
         <h3>An admitted GET reaches the file</h3>
-        <p>The reactor submits a positional read. It keeps no individual deadline for this GET.</p>
+        <p>The query worker submits a positional read. It keeps no individual deadline for this GET.</p>
         <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
       </li>
       <li data-label="Start sending">
-        <span class="kicker">Server · TCP</span>
+        <span class="kicker">Writer · TCP</span>
         <h3>Only five header bytes fit</h3>
         <p>The read finished. The socket accepted five bytes of the header. The next write must resume at this offset.</p>
         <data value="live partial">GET 12 · Live · Partial reply · 4,109 B</data>
@@ -430,9 +443,9 @@ footer .pairs{margin:10px 0;gap:5px 18px}
         <data value="timed partial">GET 12 · Timed out · Partial reply · 4,109 B</data>
       </li>
       <li data-label="Finish the frame">
-        <span class="kicker">Server · TCP</span>
+        <span class="kicker">Writer · TCP</span>
         <h3>The socket accepts the remaining bytes</h3>
-        <p>The server finishes the header and value, then retires the GET. If no other GET is outstanding, the controller updates now.</p>
+        <p>The writer finishes the header and value. The receiver retires the GET on receipt. If no other GET is outstanding, the controller updates now.</p>
         <data value="timed retired">GET 12 · Timed out · Retired · 0 B</data>
       </li>
       <li data-label="Read the late reply">
@@ -448,23 +461,23 @@ footer .pairs{margin:10px 0;gap:5px 18px}
     <p>A kernel read keeps its buffer and connection ID until the completion is reaped.</p>
     <ol>
       <li data-label="Start the read">
-        <span class="kicker">Server · io_uring</span>
+        <span class="kicker">Query worker · io_uring</span>
         <h3>The file read is in flight</h3>
         <p>ID 12 is reading its value while ID 20 is queued. Both count toward the admission limit.</p>
         <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
         <data value="live fifo">GET 20 · Live · Server FIFO · 0 B</data>
       </li>
       <li data-label="Disconnect">
-        <span class="kicker">Server · TCP</span>
+        <span class="kicker">Writer · TCP</span>
         <h3>The client closes the stream</h3>
-        <p>The server cancels queued ID 20 and records its retirement. The kernel may still be writing the buffer for ID 12.</p>
+        <p>The worker cancels queued ID 20. Its cancellation receipt returns through the writer. The kernel may still be writing the buffer for ID 12.</p>
         <data value="lost closing">GET 12 · Disconnected · Read draining · 4,109 B</data>
         <data value="lost retired">GET 20 · Disconnected · Retired · 0 B</data>
       </li>
       <li data-label="Reap and release">
-        <span class="kicker">Server · Clock read</span>
+        <span class="kicker">Receiver · Clock read</span>
         <h3>The last reference is gone</h3>
-        <p>The file completion allows the server to recycle the buffer, retire ID 12 and reuse the connection ID. Canceled work counts toward the estimate because it occupied capacity.</p>
+        <p>The file completion lets the worker recycle the buffer. The final cancellation receipt lets the receiver retire ID 12 and reuse the connection ID. Canceled work counts toward the estimate because it occupied capacity.</p>
         <data value="lost retired">GET 12 · Disconnected · Retired · 0 B</data>
         <data value="lost retired">GET 20 · Disconnected · Retired · 0 B</data>
       </li>
@@ -482,6 +495,8 @@ footer .pairs{margin:10px 0;gap:5px 18px}
 // short writes until the corresponding jobs retire.
 const states = {
   none: {}, fifo: {queued:true},
+  refusal: {queued:true,rejection:true,output:"Refusal queued"},
+  receipt: {receipt:true,output:"Receipt pending"},
   prepared: {bytes:4109,read:"Prepared"},
   reading: {bytes:4109,read:"Submitted"},
   closing: {bytes:4109,read:"Draining"},
@@ -526,10 +541,11 @@ let current=0;
 for(const [key,c] of Object.entries(cases))example.add(new Option(c.title,key));
 if(Object.prototype.hasOwnProperty.call(cases,initial))example.value=initial;
 
+const admitted=s=>!s.rejection&&(s.queued||s.receipt||s.bytes);
 const rows=[
   ["Client",s=>client[s.client]],
   ["Server FIFO",s=>s.queued?"Queued":"—"],
-  ["Admission slot",s=>s.queued||(s.bytes&&!s.rejection)?"Held":"—"],
+  ["Admission slot",s=>admitted(s)?"Held":"—"],
   ["Read slot",s=>s.read||"—"],
   ["Read buffer",s=>s.bytes>13?"Held":"—"],
   ["Partial write",s=>s.writer?"Yes":"—"],
@@ -567,7 +583,7 @@ function show(index){
   const n=f=>step.ids.filter(f).length;
   const held=step.ids.reduce((sum,s)=>sum+(s.bytes||0),0);
   el("charge").textContent=n(s=>s.client==="live")+" live at client · "+
-    n(s=>s.queued||(s.bytes&&!s.rejection))+" admitted on server · "+
+    n(admitted)+" admitted on server · "+
     held.toLocaleString("en-US")+" reply bytes";
 }
 function choose(){

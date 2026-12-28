@@ -8,7 +8,6 @@ use rustix::{
     },
     io::{Errno, Result},
 };
-use tokio::io::unix::AsyncFd;
 
 pub use rustix::event::epoll::EventFlags as Interest;
 
@@ -27,6 +26,15 @@ impl Reactor {
         epoll::add(&self.0, socket, EventData::new_u64(id as u64), Interest::IN)
     }
 
+    pub fn add_writer(&self, socket: impl AsFd, id: usize) -> Result<()> {
+        epoll::add(
+            &self.0,
+            socket,
+            EventData::new_u64(id as u64),
+            Interest::OUT,
+        )
+    }
+
     pub fn change(&self, socket: impl AsFd, id: usize, events: Interest) -> Result<()> {
         epoll::modify(&self.0, socket, EventData::new_u64(id as u64), events)
     }
@@ -36,58 +44,13 @@ impl Reactor {
     }
 
     pub fn wait(&self, events: &mut Vec<Event>, timeout: Option<&Timespec>) -> Result<()> {
-        wait(&self.0, events, timeout)
-    }
-
-    // Keep the registrations on the server and give Tokio an independent
-    // handle to the same event list. Only this future consumes the list.
-    pub fn subscribe(&self, capacity: usize) -> std::io::Result<ReadyBatch> {
-        let fd = self.0.try_clone()?;
-        // SAFETY: AsyncFd owns the open descriptor. OwnedFd cannot replace
-        // or close it while registered with the runtime.
-        let source = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)? };
-        Ok(ReadyBatch {
-            source,
-            events: Vec::with_capacity(capacity),
-        })
-    }
-}
-
-fn wait(fd: &OwnedFd, events: &mut Vec<Event>, timeout: Option<&Timespec>) -> Result<()> {
-    events.clear();
-    loop {
-        match epoll::wait(fd, spare_capacity(events), timeout) {
-            Err(Errno::INTR) => continue,
-            result => return result.map(|_| ()),
-        }
-    }
-}
-
-pub struct ReadyBatch {
-    source: AsyncFd<OwnedFd>,
-    events: Vec<Event>,
-}
-
-impl ReadyBatch {
-    // Tokio parks the server only when neither socket nor local work
-    // remains. Keep the wakeup until a nonblocking wait finds no events.
-    pub async fn next(&mut self, runnable: bool) -> std::io::Result<&[Event]> {
-        let now = Timespec::default();
-        let fd = self.source.get_ref();
-        if runnable {
-            tokio::task::consume_budget().await;
-            wait(fd, &mut self.events, Some(&now))?;
-        } else {
-            loop {
-                let mut ready = self.source.readable().await?;
-                wait(fd, &mut self.events, Some(&now))?;
-                if !self.events.is_empty() {
-                    break;
-                }
-                ready.clear_ready();
+        events.clear();
+        loop {
+            match epoll::wait(&self.0, spare_capacity(events), timeout) {
+                Err(Errno::INTR) => continue,
+                result => return result.map(|_| ()),
             }
         }
-        Ok(&self.events)
     }
 }
 

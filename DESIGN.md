@@ -5,7 +5,8 @@
 
 The client wants an answer before its deadline. The server controls
 how much work it accepts. It estimates how long an admitted GET stays
-on the server, including time in the FIFO, file I/O and socket output.
+on the server, including queueing, file I/O, socket output and the
+return of the completion receipt.
 This estimate guides **future admissions**. An admitted GET can run
 past the client deadline.
 
@@ -23,15 +24,15 @@ case where the file read is still pending at the first socket write.
 | Send | The client packs two requests, each with its own ID and remaining budget. | 0 |
 | Enqueue | The server accepts ID 12 and starts timing. It accepts ID 20 into the same FIFO. | 2 |
 | Dispatch | The index gives ID 12 a file offset. The miss for ID 20 is ready immediately. The FIFO is empty. | 2 |
-| First write | The socket accepts the complete miss. The server records depth 2 and retires ID 20. | 1 |
+| First write | The writer sends the miss and returns a receipt. The receiver records depth 2 and retires ID 20. | 1 |
 | File completion | The kernel returns ID 12's buffer. Its reply still needs a socket write. | 1 |
-| Last write | The socket accepts the final byte. The server records depth 1, retires ID 12 and measures the interval. | 0 |
+| Last write | The writer finishes ID 12. Its receipt lets the receiver record depth 1, retire ID 12 and measure the interval. | 0 |
 
-If the hit is ready immediately after submission, the server puts
-both replies in **one vectored write**. The miss still comes first.
-When the socket accepts all 4,122 bytes, the server retires the two
-GETs separately at depths 2 and 1. If the socket accepts only part
-of the hit, ID 12 keeps its slot until its last byte is written.
+If the writer picks up both replies together, they can share **one
+vectored write**. The miss still comes first in this example. When
+the socket accepts all 4,122 bytes, the writer sends two receipts.
+If the socket accepts only part of the hit, the writer saves its
+offset and sends only the receipt for the miss.
 
 A successful server write means the local socket accepted bytes. The
 client still has to receive and verify the reply. A later GET can
@@ -39,15 +40,15 @@ finish first, so clients correlate replies by ID.
 
 ## When the server reads time
 
-One reactor owns the [admission controller](src/admission.rs). There is
+The receiver owns the [admission controller](src/admission.rs). There is
 no sampling thread, periodic wakeup or per-request timestamp.
 
 1. A positive-budget GET that fits the global and per-stream limits
    enters the FIFO. On the transition from zero outstanding to one,
    the server reads the monotonic clock.
-2. Each retiring GET contributes the outstanding count just before it
-   leaves. This includes a canceled GET, since it occupied capacity.
-   A rejected arrival never enters this count.
+2. For each receipt, the receiver samples the outstanding count
+   immediately before releasing the GET. Canceled GETs occupied capacity
+   and count toward this sample. Refusals are excluded.
 3. On a **full drain** or the **10,000th retirement** in the current
    interval, the server reads the clock and updates its estimate and
    limit. If work remains, this same reading starts the next interval.
@@ -73,7 +74,7 @@ The first factor estimates mean occupancy. The second is time per
 retirement. In the example above, suppose the interval takes 100 µs.
 Depths 2 and 1 give an estimated mean of 1.5 × 50 µs = **75 µs**.
 
-This is an approximation. Simultaneous writes, uneven arrivals and slow
+This is an approximation. Batched receipts, uneven arrivals and slow
 readers can bias the sampled depth. The target controls a mean, so
 individual GETs can exceed it. If no GET retires, the controller has
 no new measurement. The hard capacity limits still apply.
@@ -95,43 +96,50 @@ arrival encountered the global limit during the interval.
 
 ## Bounded resources
 
-[The server](src/server.rs) runs one async Rust task on a current-thread
-Tokio runtime. The [network code](src/net.rs) registers the listener,
-each TCP socket and the [file ring](src/transfer.rs) with one
-level-triggered `epoll` instance. Tokio watches that instance through
-`AsyncFd`. This lets a single wakeup deliver a batch of ready descriptors
-to the same owner of the FIFO, file buffers and admission controller.
+[The server](src/server.rs) uses three long-lived threads. Each socket
+has one reader and one writer. The same file descriptor can be watched
+by both of their level-triggered [epoll reactors](src/net.rs).
 
-A turn proceeds as follows.
+1. The [receiver](src/server/receive.rs) runs on the main thread.
+   It processes receipts, takes up to four events and accepts up to
+   64 connections per listener event. Each readable stream gets one
+   read of up to 1,024 bytes. Partial GETs stay on the connection
+   without taking a slot. The receiver decides each complete GET
+   immediately and enqueues a GET or a refusal in the same FIFO.
+2. The [query worker](src/server/worker.rs) owns the index and the
+   [file ring](src/transfer.rs). It reaps completions, processes up to
+   64 jobs and submits independent positional reads together. A hit
+   with a nonempty value uses one read buffer. Misses, empty values
+   and NAKs need only a header. The worker passes ready replies to
+   the writer without waiting for a batch to fill.
+3. The [writer](src/server/send.rs) collects up to 64 replies per turn,
+   groups them by socket and gives each scheduled stream one vectored
+   write of up to 32 frames per round. A partial frame keeps its offset.
+   `WouldBlock` parks just that stream until `EPOLLOUT` or disconnect.
+   The writer returns completed buffers to the worker and sends a
+   receipt to the receiver for each complete or canceled frame.
 
-1. If there is local work, check for events without waiting. Otherwise
-   await readiness. Clear Tokio's readiness only after a nonblocking
-   wait finds the event list empty.
-2. Reap file completions. Rotate which of up to four ready descriptors
-   goes first. Accept at most 64 peers per listener event.
-3. Read up to 1,024 new bytes per ready stream. A partial header or
-   key stays on that stream and consumes no admission slot. Once a
-   GET is complete, immediately reserve one FIFO slot or prepare its
-   NAK. Try to send refusals from the read together before moving to
-   the next stream or submitting new file reads.
-4. Dispatch accepted GETs in FIFO order, reap available completions
-   again and flush ready replies. Only streams with pending work enter
-   the write list. A socket that returns `WouldBlock` waits for
-   writability. Each stream appears at most once on the list.
+The four channels are bounded. The job and reply channels each fit the
+GET ceiling plus 256 refusals. The receipt channel fits the GET ceiling
+plus 54 refusals per connection. The buffer return channel fits the
+whole pool. Each send already owns the credit for its destination.
+No thread waits for another to create space in a full channel.
 
-No turn rebuilds a descriptor array, visits every idle connection or
-creates a task per GET. Level triggering keeps a stream eligible even
-when a read stops at its byte limit. Incomplete replies retain their
-write offsets. See the [network experiments](docs/network.md) for
-comparisons with direct `epoll` and TCP through `io_uring`.
+After a brief spin, an idle thread sleeps in `epoll_wait`. Each thread
+arms its own [eventfd](src/server/wake.rs) and rechecks its queues
+before sleeping. Producers signal once per batch when the consumer
+has armed the wakeup. File completions and socket readiness can also
+wake the appropriate thread. No periodic timer drives admission.
 
 | Resource | Default | Released when |
 | --- | ---: | --- |
-| Accepted connections | 4,096 | The peer disconnects and all its reads return. |
-| GETs per connection | 16 | A reply finishes or work is canceled. |
-| Pending NAKs per connection | 54 | A full rejection header is written or the connection closes. |
+| Accepted connections | 4,096 | The peer disconnects and all receipts return. |
+| Admitted GETs | 32 initially, up to 128 | The receiver processes each GET receipt. |
+| GETs per connection | 16 | The same receipt returns the stream slot. |
+| NAKs awaiting writer pickup | 256 | The writer takes a refusal from the reply channel. |
+| Pending NAKs per connection | 54 | The receiver processes the NAK receipt. |
 | File reads in flight | 32 | A complete read or error is reaped. |
-| Read buffers | 64 | The reply finishes, or the kernel releases a canceled read. |
+| Read buffers | 64 | A finished or canceled value returns to the pool after the kernel releases it. |
 | Response buffer budget | 64 MiB | The fixed pool lasts for the server lifetime. |
 
 `--max-connections` bounds simultaneous streams, including those with
@@ -148,16 +156,12 @@ For larger values, increase the budget or reduce the pool. File read
 depth must fit the pool and a single connection may hold at most half
 the buffers. Empty hits, misses and rejection replies use inline headers.
 
-The server submits independent positional reads together. Each buffer
-has one owner. Before the main write pass, the reactor checks the
-completion queue again without waiting. Newly ready hits can share a
-write with misses and NAKs. Short or interrupted reads are resubmitted
-before the reactor can sleep. A stream can write up to 32 ready frames
-at once and resumes a partial frame before starting another.
-
-When a connection closes, the reactor releases queued and ready work,
-then waits for outstanding kernel reads before recycling their buffers
-and connection ID.
+Short or interrupted file reads are resubmitted before the worker
+can sleep. On disconnect the receiver stops reading, the worker cancels
+queued GETs and the writer discards unsent frames. Each in-flight read
+keeps its buffer until its completion arrives. Only the final receipt
+allows the receiver to reuse the connection ID. A finite `--clients`
+run checks all credits and buffers after joining both helper threads.
 
 ## Refusing a GET
 
@@ -167,26 +171,34 @@ even with spare admission credits. The server refuses new arrivals
 until a buffer can make progress. It uses counters updated on writes and
 completions, without looking up a key or reading the clock.
 
-The server queues a 13-byte `Rejected` header for every refused ID.
-It goes straight to the stream's ready replies, bypassing the GET FIFO,
-lookup and file read. The same vectored write can carry several NAKs
-and successful replies. A partial write always resumes the current frame.
-Sending or canceling a NAK never retires a GET or reads the admission
-clock. A NAK cannot bypass a partial frame or bytes already in TCP.
-If the first write cannot finish it, normal write processing resumes
-at the saved offset.
+A refusal goes through the same FIFO as a GET. The worker skips lookup
+and file I/O and sends the writer a 13-byte `Rejected` header with the
+original ID. If no read buffer or ring slot is available, the worker
+holds admitted GETs in order and keeps forwarding NAKs. The held GETs
+still count against admission. A NAK cannot bypass a partial frame or
+bytes already in TCP. Its receipt never retires a GET or reads the clock.
 
 The smallest valid request is 19 bytes. If the first byte of a read
 finishes a partial request, the remaining 1,023 bytes can contain at
 most 53 more. The server therefore reserves 54 header slots separately
 from GET capacity. With fewer slots free, it reads at most 19 bytes per
 free slot. With none free it stops reading that stream until a header
-finishes. Other clients can continue.
+finishes and its receipt arrives. Other clients can continue.
+
+There is also a global limit of 256 refusals awaiting writer pickup.
+Before reading a stream the receiver checks that 54 credits remain.
+If fewer are available, it leaves the bytes in TCP and tries again
+after the writer makes progress. Once the writer picks up a NAK, a
+slow peer can hold only its own stream slots.
 
 The final counters distinguish capacity refusals (`rejected_full`) from
 zero budgets (`expired_on_arrival`). `rejected_blocked` counts the subset
-of capacity refusals caused by either output check. `naks_before_dispatch`
-counts NAKs completely written during the early write pass.
+of capacity refusals caused by either output check. `max_queued` samples
+the shared job FIFO plus held GETs, including refusals in the FIFO.
+`max_outstanding` counts admitted GETs alone. `max_naks_to_writer`
+records the largest estimated number of refusals awaiting pickup and
+`nak_window_stalls` counts deferred read attempts. These replace the
+former early-write counter `naks_before_dispatch`.
 `blocked_writes` counts would-block events. `max_blocked_streams` and
 `max_blocked_buffers` record the peak counts of each.
 
@@ -322,7 +334,7 @@ generator and its window size.
 These tests used a Ryzen 9 5900HX with the server on CPU 4 and four
 generator threads restricted to CPUs 8, 10, 12 and 14. The 4,096 values
 of 4 KiB were in the page cache. Results depend on network latency, data
-size and storage. To try the four settings with the current reactor and
+size and storage. To try the four settings with the current server and
 pacer, use the
 [benchmark command](README.md#measure-backpressure) with `--connections`
 8 or 32 and `--max-live-total` 256 or 64. Restart the server with the

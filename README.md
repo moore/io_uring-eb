@@ -1,19 +1,22 @@
 # Read-only GETs with io_uring
 
-A Linux server reads immutable values from a file and serves them over
-persistent TCP connections. One async Rust task handles TCP readiness
-with `epoll` and submits file reads through `io_uring`.
-One admission policy limits the number of GETs queued, reading or
-waiting for output. It estimates mean server time when the last
-outstanding GET retires or after 10,000 retirements, whichever comes
-first.
+A Linux server reads immutable values from a file over persistent TCP
+connections. `serve` uses three threads. One accepts connections and
+decides admission, one looks up keys and submits file reads through
+`io_uring`, and one writes all replies. The network threads use
+`epoll` and share each socket. Idle threads sleep.
+
+One admission policy limits GETs across the entire pipeline. The
+receiver estimates mean server time when the last outstanding GET
+retires or after 10,000 retirements, whichever comes first.
 
 Each client enforces its own deadline. A slow GET may finish on the server
 after the client stops waiting. Only a complete, verified hit or confirmed
 miss received on time counts toward useful throughput.
 
-When a GET cannot enter the queue, the server sends a 13-byte **NAK**
-(`Rejected`) with its ID. The client reduces its send window on that
+When the server refuses a GET, it sends a 13-byte **NAK** (`Rejected`)
+with its ID. NAKs have their own capacity and skip lookup and file I/O.
+The benchmark client reduces its send window on that
 connection, then gradually increases it as timely answers arrive.
 Requests already in flight keep their slots. Refused GETs are never
 retried automatically.

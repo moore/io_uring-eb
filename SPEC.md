@@ -70,10 +70,12 @@ The client decides whether the complete reply arrived on time.
 Each well-formed GET refused at admission gets its own 13-byte negative
 acknowledgment (NAK), even when a single write contains several refusals.
 The server echoes the ID, sets status 2 and sends no body. A refusal
-consumes no GET or file read slot. The server tries to write refusals
-from one read together before dispatching more file work. A partial
-reply must finish before another frame can start. Input pauses on a
-stream when its bounded space for pending NAKs fills.
+consumes no GET or file read slot. It travels through the same query
+worker and writer as admitted work. Ready NAKs, hits and misses may
+share a write. A partial reply must finish before another frame can
+start. A full per-stream refusal queue pauses input on that stream.
+A separate global limit can pause reads until the writer picks up
+more refusals.
 
 A NAK confirms the server did no lookup. A sender with a positive
 budget can treat it as a signal to reduce concurrency on that stream.

@@ -23,7 +23,7 @@ enum Command {
     Get(client::Get),
     /// Generate verified GETs as send windows allow and emit JSON lines.
     Bench(client::Bench),
-    /// Serve the in-memory index and immutable file over TCP.
+    /// Serve TCP GETs on separate receive, query and write threads.
     Serve(server::Config),
     /// Generate a new directory of immutable test records, with keys 0..records.
     Build {

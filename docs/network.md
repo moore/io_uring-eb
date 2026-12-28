@@ -7,10 +7,47 @@ is different. The server immediately decides whether to enqueue it or
 send a 13-byte refusal. A large value whose write has stalled can keep
 both a credit and a buffer.
 
-The [implementation](../src/server.rs) uses one async Rust task and
-a batched `epoll` event list for TCP. File reads use `io_uring`.
-The [design](../DESIGN.md#bounded-resources) describes the turn order
-and resource limits. All results below are experiments on one machine.
+The [current server](../src/server.rs) splits TCP reception, query
+execution and socket writes across three threads. Each has its own
+`epoll` instance. The query worker owns the file `io_uring`.
+The [design](../DESIGN.md#bounded-resources) describes the handoffs
+and resource limits.
+
+## Three-thread server
+
+The table separates the server change from an experimental client
+change. Each cell is the median number of verified hits and misses
+per second received within 2 ms. NAKs and late answers are excluded.
+
+| Workload and sender | Single-thread server at `4159d32` | Three-thread server |
+| --- | ---: | ---: |
+| 32 streams, 64 live, 700k/s offered, current client | 489,513 | 529,974 |
+| 1,024 streams, 1,024 live, 1.5M/s offered, current client | 14,421 | 20,697 |
+| Same overload, experimental aggregate window | 445,223 | 752,325 |
+
+At 1,024 streams the current client backed off on individual sockets
+until it averaged 1.13 GETs per write on the new server. The experiment
+let each generator adjust its total across sockets, starting with one
+write. It cut the window by a quarter on sustained refusals, halved it
+on timeout and grew by a write after healthy replies. It kept 16 GETs
+per write. The checked-in client still uses per-connection backoff.
+
+With that same experimental sender, splitting the server increased
+timely throughput by 69% and raised server CPU time per timely answer
+from 2.31 to 3.48 µs. These are short loopback runs on one machine.
+They measure the tradeoff between throughput and CPU at this load.
+
+Each comparison used five interleaved 1.4-second runs, seeds 7600–7604,
+4,096 cached 4 KiB values, 5% misses, a 128-GET admission ceiling and
+16 GETs maximum per write. The old server ran on CPU 4, the new server
+could use CPUs 4, 6 and 2, and four generators shared CPUs 8, 10, 12
+and 14. All runs used individual 13-byte NAKs.
+
+## Earlier single-thread experiments
+
+The remaining measurements include the former Tokio server. The early
+write experiment predates routing NAKs through the query worker. The
+slow-stream commands also work with the current implementation.
 
 ## Many connections, little work per connection
 
@@ -149,9 +186,9 @@ The TCP `io_uring` variants remain experiments.
 ## Admission and refusal timing
 
 Once a complete frame is in memory, its admission decision takes
-place during parsing. The early write pass tries to send the NAKs
-from that read together. It runs before reading the next stream or
-dispatching more GETs. No reply waits for a batch to fill. A successful
+place during parsing. The early write pass tried to send the NAKs
+from that read together. It ran before reading the next stream or
+dispatching more GETs. No reply waited for a batch to fill. A successful
 write here means the local TCP stack accepted the bytes.
 
 We measured the round trip on the client, starting at its first write.
