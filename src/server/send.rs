@@ -1,17 +1,20 @@
-//! Only this thread writes sockets. Watch EPOLLOUT only after WouldBlock.
+//! Each writer exclusively owns its sockets. Watch EPOLLOUT only after WouldBlock.
+mod batch;
 use std::{
     collections::VecDeque,
     io::{self, Write},
-    sync::atomic::Ordering::{Acquire, Release},
+    sync::atomic::Ordering::{AcqRel, Acquire, Release},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender};
+use io_uring::IoUring;
 use rustix::event::{Timespec, epoll::Event};
 use serde::Serialize;
 
-use super::{BATCH, Frame, Receipt, Reply, Shared, deliver};
+use super::{BATCH, Bell, Frame, Receipt, Reply, Shared, deliver};
 use crate::net::Reactor;
+use batch::Batch;
 
 const MAX_WRITE: usize = 32;
 
@@ -46,9 +49,28 @@ impl Output {
 pub(super) struct Stats {
     pub output_calls: u64,
     pub grouped_calls: u64,
+    pub ring_sends: u64,
+    pub ring_enters: u64,
+    pub ring_groups: u64,
+    pub max_send_batch: usize,
     pub blocked_writes: u64,
     pub max_blocked_streams: usize,
     pub max_blocked_buffers: usize,
+}
+
+impl Stats {
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.output_calls += other.output_calls;
+        self.grouped_calls += other.grouped_calls;
+        self.ring_sends += other.ring_sends;
+        self.ring_enters += other.ring_enters;
+        self.ring_groups += other.ring_groups;
+        self.max_send_batch = self.max_send_batch.max(other.max_send_batch);
+        self.blocked_writes += other.blocked_writes;
+        // Writers record high-water marks from the global blocked counts.
+        self.max_blocked_streams = self.max_blocked_streams.max(other.max_blocked_streams);
+        self.max_blocked_buffers = self.max_blocked_buffers.max(other.max_blocked_buffers);
+    }
 }
 
 pub(super) struct Writer {
@@ -58,6 +80,8 @@ pub(super) struct Writer {
     pub blocked_buffers: usize,
     pub blocked_streams: usize,
     buffers: usize,
+    write_batch: usize,
+    ring: Option<IoUring>,
     ready: Receiver<Reply>,
     receipts: Sender<Receipt>,
     recycle: Sender<Vec<u8>>,
@@ -70,6 +94,7 @@ pub(super) struct Writer {
 impl Writer {
     pub(super) fn new(
         buffers: usize,
+        write_batch: usize,
         ready: Receiver<Reply>,
         receipts: Sender<Receipt>,
         recycle: Sender<Vec<u8>>,
@@ -81,6 +106,11 @@ impl Writer {
             blocked_buffers: 0,
             blocked_streams: 0,
             buffers,
+            write_batch,
+            ring: (write_batch > 1)
+                .then(|| IoUring::new(write_batch as u32))
+                .transpose()
+                .context("create socket send ring")?,
             ready,
             receipts,
             recycle,
@@ -93,11 +123,9 @@ impl Writer {
 
     fn hold_buffers(&mut self, count: usize, shared: &Shared) {
         self.blocked_buffers += count;
-        debug_assert!(self.blocked_buffers <= self.buffers);
-        self.stats.max_blocked_buffers = self.stats.max_blocked_buffers.max(self.blocked_buffers);
-        if self.blocked_buffers == self.buffers {
-            shared.buffers_stalled.store(true, Release);
-        }
+        let total = shared.blocked_buffers.fetch_add(count, AcqRel) + count;
+        debug_assert!(total <= self.buffers);
+        self.stats.max_blocked_buffers = self.stats.max_blocked_buffers.max(total);
     }
 
     pub(super) fn block(&mut self, id: usize, shared: &Shared) -> Result<()> {
@@ -109,7 +137,8 @@ impl Writer {
         output.blocked = true;
         self.blocked_streams += 1;
         self.stats.blocked_writes += 1;
-        self.stats.max_blocked_streams = self.stats.max_blocked_streams.max(self.blocked_streams);
+        let total = shared.blocked_streams.fetch_add(1, AcqRel) + 1;
+        self.stats.max_blocked_streams = self.stats.max_blocked_streams.max(total);
         let held = output.held_buffers();
         self.hold_buffers(held, shared);
         Ok(())
@@ -123,10 +152,10 @@ impl Writer {
         peer.blocked.store(false, Release);
         output.blocked = false;
         self.blocked_streams -= 1;
-        self.blocked_buffers -= output.held_buffers();
-        if self.blocked_buffers < self.buffers {
-            shared.buffers_stalled.store(false, Release);
-        }
+        shared.blocked_streams.fetch_sub(1, AcqRel);
+        let held = output.held_buffers();
+        self.blocked_buffers -= held;
+        shared.blocked_buffers.fetch_sub(held, AcqRel);
         self.active.push_back(id);
         Ok(())
     }
@@ -207,27 +236,41 @@ impl Writer {
             }
             self.stats.output_calls += 1;
             self.stats.grouped_calls += u64::from(count > 1);
+            self.stats.max_send_batch = self.stats.max_send_batch.max(1);
             let result = loop {
                 match (&peer.stream).write_vectored(&slices[..count]) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     r => break r,
                 }
             };
-            match result {
-                Ok(n) if n > 0 => {
-                    self.written(id, n)?;
-                    if !self.outputs[id].ready.is_empty() {
-                        self.active.push_back(id);
-                    }
-                    return Ok(());
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return self.block(id, shared),
-                _ => {
-                    self.io_errors += 1;
-                    peer.close();
-                }
+            return self.finish_write(id, shared, result);
+        }
+        self.cancel_output(id)
+    }
+
+    fn finish_write(
+        &mut self,
+        id: usize,
+        shared: &Shared,
+        result: io::Result<usize>,
+    ) -> Result<()> {
+        match result {
+            Ok(n) if n > 0 => self.written(id, n)?,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return self.block(id, shared),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            _ => {
+                self.io_errors += 1;
+                self.outputs[id].ready[0].peer.close();
+                return self.cancel_output(id);
             }
         }
+        if !self.outputs[id].ready.is_empty() {
+            self.active.push_back(id);
+        }
+        Ok(())
+    }
+
+    fn cancel_output(&mut self, id: usize) -> Result<()> {
         self.outputs[id].sent = 0;
         while let Some(reply) = self.outputs[id].ready.pop_front() {
             self.release(reply, false)?;
@@ -235,11 +278,45 @@ impl Writer {
         Ok(())
     }
 
-    pub(super) fn write_replies(&mut self, shared: &Shared) -> Result<()> {
+    fn write_replies(&mut self, shared: &Shared, batch: &mut Batch) -> Result<()> {
         // Snapshot the round so a partial write cannot starve other peers.
-        for _ in 0..self.active.len().min(BATCH) {
-            let id = self.active.pop_front().unwrap();
-            self.write_ready(id, shared)?;
+        let mut left = self.active.len().min(BATCH);
+        let mut ids = [0; BATCH];
+        while left != 0 {
+            let take = left.min(self.write_batch);
+            left -= take;
+            if take == 1 {
+                let id = self.active.pop_front().unwrap();
+                self.write_ready(id, shared)?;
+                continue;
+            }
+            let mut n = 0;
+            for _ in 0..take {
+                let id = self.active.pop_front().unwrap();
+                if self.outputs[id].ready[0].peer.closed.load(Acquire) {
+                    self.cancel_output(id)?;
+                } else {
+                    ids[n] = id;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            if n == 1 {
+                self.write_ready(ids[0], shared)?;
+                continue;
+            }
+            let ring = self.ring.as_mut().expect("multi-socket writer has a ring");
+            let results = batch.send(ring, &ids[..n], &mut self.outputs, &mut self.stats)?;
+            for (&id, &res) in ids[..n].iter().zip(results) {
+                let result = if res < 0 {
+                    Err(io::Error::from_raw_os_error(-res))
+                } else {
+                    Ok(res as usize)
+                };
+                self.finish_write(id, shared, result)?;
+            }
         }
         if self.recycled {
             shared.query.notify();
@@ -259,24 +336,28 @@ impl Writer {
         Ok(())
     }
 
-    pub(super) fn run(&mut self, shared: &Shared) -> Result<()> {
+    #[cfg(test)]
+    pub(super) fn step(&mut self, shared: &Shared) -> Result<()> {
+        self.write_replies(shared, &mut Batch::new(self.write_batch))
+    }
+
+    pub(super) fn run(&mut self, shared: &Shared, bell: &Bell) -> Result<()> {
+        let mut batch = Batch::new(self.write_batch);
         let mut events = Vec::with_capacity(BATCH);
         let mut spins = 0;
         while !shared.stopping.load(Acquire) {
             if self.collect(shared)? || !self.active.is_empty() {
                 if self.blocked_streams != 0 {
-                    shared
-                        .write
-                        .poll(&self.reactor, &mut events, Some(&Timespec::default()))?;
+                    bell.poll(&self.reactor, &mut events, Some(&Timespec::default()))?;
                     self.resume(&events, shared)?;
                 }
-                self.write_replies(shared)?;
+                self.write_replies(shared, &mut batch)?;
                 spins = super::CHANNEL_SPINS;
             } else if spins != 0 {
                 spins -= 1;
                 std::hint::spin_loop();
             } else {
-                shared.write.wait(&self.reactor, &mut events, || {
+                bell.wait(&self.reactor, &mut events, || {
                     !self.ready.is_empty() || shared.stopping.load(Acquire)
                 })?;
                 self.resume(&events, shared)?;

@@ -1,4 +1,4 @@
-//! Three owners: reception and admission, lookup and file I/O, socket output.
+//! One receiver, one query worker and one or two socket writers.
 //! Only the receiver allocates or retires credits. A refusal follows the same
 //! path as a GET, with its own bounded credits and no lookup.
 mod receive;
@@ -13,7 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{
-            AtomicBool, AtomicU64,
+            AtomicBool, AtomicU64, AtomicUsize,
             Ordering::{AcqRel, Acquire},
         },
     },
@@ -68,6 +68,12 @@ pub struct Config {
     /// Maximum simultaneous io_uring file reads.
     #[arg(long, default_value_t = 32)]
     depth: usize,
+    /// Socket writers (1 or 2). Each connection stays with one writer.
+    #[arg(long, default_value_t = 2)]
+    writers: usize,
+    /// Ready sockets per send submission (1..64). Use 1 for direct writes.
+    #[arg(long, default_value_t = 8)]
+    write_batch: usize,
     /// Payload buffers held from read submission through socket completion.
     #[arg(long, default_value_t = 64)]
     buffers: usize,
@@ -78,6 +84,7 @@ pub struct Config {
 
 struct Peer {
     id: usize,
+    writer: usize,
     stream: TcpStream,
     closed: AtomicBool,
     blocked: AtomicBool,
@@ -135,10 +142,11 @@ fn deliver<T>(tx: &Sender<T>, item: T) -> Result<()> {
 struct Shared {
     receive: Bell,
     query: Bell,
-    write: Bell,
+    write: Vec<Bell>,
     stopping: AtomicBool,
     cancel_pending: AtomicBool,
-    buffers_stalled: AtomicBool,
+    blocked_buffers: AtomicUsize,
+    blocked_streams: AtomicUsize,
     picked_up: AtomicU64,
 }
 
@@ -150,7 +158,9 @@ impl Drop for StopOnExit<'_> {
         if !self.0.stopping.swap(true, AcqRel) {
             self.0.receive.notify();
             self.0.query.notify();
-            self.0.write.notify();
+            for bell in &self.0.write {
+                bell.notify();
+            }
         }
     }
 }
@@ -158,7 +168,7 @@ impl Drop for StopOnExit<'_> {
 struct Server {
     front: Front,
     worker: Worker,
-    writer: Writer,
+    writers: Vec<Writer>,
     shared: Shared,
 }
 
@@ -187,6 +197,11 @@ pub fn serve(cfg: Config) -> Result<()> {
 impl Server {
     fn new(cfg: Config) -> Result<Self> {
         let admission = Admission::new(&cfg.admission)?;
+        ensure!(matches!(cfg.writers, 1 | 2), "writers must be 1 or 2");
+        ensure!(
+            (1..=BATCH).contains(&cfg.write_batch),
+            "write-batch must be 1..{BATCH}"
+        );
         ensure!(
             (1..=MAX_CONNECTIONS).contains(&cfg.max_connections),
             "max-connections must be 1..{MAX_CONNECTIONS}"
@@ -211,26 +226,42 @@ impl Server {
         let reads = Reads::new(data, cfg.depth, cfg.buffers, size)?;
         let gets = cfg.admission.max_outstanding;
         let (jobs, work) = bounded(gets + NAK_WINDOW);
-        let (replies, ready) = bounded(gets + NAK_WINDOW);
         let (receipts, done) = bounded(gets + cfg.max_connections * NAK_SLOTS);
         let (recycle, free) = bounded(cfg.buffers);
 
+        let mut writers = Vec::with_capacity(cfg.writers);
+        let mut replies = Vec::with_capacity(cfg.writers);
+        for _ in 0..cfg.writers {
+            // All outstanding GETs and NAKs could belong to one writer.
+            let (tx, ready) = bounded(gets + NAK_WINDOW);
+            replies.push(tx);
+            writers.push(Writer::new(
+                cfg.buffers,
+                cfg.write_batch,
+                ready,
+                receipts.clone(),
+                recycle.clone(),
+            )?);
+        }
         let worker = Worker::new(index, reads, work, replies, free)?;
-        let writer = Writer::new(cfg.buffers, ready, receipts, recycle)?;
         let front = Front::new(cfg, admission, jobs, done)?;
         let shared = Shared {
             receive: Bell::new(&front.reactor)?,
             query: Bell::new(&worker.reactor)?,
-            write: Bell::new(&writer.reactor)?,
+            write: writers
+                .iter()
+                .map(|w| Bell::new(&w.reactor))
+                .collect::<Result<_, _>>()?,
             stopping: AtomicBool::new(false),
             cancel_pending: AtomicBool::new(false),
-            buffers_stalled: AtomicBool::new(false),
+            blocked_buffers: AtomicUsize::new(0),
+            blocked_streams: AtomicUsize::new(0),
             picked_up: AtomicU64::new(0),
         };
         Ok(Self {
             front,
             worker,
-            writer,
+            writers,
             shared,
         })
     }
@@ -245,32 +276,52 @@ impl Server {
                     let _stop = StopOnExit(shared);
                     self.worker.run(shared)
                 })?;
-            let writer = thread::Builder::new()
-                .name("kv-write".into())
-                .spawn_scoped(scope, || {
-                    let _stop = StopOnExit(shared);
-                    self.writer.run(shared)
-                })?;
+            let mut handles = Vec::with_capacity(self.writers.len());
+            for (i, writer) in self.writers.iter_mut().enumerate() {
+                let name = if i == 0 { "kv-write" } else { "kv-write2" };
+                handles.push(thread::Builder::new().name(name.into()).spawn_scoped(
+                    scope,
+                    move || {
+                        let _stop = StopOnExit(shared);
+                        writer.run(shared, &shared.write[i])
+                    },
+                )?);
+            }
             let result = self.front.run(shared);
             drop(stop);
             query.join().expect("query thread panicked")?;
-            writer.join().expect("writer thread panicked")?;
+            for handle in handles {
+                handle.join().expect("writer thread panicked")?;
+            }
             result
         })?;
 
         self.worker.finish(self.front.cfg.buffers)?;
-        self.writer.finish()?;
+        let mut tx = send::Stats::default();
+        let mut io_errors = self.worker.io_errors;
+        for writer in &self.writers {
+            writer.finish()?;
+            tx.merge(&writer.stats);
+            io_errors += writer.io_errors;
+        }
+        ensure!(
+            shared.blocked_buffers.load(Acquire) == 0 && shared.blocked_streams.load(Acquire) == 0,
+            "blocked socket credits left at shutdown"
+        );
         self.front.finish(shared.picked_up.load(Acquire))?;
         let stats = Stats {
             rx: self.front.stats,
             query: self.worker.stats,
-            tx: self.writer.stats,
-            io_errors: self.worker.io_errors + self.writer.io_errors,
+            tx,
+            io_errors,
         };
         println!(
             "{}",
             serde_json::json!({
-                "kind": "final", "threads": 3, "admission": self.front.admission, "stats": stats
+                "kind": "final", "threads": 2 + self.writers.len(),
+                "writers": self.writers.iter().map(|w| &w.stats).collect::<Vec<_>>(),
+                "write_batch": self.front.cfg.write_batch,
+                "admission": self.front.admission, "stats": stats
             })
         );
         Ok(stats)

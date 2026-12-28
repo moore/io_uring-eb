@@ -156,6 +156,7 @@ impl Front {
                 peer: Arc::new(Peer {
                     stream,
                     id,
+                    writer: id % self.cfg.writers,
                     closed: false.into(),
                     blocked: false.into(),
                 }),
@@ -234,7 +235,8 @@ impl Front {
     pub(super) fn admit(&mut self, conn: usize, req: Request, shared: &Shared) -> Result<()> {
         self.stats.received += 1;
         let c = &mut self.conns[conn];
-        let blocked = c.peer.blocked.load(Acquire) || shared.buffers_stalled.load(Acquire);
+        let blocked = c.peer.blocked.load(Acquire)
+            || shared.blocked_buffers.load(Acquire) >= self.cfg.buffers;
         let room = !blocked && c.outstanding < self.per_stream;
         let kind = if req.budget != 0 && self.admission.admit(room) {
             c.outstanding += 1;

@@ -1,10 +1,12 @@
 # Read-only GETs with io_uring
 
 A Linux server reads immutable values from a file over persistent TCP
-connections. `serve` uses three threads. One accepts connections and
-decides admission, one looks up keys and submits file reads through
-`io_uring`, and one writes all replies. The network threads use
-`epoll` and share each socket. Idle threads sleep.
+connections. By default `serve` uses four threads. One accepts connections
+and decides admission, one looks up keys and submits `io_uring` file reads,
+and two write replies. Each connection has one writer for its whole
+lifetime. Each writer can send to eight ready sockets in one `io_uring`
+submission. A lone socket gets a direct vectored write. Idle threads
+sleep in `epoll`.
 
 One admission policy limits GETs across the entire pipeline. The
 receiver estimates mean server time when the last outstanding GET
@@ -89,6 +91,23 @@ per connection, and targets 700 µs of **estimated mean time from admission
 to retirement**. Tune these with `--initial-limit`, `--max-outstanding`,
 `--per-connection` and `--target-us`. Rejection replies are automatic.
 Remove `--reject-overload` from older launch commands.
+
+### Socket writers
+
+Use `--writers 1` for a three-thread server, or `--writers 2` for the
+default four-thread server. Both share the same admission and buffer
+limits. `--write-batch` caps the number of distinct ready sockets in
+one submission per writer. It defaults to 8 and accepts 1 through 64.
+The writer never waits for a batch to fill. `--writers 1 --write-batch 1`
+selects one writer with direct vectored writes only. This leaves file
+reads on `io_uring`.
+
+The final JSON contains aggregate `stats` and a `writers` array.
+`output_calls` counts socket send operations and `grouped_calls` counts
+those carrying multiple replies for one client. `ring_sends` counts the
+operations submitted through `ring_groups` groups. `ring_enters` counts
+submission and completion waits, including retries. `max_send_batch` is
+the largest number of sockets served together.
 
 ### Measure backpressure
 

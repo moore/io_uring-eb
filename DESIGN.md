@@ -96,9 +96,12 @@ arrival encountered the global limit during the interval.
 
 ## Bounded resources
 
-[The server](src/server.rs) uses three long-lived threads. Each socket
-has one reader and one writer. The same file descriptor can be watched
-by both of their level-triggered [epoll reactors](src/net.rs).
+[The server](src/server.rs) uses one receiver, one query worker and
+two writers by default. With `--writers 1` it uses three threads.
+The receiver assigns each connection ID to a writer by taking the
+remainder modulo the number of writers. Each socket has one reader
+and one writer. Their level-triggered [epoll reactors](src/net.rs)
+can both watch the same file descriptor.
 
 1. The [receiver](src/server/receive.rs) runs on the main thread.
    It processes receipts, takes up to four events and accepts up to
@@ -110,17 +113,26 @@ by both of their level-triggered [epoll reactors](src/net.rs).
    [file ring](src/transfer.rs). It reaps completions, processes up to
    64 jobs and submits independent positional reads together. A hit
    with a nonempty value uses one read buffer. Misses, empty values
-   and NAKs need only a header. The worker passes ready replies to
-   the writer without waiting for a batch to fill.
-3. The [writer](src/server/send.rs) collects up to 64 replies per turn,
-   groups them by socket and gives each scheduled stream one vectored
-   write of up to 32 frames per round. A partial frame keeps its offset.
+   and NAKs need only a header. The worker passes all replies for a
+   stream to its assigned writer and wakes only writers that got work.
+3. Each [writer](src/server/send.rs) collects up to 64 replies per turn.
+   It groups them by socket and gives each scheduled stream one send
+   of up to 32 frames per round. It [submits ready sockets](src/server/send/batch.rs)
+   together on its own send ring, up to `--write-batch` at a time
+   (default 8). A singleton uses a direct vectored write. A cap of 1
+   disables the socket ring. There is no delay to fill a group.
+   Each ring send is nonblocking. It uses `SEND` for one frame and
+   `SENDMSG` for a vector. The writer matches completions by slot and
+   reaps the whole group before releasing frames. Each socket has at
+   most one send in flight. A partial frame keeps its offset.
    `WouldBlock` parks just that stream until `EPOLLOUT` or disconnect.
    The writer returns completed buffers to the worker and sends a
    receipt to the receiver for each complete or canceled frame.
 
-The four channels are bounded. The job and reply channels each fit the
-GET ceiling plus 256 refusals. The receipt channel fits the GET ceiling
+All channels are bounded. The job channel and each writer's reply
+channel fit the GET ceiling plus 256 refusals. All jobs could be
+destined for one writer. Writers share the same 256 refusal credits,
+buffer pool and blocked-buffer count. The receipt channel fits the GET ceiling
 plus 54 refusals per connection. The buffer return channel fits the
 whole pool. Each send already owns the credit for its destination.
 No thread waits for another to create space in a full channel.
@@ -161,7 +173,7 @@ can sleep. On disconnect the receiver stops reading, the worker cancels
 queued GETs and the writer discards unsent frames. Each in-flight read
 keeps its buffer until its completion arrives. Only the final receipt
 allows the receiver to reuse the connection ID. A finite `--clients`
-run checks all credits and buffers after joining both helper threads.
+run checks all credits and buffers after joining all helper threads.
 
 ## Refusing a GET
 

@@ -8,8 +8,12 @@ send a 13-byte refusal. A large value whose write has stalled can keep
 both a credit and a buffer.
 
 The [current server](../src/server.rs) splits TCP reception, query
-execution and socket writes across three threads. Each has its own
-`epoll` instance. The query worker owns the file `io_uring`.
+execution and socket writes across four threads by default. Each has
+its own `epoll` instance. The query worker owns the file `io_uring`.
+Each of the two writers owns a separate send ring. It submits sends to
+up to eight ready sockets together and uses a direct vectored write
+for a lone socket. Use `--writers 1` for one writer and `--write-batch 1`
+to select only direct socket writes.
 The [design](../DESIGN.md#bounded-resources) describes the handoffs
 and resource limits.
 

@@ -32,7 +32,8 @@ pub(super) struct Worker {
     pub index: HashMap<u64, Record>,
     pub jobs: Receiver<Job>,
     pub held: VecDeque<Job>,
-    replies: Sender<Reply>,
+    replies: Vec<Sender<Reply>>,
+    notify: u8,
     free: Receiver<Vec<u8>>,
     pub stats: Stats,
     pub io_errors: u64,
@@ -43,7 +44,7 @@ impl Worker {
         index: HashMap<u64, Record>,
         reads: Reads<Arc<Peer>>,
         jobs: Receiver<Job>,
-        replies: Sender<Reply>,
+        replies: Vec<Sender<Reply>>,
         free: Receiver<Vec<u8>>,
     ) -> Result<Self> {
         let reactor = Reactor::new()?;
@@ -55,6 +56,7 @@ impl Worker {
             jobs,
             held: VecDeque::new(),
             replies,
+            notify: 0,
             free,
             stats: Stats::default(),
             io_errors: 0,
@@ -67,8 +69,13 @@ impl Worker {
         }
     }
 
-    fn complete(&mut self) -> Result<bool> {
-        let mut produced = false;
+    fn publish(&mut self, reply: Reply) -> Result<()> {
+        let writer = reply.peer.writer;
+        self.notify |= 1 << writer;
+        deliver(&self.replies[writer], reply)
+    }
+
+    fn complete(&mut self) -> Result<()> {
         while let Some(done) = self.reads.reap()? {
             let peer = done.conn;
             if let Err(e) = done.result {
@@ -82,41 +89,37 @@ impl Worker {
             } else {
                 Frame::Value(done.frame)
             };
-            deliver(&self.replies, Reply { peer, frame })?;
-            produced = true;
+            self.publish(Reply { peer, frame })?;
         }
-        Ok(produced)
+        Ok(())
     }
 
-    fn cancel_closed(&mut self) -> Result<bool> {
-        let mut produced = false;
+    fn cancel_closed(&mut self) -> Result<()> {
         for _ in 0..self.held.len() {
             let job = self.held.pop_front().unwrap();
             if job.peer.closed.load(Acquire) {
-                deliver(
-                    &self.replies,
-                    Reply {
-                        peer: job.peer,
-                        frame: Frame::Canceled,
-                    },
-                )?;
-                produced = true;
+                self.publish(Reply {
+                    peer: job.peer,
+                    frame: Frame::Canceled,
+                })?;
             } else {
                 self.held.push_back(job);
             }
         }
-        Ok(produced)
+        Ok(())
     }
 
     pub(super) fn turn(&mut self, shared: &Shared) -> Result<bool> {
         self.recycle();
-        let mut produced = self.reads.pending() != 0 && self.complete()?;
+        if self.reads.pending() != 0 {
+            self.complete()?;
+        }
         if shared.cancel_pending.load(Acquire) && shared.cancel_pending.swap(false, AcqRel) {
-            produced |= self.cancel_closed()?;
+            self.cancel_closed()?;
         }
         let waiting = self.jobs.len() + self.held.len();
         self.stats.max_queued = self.stats.max_queued.max(waiting);
-        let mut active = produced;
+        let mut active = self.notify != 0;
         for _ in 0..waiting.min(BATCH) {
             // Keep GET order when the ring or buffer pool is full. Consume
             // refusals from the same FIFO even when every buffer is blocked.
@@ -153,17 +156,16 @@ impl Worker {
                     Frame::Empty(wire::header(id, status, 0))
                 }
             };
-            deliver(
-                &self.replies,
-                Reply {
-                    peer: job.peer,
-                    frame,
-                },
-            )?;
-            produced = true;
+            self.publish(Reply {
+                peer: job.peer,
+                frame,
+            })?;
         }
-        if produced {
-            shared.write.notify();
+        // Signal only the writers that received work in this turn.
+        while self.notify != 0 {
+            let writer = self.notify.trailing_zeros() as usize;
+            self.notify &= self.notify - 1;
+            shared.write[writer].notify();
         }
         // A short or interrupted completion may also require resubmission.
         if self.reads.pending() != 0 {

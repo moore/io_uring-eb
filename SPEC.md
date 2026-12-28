@@ -72,9 +72,11 @@ Each well-formed GET refused at admission gets its own 13-byte negative
 acknowledgment (NAK), even when a single write contains several refusals.
 The server echoes the ID, sets status 2 and sends no body. A refusal
 consumes no GET or file read slot. It travels through the same query
-worker and writer as admitted work. Ready NAKs, hits and misses may
-share a write. A partial reply must finish before another frame can
-start. A full per-stream refusal queue pauses input on that stream.
+worker and the same connection's writer as admitted work. Ready NAKs,
+hits and misses on one connection may share a write. Independent sockets
+can share a submission. Each TCP stream has at most one outstanding send.
+A partial reply must finish before another frame can start on that
+stream. A full per-stream refusal queue pauses input on that stream.
 A separate global limit can pause reads until the writer picks up
 more refusals.
 
