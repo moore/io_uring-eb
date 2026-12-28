@@ -237,6 +237,11 @@ def report(phases, final, client):
     print(f'Client windows shrank {client["window_cuts"]:,} times and '
           f'grew {client["window_increases"]:,} times. '
           f'The smallest ended at {client["final_min_window"]} GETs.')
+    if client["nak_delays"] or client["timeout_delays"]:
+        print(f'At one slot, clients slowed after {client["nak_delays"]:,} NAKs and '
+              f'{client["timeout_delays"]:,} timeouts. Faster recovery followed '
+              f'{client["probe_recoveries"]:,} fast probes and '
+              f'{client["rtt_recoveries"]:,} low RTT estimates.')
     print(f'{ctrl["drains"]:,} drains, {ctrl["count_windows"]:,} windows of '
           f'10,000 GETs while busy, '
           f'{ctrl["clock_reads"]:,} policy clock reads.')

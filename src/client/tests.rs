@@ -90,7 +90,7 @@ impl Window {
             latency: 0,
             outcome,
         };
-        self.observe(id, &a, period, deadline);
+        self.observe(id, &a, period, deadline, false);
     }
 }
 
@@ -106,7 +106,7 @@ fn floor_pacing_slows_a_sender_even_when_the_nominal_period_has_elapsed() {
         outcome: Outcome::Rejected,
     };
     w.sent(1);
-    w.observe(1, &a, 10_000, 2 * MS);
+    w.observe(1, &a, 10_000, 2 * MS, false);
     assert!(w.earliest > MS + 500_000);
     assert_eq!(w.nak_delays, 1);
 }
@@ -199,6 +199,79 @@ fn back_off_below_one_slot_without_delaying_another_client() {
         now = w.earliest.max(now + 4 * MS);
     }
     assert!(w.earliest <= now);
+}
+
+#[test]
+fn a_fast_probe_accelerates_recovery_only_after_long_backoff() {
+    // Identical seeds give both senders the same jitter on each step.
+    let after_probe = |losses: u64, latency: u64| {
+        let mut w = Window::new(1, 1, 42);
+        let mut now = 0;
+        for id in 1..=losses {
+            w.sent(id);
+            w.feedback(id, Outcome::Timeout, now, MS, 2 * MS);
+            now = w.earliest;
+        }
+        let answer = Attempt {
+            conn: 0,
+            ordinal: 0,
+            start: now,
+            paced_ns: 0,
+            latency,
+            outcome: Outcome::Hit,
+        };
+        w.sent(losses + 1);
+        w.observe(losses + 1, &answer, MS, 2 * MS, false);
+        assert_eq!(
+            w.probe_recoveries,
+            u64::from(losses == 6 && latency < 125_000)
+        );
+        assert_eq!(w.rtt_recoveries, 0);
+        w.earliest - now
+    };
+    // Five timeouts imply a 64 ms interval. Six imply 128 ms.
+    assert_eq!(after_probe(5, 124_999), after_probe(5, 125_000));
+    assert!(after_probe(6, 124_999) < after_probe(6, 125_000));
+}
+
+#[test]
+fn only_a_fresh_low_mean_confirms_recovery() {
+    let mut rtt = Latency::default();
+    // A single quick reply can lower a high average during overload.
+    assert!(!rtt.answer(MS, 800_000, 2 * MS));
+    assert!(!rtt.answer(2 * MS, 20_000, 2 * MS));
+    assert_eq!(rtt.estimate(2 * MS, 0), 702_500);
+    // Restart after expiry. A small increase is fine while the mean stays low.
+    assert!(!rtt.answer(SEC, 100_000, 2 * MS));
+    assert!(rtt.answer(SEC + MS, 110_000, 2 * MS));
+    assert!(!rtt.answer(SEC + 2 * MS, 900_000, 2 * MS));
+    // At the exact threshold the sender stays conservative.
+    assert!(!rtt.answer(2 * SEC, 125_000, 2 * MS));
+    assert!(!rtt.answer(2 * SEC + MS, 125_000, 2 * MS));
+}
+
+#[test]
+fn low_rtt_accelerates_only_a_timely_answer_during_backoff() {
+    let after_answer = |low_rtt| {
+        let mut w = Window::new(1, 1, 42);
+        w.sent(1);
+        w.feedback(1, Outcome::Timeout, 0, 4 * MS, 2 * MS);
+        let a = Attempt {
+            start: w.earliest,
+            latency: 100_000,
+            paced_ns: 0,
+            outcome: Outcome::Miss,
+            ordinal: 1,
+            conn: 0,
+        };
+        w.sent(2);
+        w.observe(2, &a, 4 * MS, 2 * MS, low_rtt);
+        assert_eq!(w.rtt_recoveries, u64::from(low_rtt));
+        assert_eq!(w.probe_recoveries, 0);
+        assert_eq!(w.limit, 1);
+        w.earliest - a.start
+    };
+    assert!(after_answer(true) < after_answer(false));
 }
 
 #[test]

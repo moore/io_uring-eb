@@ -20,7 +20,8 @@ Each benchmark connection represents one independent virtual client.
 It responds to NAKs and timeouts by reducing its window. At one live
 GET it can still slow down by pacing its next send. The client checks
 the remaining pause plus expected round-trip time against its budget
-before sending. There are no automatic retries.
+before sending. A low average round-trip time lets the client speed
+up again. There are no automatic retries.
 
 [How a GET works](DESIGN.md) · [Reactor and slow-client tests](docs/network.md) ·
 [4,000 independent clients](docs/network.md#independent-clients) ·
@@ -104,7 +105,8 @@ TCP connection. The four generator threads share the work of servicing
 these sockets. At the peak each client gets 175 GETs/s. Check that
 `largest_write_gets` is 1 and `grouped_gets` is 0. Loopback simulates
 independent demand on one host. It cannot reproduce 4,000 physical
-machines or their network paths.
+machines or their network paths. See the
+[recovery measurements](docs/network.md#recovery-after-a-burst).
 
 A client with enough of its own demand can send several GETs in one
 write. `--batch-size` and `--max-live` both default to 16. Use

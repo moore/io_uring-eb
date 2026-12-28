@@ -8,6 +8,10 @@ fn estimate_lifetime(budget: u64) -> u64 {
     (4 * budget).max(100 * MS)
 }
 
+fn recovery_threshold(budget: u64) -> u64 {
+    budget / 16
+}
+
 pub(super) struct Window {
     ceiling: u64,
     pub(super) limit: u64,
@@ -24,6 +28,8 @@ pub(super) struct Window {
     random: u64,
     pub(super) nak_delays: u64,
     pub(super) timeout_delays: u64,
+    pub(super) probe_recoveries: u64,
+    pub(super) rtt_recoveries: u64,
 }
 
 impl Window {
@@ -44,6 +50,8 @@ impl Window {
             random: seed,
             nak_delays: 0,
             timeout_delays: 0,
+            probe_recoveries: 0,
+            rtt_recoveries: 0,
         }
     }
 
@@ -64,7 +72,7 @@ impl Window {
 
     // Once a sender reaches one slot it can still control the time of
     // its next send. Return true while backoff prevents window growth.
-    fn pace_one(&mut self, a: &Attempt, period: u64, deadline: u64) -> bool {
+    fn pace_one(&mut self, a: &Attempt, period: u64, deadline: u64, low_rtt: bool) -> bool {
         let outcome = a.outcome;
         // At the floor the actual cycle includes the wait for feedback.
         // Backing off from a shorter nominal period would have no effect
@@ -88,7 +96,20 @@ impl Window {
                 self.nak_delays += 1;
             }
             Outcome::Hit | Outcome::Miss if self.gap != 0 => {
-                self.gap -= self.gap.div_ceil(16);
+                // Long pauses leave few opportunities to learn that the
+                // server has recovered. A fast probe can undo one doubling.
+                let fast_probe = self.gap >= estimate_lifetime(deadline)
+                    && a.latency < recovery_threshold(deadline);
+                let divisor = if fast_probe {
+                    self.probe_recoveries += 1;
+                    2
+                } else if low_rtt {
+                    self.rtt_recoveries += 1;
+                    4
+                } else {
+                    16
+                };
+                self.gap -= self.gap.div_ceil(divisor);
                 if self.gap <= period {
                     self.gap = 0;
                     self.earliest = 0;
@@ -111,12 +132,19 @@ impl Window {
 
     // Called exactly once when an attempt gives back its slot. A reply first
     // observed past its deadline has the same effect as an explicit expiry.
-    pub(super) fn observe(&mut self, id: u64, a: &Attempt, period: u64, deadline: u64) {
+    pub(super) fn observe(
+        &mut self,
+        id: u64,
+        a: &Attempt,
+        period: u64,
+        deadline: u64,
+        low_rtt: bool,
+    ) {
         let outcome = a.outcome;
         if id <= self.ignore_through {
             return;
         }
-        if self.limit == 1 && self.pace_one(a, period, deadline) {
+        if self.limit == 1 && self.pace_one(a, period, deadline, low_rtt) {
             self.adjust(1);
             return;
         }
@@ -173,7 +201,7 @@ pub(super) struct Latency {
 impl Latency {
     // Only verified hits or misses provide a service-time observation.
     // Fast refusals would systematically bias this estimate down.
-    pub(super) fn answer(&mut self, now: u64, elapsed: u64, budget: u64) {
+    pub(super) fn answer(&mut self, now: u64, elapsed: u64, budget: u64) -> bool {
         let fresh = now < self.valid_until;
         self.mean = if fresh {
             (7 * self.mean + elapsed) / 8
@@ -183,6 +211,9 @@ impl Latency {
         // Retire stale samples so a high estimate cannot prevent the
         // next measurement indefinitely.
         self.valid_until = now + estimate_lifetime(budget);
+        // A falling RTT can still be high. Require a low mean backed by
+        // more than one observation before speeding up normal recovery.
+        fresh && self.mean < recovery_threshold(budget)
     }
 
     pub(super) fn estimate(&self, now: u64, earliest: u64) -> u64 {

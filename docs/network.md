@@ -60,6 +60,88 @@ and 14. The workload used 4,096 cached 4 KiB values and 5% misses.
 These short loopback tests share a host. They measure the cost of
 separate senders and sockets, with no physical network between them.
 
+### Recovery after a burst
+
+The [three-phase run](../README.md#measure-backpressure) keeps the
+same 4,000 sockets open as aggregate demand goes from 100k to 700k
+and back to 100k GETs/s. Each phase lasts three seconds. The clients
+keep their estimates and backoff across phases. The table reports
+median timely answers per second over five paired runs with alternating
+order, seeds 8800–8804.
+
+| Recovery rule | Initial 100k/s | Overload at 700k/s | Back to 100k/s | Final second |
+| --- | ---: | ---: | ---: | ---: |
+| Shorten the interval by 1/16 on every timely answer | 95,942 | 100,718 | 72,993 | 82,019 |
+| Also halve a long interval after a fast answer | 99,753 | 97,594 | 91,845 | 99,823 |
+
+A long interval here means at least 100 ms, the lifetime of the RTT
+estimate with this budget. The faster recovery requires a verified
+answer in under 125 µs. It raised throughput during recovery by 26%.
+During overload timely throughput was 3% lower and timeouts went from
+7.34% to 7.47% of sends. These short runs vary with host load.
+
+The distinction between local rejection reasons matters during
+recovery. With gradual recovery the client declined 26,975 offers/s
+after demand dropped. Just 49/s of those needed the RTT estimate
+to reach the budget. The rest had too much backoff remaining.
+
+### Does a falling RTT signal recovery?
+
+We repeated the same three-phase cycle four times per policy, rotating
+the order for seeds 8900–8903. The comparison kept the fast probe rule
+above. At one slot, each additional signal increased the reduction in
+the send interval from 1/16 to 1/4. The signal came from consecutive
+updates to the same client's smoothed RTT, measured from write to
+verified hit or miss. The first sample after expiry could not establish
+a trend. Only a timely answer could accelerate sending.
+
+| Additional signal | Timely/s at 700k | Timely NAKs | Timeouts | Timely/s back at 100k |
+| --- | ---: | ---: | ---: | ---: |
+| None | 102,151 | 9.18% | 7.05% | 91,545 |
+| Any decrease in the average | 88,766 | 22.08% | 8.14% | 86,072 |
+| Average falls at least 1/16 and latest RTT < 125 µs | 91,809 | 14.60% | 8.30% | 88,001 |
+| Two decreases in a row and latest RTT < 125 µs | 98,926 | 12.47% | 7.94% | 90,621 |
+
+Both percentages use sent GETs during overload as the denominator.
+The three signals cost timely answers during both overload and recovery
+in every paired run. A quick reply could pull the average down while
+the server was still refusing work. When clients sped up too early,
+they received more NAKs and had to slow down again.
+
+### Using the RTT estimate for recovery
+
+Next we tested whether the **average itself was low**. This comparison
+used five matched cycles in rotating order, seeds 9000–9004. Every
+client continued to back off on timeouts and NAKs and to use fast
+probes after long pauses. A fresh smoothed RTT below 125 µs allowed
+the client to shorten the interval by a quarter on a timely answer.
+The third rule also required the average to have just fallen.
+
+| Additional signal | Timely/s at 700k | Timeouts at 700k | First second back at 100k | Recovery average/s |
+| --- | ---: | ---: | ---: | ---: |
+| None | 95,996 | 8.01% | 77,480 | 91,201 |
+| Low average | 102,278 | 6.79% | 84,533 | 93,834 |
+| Low and falling average | 98,678 | 7.42% | 82,831 | 94,001 |
+
+We kept the [low average rule](../DESIGN.md#how-a-nak-or-timeout-changes-the-window).
+It improved the first second of recovery in all five pairs, by 9%
+when comparing medians. Over the full three seconds of recovery, it
+won three pairs. The two rules using a low average finished within
+0.2% of one another on that measure. Overload throughput varied
+across pairs, so the higher median here is not a reliable peak.
+
+With **1,024 clients** the same workload gave each client more frequent
+observations. Across three matched cycles, seeds 9100–9102, the low
+average rule raised median timely throughput in the first second
+after the burst from 35,212 to 50,008 GETs/s. Over the full three
+seconds it rose from 62,449 to 75,109 GETs/s. The cost was a 3.7%
+decrease during overload, from 131,322 to 126,455 GETs/s. Both the
+recovery gain and overload cost appeared in all three pairs.
+
+The low average rule is a recovery heuristic for this workload.
+On a network where the normal round trip already exceeds 1/16 of the
+budget, clients will usually recover at the gradual rate.
+
 ## Three-thread server
 
 These historical runs used the generator at `34b0faf` and an experimental

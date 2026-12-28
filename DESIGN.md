@@ -288,8 +288,24 @@ second, two normal intervals and two deadlines. Each client adds
 independent jitter of up to ±50% to spread out probes while respecting
 its own demand ceiling.
 
-A timely hit or miss shortens the interval by one sixteenth until
-normal pacing resumes.
+Only a timely hit or miss can speed up sending. The client chooses
+one of three steps, in order.
+
+1. **Fast probe after a long pause.** If the nominal interval reaches
+   the lifetime of an RTT estimate, a very fast answer halves the
+   interval. With a 2 ms budget, this takes an interval of at least
+   100 ms and an answer in under 125 µs, including pacing.
+2. **Low smoothed RTT.** If a new observation updates a still-fresh
+   average and the resulting average is below 1/16 of the budget
+   (125 µs by default), shorten the interval by a quarter. The average
+   measures write to reply, so changing the client's own pacing cannot
+   by itself produce this signal. A first sample after expiry only
+   initializes the average.
+3. **Other timely answers.** Shorten the interval by one sixteenth.
+
+Extra pacing ends once the interval falls to the normal send period.
+The [recovery tests](docs/network.md#recovery-after-a-burst) compare
+these signals with the direction of the RTT trend.
 
 A window adjustment records the last ID already sent on that stream.
 Older responses still resolve their requests but cannot repeatedly
@@ -335,9 +351,14 @@ phase duration times the virtual client count.
 
 The `client` row reports `nak_cuts` and `timeout_cuts` for window
 reductions and `nak_delays` and `timeout_delays` for pacing at one
-slot. `naks` includes late refusals. `sent_per_stream` is in connection order. Each client
+slot. `probe_recoveries` and `rtt_recoveries` count accelerated
+recovery after a fast probe or a low smoothed RTT. `naks` includes
+late refusals. `sent_per_stream` is in connection order. Each client
 independently generates the miss pattern, staggered by client index.
 The default is one miss every 20 GETs.
+
+See [4,000 independent clients](docs/network.md#independent-clients)
+for the results with the current policy.
 
 ## Window pacing experiment
 

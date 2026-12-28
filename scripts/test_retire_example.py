@@ -141,6 +141,7 @@ class ReportTests(unittest.TestCase):
         blocked = dict(phase, local_rejected=0, rtt_rejected=0, sent=0, hits=0, misses=0, rejected=0, timeouts=0,
                        late=0, late_naks=0, window_wait_pct=100, answer_p99_us=None)
         client = dict(naks=2, local_rejected=91, rtt_rejected=7, unanswered=0, window_cuts=1, window_increases=1,
+                      nak_delays=1, timeout_delays=0, probe_recoveries=0, rtt_recoveries=2,
                       final_min_window=9, verified_hits=10_000, verified_misses=1)
         summary = dict(
             stats=dict(admitted=10_001, received=10_003, rejected_full=2,
@@ -154,6 +155,7 @@ class ReportTests(unittest.TestCase):
             retire.report([phase, blocked], summary, client)
         self.assertIn("Local counts", output.getvalue())
         self.assertIn("7 of them", output.getvalue())
+        self.assertIn("2 low RTT estimates", output.getvalue())
         self.assertIn("42.25%", output.getvalue())
         self.assertIn("100.00%", output.getvalue())
         self.assertIn("99.98%", output.getvalue())

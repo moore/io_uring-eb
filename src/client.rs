@@ -544,7 +544,7 @@ impl<'a> Generator<'a> {
                 self.pending -= 1;
                 a.outcome = Outcome::Timeout;
                 peer.window
-                    .observe(id, a, self.schedule.period, self.deadline);
+                    .observe(id, a, self.schedule.period, self.deadline, false);
                 self.schedule.wake(a.conn);
             }
         }
@@ -582,14 +582,13 @@ impl<'a> Generator<'a> {
             self.verified_misses += u64::from(reply.status == Status::Miss);
             self.naks += u64::from(reply.status == Status::Rejected);
             let released = a.finish(now, self.deadline, reply.status)?;
-            if reply.status != Status::Rejected {
-                peer.latency.answer(now, now - a.start, self.deadline);
-            }
+            let low_rtt = reply.status != Status::Rejected
+                && peer.latency.answer(now, now - a.start, self.deadline);
             if released {
                 peer.outstanding -= 1;
                 self.pending -= 1;
                 peer.window
-                    .observe(id, a, self.schedule.period, self.deadline);
+                    .observe(id, a, self.schedule.period, self.deadline, low_rtt);
                 self.schedule.wake(conn);
             }
             peer.owed -= 1;
@@ -836,6 +835,8 @@ pub fn bench(mut cfg: Bench) -> Result<()> {
         "naks": generators.iter().map(|c| c.naks).sum::<u64>(),
         "nak_delays": windows.iter().map(|w| w.nak_delays).sum::<u64>(),
         "timeout_delays": windows.iter().map(|w| w.timeout_delays).sum::<u64>(),
+        "probe_recoveries": windows.iter().map(|w| w.probe_recoveries).sum::<u64>(),
+        "rtt_recoveries": windows.iter().map(|w| w.rtt_recoveries).sum::<u64>(),
         "nak_cuts": windows.iter().map(|w| w.nak_cuts).sum::<u64>(),
         "timeout_cuts": windows.iter().map(|w| w.timeout_cuts).sum::<u64>(),
         "window_cuts": windows.iter().map(|w| w.nak_cuts + w.timeout_cuts).sum::<u64>(),
