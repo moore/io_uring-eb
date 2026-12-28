@@ -197,6 +197,7 @@ def report(phases, final, client):
     ctrl, stats = final["admission"], final["stats"]
     if (not stats["admitted"] or sum(p["sent"] for p in phases) != stats["received"]
             or sum(p["local_rejected"] for p in phases) != client["local_rejected"]
+            or sum(p["rtt_rejected"] for p in phases) != client["rtt_rejected"]
             or stats["received"] != stats["admitted"] + stats["rejected_full"]
             or stats["rejected_full"] != stats["naks_sent"] or stats["naks_canceled"]
             or stats["naks_sent"] != client["naks"] or client["unanswered"]
@@ -211,7 +212,7 @@ def report(phases, final, client):
     for p in phases:
         good = p["hits"] + p["misses"]
         if (good + p["rejected"] + p["timeouts"] != p["sent"]
-                or not 0 <= p["local_rejected"] <= p["target"] - p["sent"]
+                or not 0 <= p["rtt_rejected"] <= p["local_rejected"] <= p["target"] - p["sent"]
                 or p["late"] + p["unanswered"] != p["timeouts"]
                 or p["late_naks"] > p["late"] or not 0 <= p["window_wait_pct"] <= 100):
             raise RuntimeError("client counters did not reconcile")
@@ -220,7 +221,8 @@ def report(phases, final, client):
         print(f'{p["target"]:8,d}  {p["local_rejected"]:8,d}  {p["sent"]:8,d}  {good:8,d}  {timely:>9}'
               f'  {p["rejected"]:9,d}  {p["timeouts"]:8,d}'
               f'  {p["window_wait_pct"]:10.2f}%  {p99:>12}')
-    print("Local counts requests declined before sending.")
+    print(f'Local counts requests declined before sending. The RTT estimate accounted for '
+          f'{client["rtt_rejected"]:,} of them.')
     print("NAKs are timely server refusals.")
     print("Window wait is the share of client time waiting for capacity or backoff.")
     print("Answer p99 includes pacing and late hits and misses.")

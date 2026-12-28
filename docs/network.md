@@ -13,6 +13,53 @@ execution and socket writes across three threads. Each has its own
 The [design](../DESIGN.md#bounded-resources) describes the handoffs
 and resource limits.
 
+## Independent clients
+
+**Pacing made the largest difference at a window of one GET.** With
+4,000 separate sockets at 700,000 GETs/s offered, each client could
+send at most 175 GETs/s. Every write started one GET. Each client
+controlled its own window, pacing and workload. There was no shared
+concurrency limit.
+
+The table shows median **timely hits and misses per second**. The
+percentage in parentheses is the share of sent GETs that timed out.
+The generator declines some offers before sending. Those offers use
+no live slot and are excluded from both numbers.
+
+| Offered GETs/s | Window only | Pace at one slot | Pace and estimate RTT |
+| ---: | ---: | ---: | ---: |
+| 100,000 | 98,158 (0.00%) | 98,329 (0.01%) | 95,591 (0.10%) |
+| 150,000 | 410 (96.69%) | 86,487 (3.59%) | 92,187 (2.65%) |
+| 700,000 | 1,709 (96.69%) | 105,721 (8.58%) | 102,191 (6.67%) |
+
+With a window alone, a client could send again after a timeout even
+while the server still owed it a reply. At 700k/s the median p99 of
+all verified answers reached 150 ms against a 2 ms deadline. Many
+NAKs also arrived late. Pacing spread out the next attempts and
+declined offers whose pause already consumed the budget.
+
+The last column adds the smoothed round trip to the remaining pause.
+At 700k/s the generator declined about 571k GETs/s locally and sent
+122k/s. The p99 for all verified answers was 2.53 ms including pacing
+and 1.64 ms from the write. Compared with pacing alone, fewer sends
+timed out, but timely throughput also fell by 3.3%. At 150k/s both
+measures improved.
+
+In a separate set of runs we added a margin equal to the smoothed
+absolute prediction error. At 700k/s this reduced timeouts from
+6.58% to 5.58% and timely throughput from 103,762 to 101,077 GETs/s.
+We kept the simpler estimate.
+
+Each cell uses three interleaved three-second runs, seeds 8700–8702,
+with a fresh server and clients for each run. Paced clients shortened
+their send interval by 1/16 on each timely answer. The temporary
+controls disabled the RTT term, then also disabled pacing. The
+three-thread server at `34b0faf` ran on CPUs 4, 6 and 2 with a ceiling
+of 128 admitted GETs. Four generator threads shared CPUs 8, 10, 12
+and 14. The workload used 4,096 cached 4 KiB values and 5% misses.
+These short loopback tests share a host. They measure the cost of
+separate senders and sockets, with no physical network between them.
+
 ## Three-thread server
 
 These historical runs used the generator at `34b0faf` and an experimental

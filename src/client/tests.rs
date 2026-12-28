@@ -202,6 +202,20 @@ fn back_off_below_one_slot_without_delaying_another_client() {
 }
 
 #[test]
+fn quote_current_pacing_and_only_fresh_network_samples() {
+    let mut estimate = Latency::default();
+    assert_eq!(estimate.estimate(MS, 4 * MS), 3 * MS);
+    estimate.answer(MS, 800_000, 2 * MS);
+    assert_eq!(estimate.estimate(2 * MS, 4 * MS), 2_800_000);
+    estimate.answer(3 * MS, 1_600_000, 2 * MS);
+    assert_eq!(estimate.estimate(3 * MS, 4 * MS), 1_900_000);
+    assert_eq!(estimate.estimate(5 * MS, 4 * MS), 900_000);
+    assert_eq!(estimate.estimate(SEC, 4 * MS), 0);
+    estimate.answer(SEC, 100_000, 2 * MS);
+    assert_eq!(estimate.estimate(SEC, 0), 100_000);
+}
+
+#[test]
 fn simultaneous_generators_never_overspend_the_shared_limit() {
     let limit = LiveLimit::new(7);
     let barrier = Barrier::new(8);
@@ -477,6 +491,7 @@ fn a_fragmented_nak_belongs_only_to_its_own_client() -> Result<()> {
     assert_eq!(c.attempts[0].outcome, Outcome::Rejected);
     assert_eq!(c.peers[0].window.nak_delays, 1);
     assert_eq!(c.peers[1].window.nak_delays, 0);
+    assert_eq!(c.peers[0].latency.estimate(c.now(), 0), 0);
     // With the first stream writable again, its own next GET is ID 3.
     // ID 2 is still outstanding and cannot be reassigned to stream one.
     step(&mut c)?;
@@ -675,6 +690,84 @@ fn nak_percentiles_include_late_feedback_without_counting_it_twice() {
     assert_eq!(counts.latency, [6_000]);
     assert_eq!(quantile(&counts.nak_latency, 500), Some(4.0));
     assert_eq!(quantile(&counts.nak_latency, 990), Some(2100.0));
+}
+
+#[test]
+#[ignore = "requires loopback TCP"]
+fn reject_an_impossible_submission_before_allocating_an_id_or_writing() -> Result<()> {
+    let cfg = tcp_config(&["--connections", "1", "--batch-size", "1"]);
+    let limit = LiveLimit::new(1);
+    let mut g = Generator::new(&cfg, 0, 1, &limit)?;
+    let (mut peer, mut rx) = socket_pair(&cfg)?;
+    // The remaining pacing time alone exceeds the budget.
+    peer.window.earliest = 2 * g.deadline;
+    g.peers.push(peer);
+    step(&mut g)?;
+    // A measured round trip can put an otherwise affordable pause over budget.
+    let now = g.now();
+    g.peers[0].latency.answer(now, 6 * SEC, g.deadline);
+    g.peers[0].window.earliest = now + 5 * SEC;
+    step(&mut g)?;
+    assert_eq!(
+        g.local_rejected.values().map(|v| v.rejected).sum::<usize>(),
+        2
+    );
+    assert_eq!(
+        g.local_rejected
+            .values()
+            .map(|v| v.rtt_rejected)
+            .sum::<usize>(),
+        1
+    );
+    assert!(g.deadlines.is_empty() && g.attempts.is_empty());
+    assert_eq!(g.peers[0].output.writes, 0);
+    assert_eq!(limit.peak_after_drain(), 0);
+    assert_eq!(g.naks, 0);
+    // A stale over-budget estimate cannot prevent future probes.
+    g.peers[0].latency.answer(now, 50 * SEC, g.deadline);
+    g.start -= Duration::from_secs(41);
+    step(&mut g)?;
+    assert_eq!(read_get(&mut rx)?.id, 1);
+    assert_eq!(g.attempts.len(), 1);
+    g.expire(g.now() + g.deadline);
+    assert_eq!(limit.peak_after_drain(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires loopback TCP"]
+fn a_late_answer_can_change_the_estimate_before_the_next_send() -> Result<()> {
+    let cfg = tcp_config(&["--connections", "1", "--max-live", "1"]);
+    let limit = LiveLimit::new(cfg.live_cap());
+    let mut g = Generator::new(&cfg, 0, 2, &limit)?;
+    let (peer, mut rx) = socket_pair(&cfg)?;
+    g.peers.push(peer);
+    step(&mut g)?;
+    assert_eq!(read_get(&mut rx)?.id, 1);
+    g.start -= Duration::from_nanos(g.deadline);
+    g.expire(g.now());
+    assert_eq!(g.peers[0].window.timeout_delays, 1);
+
+    // Fix the wakeup time for this test independently of the random jitter.
+    let now = g.now();
+    g.peers[0].window.earliest = now + SEC;
+    g.generate(now)?;
+    assert_eq!(g.schedule.offered(0), Some(now));
+    assert_eq!(g.pending, 0);
+
+    rx.write_all(&wire::header(1, Status::Miss, 0))?;
+    g.receive(0, &mut [0; HEADER])?;
+    assert_eq!(g.attempts[0].outcome, Outcome::Late(Status::Miss));
+    assert!(g.peers[0].estimate_ns(g.now()) >= g.deadline);
+    g.start -= Duration::from_secs(1);
+    step(&mut g)?;
+    assert_eq!(g.schedule.offered(0), None);
+    assert_eq!(g.local_rejected.values().next().unwrap().rtt_rejected, 1);
+    assert_eq!(g.peers[0].window.timeout_delays, 1);
+    assert_eq!(g.peers[0].output.writes, 1);
+    assert_eq!((g.pending, g.unanswered), (0, 0));
+    assert_eq!(limit.peak_after_drain(), 1);
+    Ok(())
 }
 
 #[test]

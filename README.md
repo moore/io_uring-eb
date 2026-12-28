@@ -19,10 +19,11 @@ with its ID. NAKs have their own capacity and skip lookup and file I/O.
 Each benchmark connection represents one independent virtual client.
 It responds to NAKs and timeouts by reducing its window. At one live
 GET it can still slow down by pacing its next send. The client checks
-the remaining pause against its budget
+the remaining pause plus expected round-trip time against its budget
 before sending. There are no automatic retries.
 
 [How a GET works](DESIGN.md) · [Reactor and slow-client tests](docs/network.md) ·
+[4,000 independent clients](docs/network.md#independent-clients) ·
 [Earlier window pacing results](DESIGN.md#window-pacing-experiment) ·
 [NAK experiment](DESIGN.md#nak-experiment) ·
 [Step through two GETs](docs/get-lifecycle.html) ·
@@ -120,6 +121,7 @@ target/release/uring-kv bench --connections 32 --rates 700000 \
 Compare `goodput` with `send_rate` and the requested `load`.
 `local_rejected` counts GETs that the generator predicted would miss
 the deadline. These use no wire ID and contribute nothing to `sent`.
+`rtt_rejected` is the subset that could afford the pause alone.
 `rejected` counts timely server NAKs. `timeouts` includes late and
 unanswered requests. `answer_p99_us` includes congestion pacing,
 while `wire_answer_p99_us` measures the write through the complete

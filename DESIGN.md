@@ -243,10 +243,20 @@ worker-wide benchmark modeled a different source of demand.
    Other sockets keep their own schedules. No unsent GETs accumulate.
    By default there is no shared concurrency cap. `--max-live-total`
    explicitly adds one for coordinated experiments.
-2. When the backoff would leave less than one whole microsecond of
-   budget, reject the submission locally without assigning an ID.
-3. If the pause fits, record the offer time and check again at wakeup.
-   Only the remaining budget goes on the wire.
+2. When a submission is possible, the generator asks for its expected
+   total delay. The estimate adds the remaining backoff to a smoothed
+   time from write to verified hit or miss, including late answers.
+   The first answer initializes the average. Each later sample gets
+   weight 1/8. A NAK contributes no RTT sample. After the longer of
+   100 ms or four budgets without a new answer, the estimate expires
+   and only known pacing counts until another measurement arrives.
+3. If the estimate reaches the remaining budget, the generator counts
+   a local rejection and advances that client's schedule. It does the
+   same if pacing would leave less than one whole microsecond. No ID,
+   lookup key, live slot or packet is needed. If the pause fits, the
+   scheduler retains the original offer time and checks again at wakeup.
+   It creates the GET only when it can write and sends the remaining
+   microseconds. The pause counts once against the caller's deadline.
 4. The generator reserves capacity and writes. A short write commits
    only the touched frames. A partial frame keeps its suffix and its
    original deadline. A would-block write that started no frame returns
@@ -255,6 +265,11 @@ worker-wide benchmark modeled a different source of demand.
    before an earlier write. A reply or expiry gives back the slot
    exactly once. A late reply is still verified by ID. There is no
    automatic retry.
+
+For example, with a 2 ms budget, a 1.7 ms pause plus a 400 µs
+estimated round trip costs 2.1 ms. The generator declines the GET
+locally. With a 1 ms pause and the same estimate, it can wait, recheck
+and send with about 1 ms remaining.
 
 ### How a NAK or timeout changes the window
 
@@ -281,6 +296,9 @@ Older responses still resolve their requests but cannot repeatedly
 reduce or regrow the window. A timeout followed by a late NAK counts
 as one timeout with a late refusal. It causes only one backoff.
 
+[Step through the pacing example](docs/get-lifecycle.html#pacing)
+to see when the generator assigns an ID and charges the pause.
+
 The [Python example](examples/retire.py) is a separate synchronous
 client. It sends one group at a time within a shared call deadline,
 shrinks its group on refusal and closes the stream on timeout.
@@ -296,6 +314,7 @@ window before a submission is possible is measured separately.
 | --- | --- |
 | `load`, `target` | Aggregate rate ceiling and corresponding count for the interval. |
 | `local_rejected` | GETs refused by the generator's budget check before sending. |
+| `rtt_rejected` | Subset of `local_rejected` where the pause left a positive wire budget too short for the estimated round trip. |
 | `sent`, `send_rate` | GETs started by a write and their rate per second. |
 | `hits`, `misses`, `goodput` | Verified timely answers and their combined rate per second. |
 | `rejected` | Timely server NAKs. |

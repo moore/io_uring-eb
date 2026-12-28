@@ -22,7 +22,7 @@ use crate::{
 
 mod adaptive;
 mod pacing;
-use adaptive::Window;
+use adaptive::{Latency, Window};
 use pacing::{FRAME, LiveLimit, MAX_BATCH, Output, Pacer, Schedule};
 
 #[derive(Args)]
@@ -178,6 +178,7 @@ struct Peer {
     send_mss: usize,
     input: Vec<u8>,
     window: Window,
+    latency: Latency,
     outstanding: u64,
     // Unlike the deadline window, this slot is only freed by an actual reply.
     owed: u64,
@@ -199,11 +200,18 @@ impl Peer {
                 first_write,
                 mix(cfg.seed.wrapping_add(index as u64)),
             ),
+            latency: Latency::default(),
             outstanding: 0,
             owed: 0,
             output: Output::default(),
             writable: true,
         })
+    }
+
+    // Quote the total delay from a hypothetical submission now. This is
+    // a read-only query. It neither reserves a slot nor starts a deadline.
+    fn estimate_ns(&self, now: u64) -> u64 {
+        self.latency.estimate(now, self.window.earliest)
     }
 
     // The initial send MSS is a sizing hint. TCP can still merge or split
@@ -237,6 +245,8 @@ struct Attempt {
 #[derive(Default)]
 struct Local {
     rejected: usize,
+    // Subset where the known pause alone still left enough budget.
+    rtt_rejected: usize,
 }
 
 #[derive(Default)]
@@ -312,7 +322,7 @@ impl Counts {
         let mut row = json!({
             "kind": kind, "phase": phase, "load": load, "start_ms": start_ms, "ms": duration_ms,
             "target": target(offset + duration_ms) - target(offset),
-            "local_rejected": self.local.rejected,
+            "local_rejected": self.local.rejected, "rtt_rejected": self.local.rtt_rejected,
             "paced_gets": self.paced_gets, "pacing_ns": self.paced_ns,
             "wire_answer_p99_us": quantile(&self.wire_answers,990),
             "sent": sent, "send_rate": sent as f64 * 1000.0 / duration_ms as f64,
@@ -400,10 +410,14 @@ impl<'a> Generator<'a> {
         self.start.elapsed().as_nanos() as u64
     }
 
-    fn reject_local(&mut self, conn: usize, now: u64, count: usize) {
+    fn reject_local(&mut self, conn: usize, now: u64, count: usize, remaining: u64) {
         let bin = now / (self.cfg.sample_ms * MS);
         let local = self.local_rejected.entry(bin).or_default();
         local.rejected += count;
+        let pause = self.peers[conn].window.earliest.saturating_sub(now);
+        if remaining.saturating_sub(pause) >= 1000 {
+            local.rtt_rejected += count;
+        }
         self.schedule.advance(conn, now, count);
     }
 
@@ -420,9 +434,10 @@ impl<'a> Generator<'a> {
             let offered = self.schedule.offered(conn);
             let waited = offered.map_or(0, |t| now - t);
             let remaining = self.deadline.saturating_sub(waited);
+            let estimate = p.estimate_ns(now);
             let pause = p.window.earliest.saturating_sub(now);
-            if remaining.saturating_sub(pause) < 1000 {
-                self.reject_local(conn, now, reserved);
+            if remaining.saturating_sub(pause) < 1000 || estimate >= remaining {
+                self.reject_local(conn, now, reserved, remaining);
                 return Ok(());
             }
             if pause > 0 {
@@ -442,9 +457,9 @@ impl<'a> Generator<'a> {
             }
             let paced_ns = offered.map_or(0, |t| sent_at - t);
             let left = self.deadline.saturating_sub(paced_ns);
-            if left < 1000 {
+            if left < 1000 || estimate >= left {
                 self.limit.release(reserved);
-                self.reject_local(conn, sent_at, reserved);
+                self.reject_local(conn, sent_at, reserved, left);
                 return Ok(());
             }
             let first = self.attempts.len();
@@ -567,6 +582,9 @@ impl<'a> Generator<'a> {
             self.verified_misses += u64::from(reply.status == Status::Miss);
             self.naks += u64::from(reply.status == Status::Rejected);
             let released = a.finish(now, self.deadline, reply.status)?;
+            if reply.status != Status::Rejected {
+                peer.latency.answer(now, now - a.start, self.deadline);
+            }
             if released {
                 peer.outstanding -= 1;
                 self.pending -= 1;
@@ -658,8 +676,10 @@ impl<'a> Generator<'a> {
                     .filter_map(|c| c.local_rejected.get(&(ms / cfg.sample_ms)))
                 {
                     sample.local.rejected += local.rejected;
+                    sample.local.rtt_rejected += local.rtt_rejected;
                 }
                 total.local.rejected += sample.local.rejected;
+                total.local.rtt_rejected += sample.local.rtt_rejected;
                 for iter in &mut streams {
                     while let Some(a) = iter.next_if(|a| a.start < (ms + cfg.sample_ms) * MS) {
                         sample.record(a);
@@ -801,6 +821,7 @@ pub fn bench(mut cfg: Bench) -> Result<()> {
         "virtual_clients": cfg.connections, "max_live_total": cfg.max_live_total,
         "target_gets_per_write": (0..cfg.rates.len()).map(|i| Pacer::width(&cfg, i)).collect::<Vec<_>>(),
         "local_rejected": generators.iter().flat_map(|c| c.local_rejected.values()).map(|v| v.rejected).sum::<usize>(),
+        "rtt_rejected": generators.iter().flat_map(|c| c.local_rejected.values()).map(|v| v.rtt_rejected).sum::<usize>(),
         "timing": "submission_to_reply", "deadline_us": cfg.deadline_us,
         "sent_per_stream": sent_per_stream,
         "min_send_mss": min_send_mss,

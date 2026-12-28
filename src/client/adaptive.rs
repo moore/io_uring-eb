@@ -1,8 +1,12 @@
 //! One congestion controller per virtual client. The generator thread
 //! merely multiplexes sockets and never combines their feedback.
-use super::{Attempt, Outcome, SEC};
+use super::{Attempt, MS, Outcome, SEC};
 
 const MIN_SAMPLE: u64 = 64;
+
+fn estimate_lifetime(budget: u64) -> u64 {
+    (4 * budget).max(100 * MS)
+}
 
 pub(super) struct Window {
     ceiling: u64,
@@ -155,5 +159,34 @@ impl Window {
             self.replies = 0;
             self.refusals = 0;
         }
+    }
+}
+
+/// The network sample starts at the write. Add the *current* remaining
+/// backoff when quoting a submission, so no pause enters the estimate twice.
+#[derive(Default)]
+pub(super) struct Latency {
+    mean: u64,
+    valid_until: u64,
+}
+
+impl Latency {
+    // Only verified hits or misses provide a service-time observation.
+    // Fast refusals would systematically bias this estimate down.
+    pub(super) fn answer(&mut self, now: u64, elapsed: u64, budget: u64) {
+        let fresh = now < self.valid_until;
+        self.mean = if fresh {
+            (7 * self.mean + elapsed) / 8
+        } else {
+            elapsed
+        };
+        // Retire stale samples so a high estimate cannot prevent the
+        // next measurement indefinitely.
+        self.valid_until = now + estimate_lifetime(budget);
+    }
+
+    pub(super) fn estimate(&self, now: u64, earliest: u64) -> u64 {
+        let rtt = if now < self.valid_until { self.mean } else { 0 };
+        earliest.saturating_sub(now) + rtt
     }
 }

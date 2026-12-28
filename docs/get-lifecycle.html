@@ -337,7 +337,7 @@ footer .pairs{margin:10px 0;gap:5px 18px}
       <li data-label="Generate one GET">
         <span class="kicker">Client</span>
         <h3>GET 20 starts with its full budget</h3>
-        <p>This client has no backoff left. The generator builds one new GET. There is no backlog to replay.</p>
+        <p>This client has no backoff left. Its expected round trip fits the budget, so the generator builds one new GET. There is no backlog to replay.</p>
         <data value="hit retired">GET 12 · Verified hit · 0 B</data>
         <data value="live">GET 20 · Live · 0 B</data>
       </li>
@@ -347,6 +347,42 @@ footer .pairs{margin:10px 0;gap:5px 18px}
         <p>The complete miss for GET 20 arrives on time. It releases its slot and counts toward recovery of the send window.</p>
         <data value="hit retired">GET 12 · Verified hit · 0 B</data>
         <data value="miss retired">GET 20 · Verified miss · 0 B</data>
+      </li>
+    </ol>
+  </details>
+  <details id="pacing" data-start="0">
+    <summary>One slot and a 2 ms budget</summary>
+    <p>Each client checks its own remaining backoff plus the expected round trip. The generator shares no demand across sockets.</p>
+    <ol>
+      <li data-label="Back off at one">
+        <span class="kicker">Client · Backoff</span>
+        <h3>One slot still allows a slower rate</h3>
+        <p>A previous GET timed out with the window at one. The client lengthens its send interval. A NAK would also slow the next send. No ID is assigned to the next offer yet.</p>
+        <data value="future">Next offer · Not generated · 0 B</data>
+      </li>
+      <li data-label="Decline locally">
+        <span class="kicker">Client · Estimate</span>
+        <h3>1.7 ms + 0.4 ms exceeds 2 ms</h3>
+        <p>The pause and estimated round trip total 2.1 ms. The generator records a local rejection. No bytes reach the server and no NAK is due.</p>
+        <data value="local">Offer · Declined locally · 0 B</data>
+      </li>
+      <li data-label="Check a new offer">
+        <span class="kicker">Client · Estimate</span>
+        <h3>A fresh offer fits</h3>
+        <p>Now 1 ms of the pause remains. Adding the same 0.4 ms estimate gives 1.4 ms. The client records the offer time and schedules a wakeup.</p>
+        <data value="pacing">New offer · Pacing · 0 B</data>
+      </li>
+      <li data-label="Send with the remainder">
+        <span class="kicker">Client · TCP</span>
+        <h3>GET 12 has about 1 ms left</h3>
+        <p>At wakeup the generator checks the remaining budget again. The estimate still fits. It assigns an ID and writes one GET with the reduced budget.</p>
+        <data value="live">GET 12 · Live · 0 B</data>
+      </li>
+      <li data-label="Verify the reply">
+        <span class="kicker">Client · Answer</span>
+        <h3>1.4 ms from offer to answer</h3>
+        <p>The miss arrives after 0.4 ms on the wire. The client counts the full 1.4 ms toward its deadline and uses only the 0.4 ms round trip to update the estimator.</p>
+        <data value="miss retired">GET 12 · Verified miss · Retired · 0 B</data>
       </li>
     </ol>
   </details>
@@ -509,6 +545,7 @@ const states = {
 };
 const client = {
   none:"—", reserved:"Reserved", future:"Not generated", live:"Live",
+  local:"Declined locally", pacing:"Pacing",
   timed:"Timed out", late:"Late reply",
   lost:"Disconnected", refused:"Rejected",
   hit:"Verified hit", miss:"Verified miss"

@@ -54,7 +54,7 @@ for repeated keys. A timed-out request can still produce a late reply.
 
 A request carries a remaining duration in microseconds. The benchmark
 reserves send capacity before generating a GET. It checks the client's
-expected pacing delay before sending. A local
+expected pacing delay plus round-trip time before sending. A local
 rejection creates no wire ID. If a GET waits for a backoff interval,
 the sender deducts that time from its budget before writing. The
 Python example also shares a deadline across multiple writes.
