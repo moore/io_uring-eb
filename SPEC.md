@@ -53,10 +53,11 @@ for repeated keys. A timed-out request can still produce a late reply.
 ## Timing and failure
 
 A request carries a remaining duration in microseconds. The benchmark
-reserves send capacity before generating a GET, sends the full budget
-and times the write through receipt of the complete reply. Applications
-may use a shared deadline and send a reduced budget, as the Python
-example does across multiple writes.
+reserves send capacity before generating a GET. It checks the client's
+expected pacing delay before sending. A local
+rejection creates no wire ID. If a GET waits for a backoff interval,
+the sender deducts that time from its budget before writing. The
+Python example also shares a deadline across multiple writes.
 
 An incomplete frame holds no admission slot. As soon as a GET is
 complete, the server checks its budget, global and per-stream capacity
@@ -78,9 +79,10 @@ A separate global limit can pause reads until the writer picks up
 more refusals.
 
 A NAK confirms the server did no lookup. A sender with a positive
-budget can treat it as a signal to reduce concurrency on that stream.
-Sending a zero budget also produces a NAK, regardless of load. The
-server makes no promise that a reply will arrive before the deadline.
+budget can reduce concurrency on that stream or delay the next send
+when only one request is outstanding. Sending a zero budget also
+produces a NAK, regardless of load. The server makes no promise that a
+reply will arrive before the deadline.
 A timeout or disconnect leaves any unanswered outcome unknown. Only
 status 1 confirms a miss.
 

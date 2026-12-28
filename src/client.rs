@@ -1,6 +1,8 @@
 //! A rate-capped, window-limited generator. Each GET belongs to the time
 //! bin of the write that started it, even if it finishes in another phase.
 use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap},
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
     sync::{Barrier, OnceLock},
@@ -114,7 +116,7 @@ pub struct Bench {
     phase_ms: u64,
     #[arg(long, default_value_t = 100)]
     sample_ms: u64,
-    /// Deadline from first write to complete reply, in microseconds.
+    /// Total submission budget in microseconds, including congestion pacing.
     #[arg(long, default_value_t = 2000)]
     deadline_us: u64,
     /// Every Nth GET per client misses, staggered by client. Zero disables misses.
@@ -186,12 +188,17 @@ struct Peer {
 impl Peer {
     fn new(stream: TcpStream, cfg: &Bench, index: usize) -> Result<Self> {
         let send_mss = socket2::SockRef::from(&stream).tcp_mss()? as usize;
+        let first_write = Pacer::width(cfg, 0).min((send_mss / FRAME).max(1));
         Ok(Self {
             index,
             stream,
             send_mss,
             input: Vec::new(),
-            window: Window::new(cfg.max_live),
+            window: Window::new(
+                cfg.max_live,
+                first_write,
+                mix(cfg.seed.wrapping_add(index as u64)),
+            ),
             outstanding: 0,
             owed: 0,
             output: Output::default(),
@@ -220,6 +227,7 @@ enum Outcome {
 
 struct Attempt {
     start: u64,
+    paced_ns: u64,
     latency: u64,
     conn: usize,
     ordinal: u32,
@@ -227,7 +235,16 @@ struct Attempt {
 }
 
 #[derive(Default)]
+struct Local {
+    rejected: usize,
+}
+
+#[derive(Default)]
 struct Counts {
+    local: Local,
+    paced_gets: u64,
+    paced_ns: u64,
+    wire_answers: Vec<u64>,
     hits: u64,
     misses: u64,
     rejected: u64,
@@ -245,6 +262,14 @@ fn quantile(sorted: &[u64], thousandths: usize) -> Option<f64> {
 
 impl Counts {
     fn record(&mut self, a: &Attempt) {
+        self.paced_gets += u64::from(a.paced_ns != 0);
+        self.paced_ns += a.paced_ns;
+        if matches!(
+            a.outcome,
+            Outcome::Hit | Outcome::Miss | Outcome::Late(Status::Hit | Status::Miss)
+        ) {
+            self.wire_answers.push(a.latency - a.paced_ns);
+        }
         match a.outcome {
             Outcome::Timeout => self.unanswered += 1,
             Outcome::Late(Status::Rejected) => {
@@ -275,6 +300,7 @@ impl Counts {
             ("sample", cfg.sample_ms)
         };
         self.latency.sort_unstable();
+        self.wire_answers.sort_unstable();
         self.nak_latency.sort_unstable();
         let good = self.hits + self.misses;
         let late = self.late_answers.len() as u64 + self.late_naks;
@@ -286,6 +312,9 @@ impl Counts {
         let mut row = json!({
             "kind": kind, "phase": phase, "load": load, "start_ms": start_ms, "ms": duration_ms,
             "target": target(offset + duration_ms) - target(offset),
+            "local_rejected": self.local.rejected,
+            "paced_gets": self.paced_gets, "pacing_ns": self.paced_ns,
+            "wire_answer_p99_us": quantile(&self.wire_answers,990),
             "sent": sent, "send_rate": sent as f64 * 1000.0 / duration_ms as f64,
             "hits": self.hits, "misses": self.misses, "rejected": self.rejected,
             "timeouts": timeouts, "late": late, "late_naks": self.late_naks,
@@ -314,18 +343,21 @@ impl Counts {
 }
 
 // Timed-out IDs stay available for validation of late replies, but no longer
-// consume a concurrency slot.
+// consume a concurrency slot. Paced writes can expire before earlier sends.
+// Each deadline heap entry covers a single write and all its touched GETs.
 struct Generator<'a> {
     cfg: &'a Bench,
     shard: usize,
     peers: Vec<Peer>,
     reactor: Reactor,
     attempts: Vec<Attempt>,
-    first_live: usize,
+    deadlines: BinaryHeap<Reverse<(u64, usize, usize)>>,
+    local_rejected: BTreeMap<u64, Local>,
     limit: &'a LiveLimit,
     window_wait_ns: Vec<u64>,
     partial: usize,
     schedule: Schedule,
+    naks: u64,
     pending: usize,
     unanswered: usize,
     peak_unanswered: usize,
@@ -345,11 +377,13 @@ impl<'a> Generator<'a> {
             peers: Vec::new(),
             reactor: Reactor::new()?,
             attempts: Vec::with_capacity(capacity),
-            first_live: 0,
+            deadlines: BinaryHeap::new(),
+            local_rejected: BTreeMap::new(),
             limit,
             window_wait_ns: Vec::with_capacity(cfg.rates.len()),
             partial: 0,
             schedule: Schedule::new(cfg, 0, shard),
+            naks: 0,
             pending: 0,
             unanswered: 0,
             peak_unanswered: 0,
@@ -366,6 +400,13 @@ impl<'a> Generator<'a> {
         self.start.elapsed().as_nanos() as u64
     }
 
+    fn reject_local(&mut self, conn: usize, now: u64, count: usize) {
+        let bin = now / (self.cfg.sample_ms * MS);
+        let local = self.local_rejected.entry(bin).or_default();
+        local.rejected += count;
+        self.schedule.advance(conn, now, count);
+    }
+
     // A due client can use only its own stream. Park a blocked client
     // until the relevant event, then consider the next independent sender.
     fn generate(&mut self, now: u64) -> Result<()> {
@@ -376,14 +417,34 @@ impl<'a> Generator<'a> {
                 self.schedule.park(conn, now);
                 continue;
             }
+            let offered = self.schedule.offered(conn);
+            let waited = offered.map_or(0, |t| now - t);
+            let remaining = self.deadline.saturating_sub(waited);
+            let pause = p.window.earliest.saturating_sub(now);
+            if remaining.saturating_sub(pause) < 1000 {
+                self.reject_local(conn, now, reserved);
+                return Ok(());
+            }
+            if pause > 0 {
+                self.schedule.defer(conn, now, p.window.earliest);
+                continue;
+            }
             if !self.limit.reserve(reserved) {
                 self.schedule.blocked(conn, now);
                 break;
             }
+            // Charge a deferred submission for the time already spent pacing.
             // A short write starts only the touched IDs.
             let sent_at = self.start.elapsed().as_nanos() as u64;
             if sent_at >= self.schedule.end {
                 self.limit.release(reserved);
+                return Ok(());
+            }
+            let paced_ns = offered.map_or(0, |t| sent_at - t);
+            let left = self.deadline.saturating_sub(paced_ns);
+            if left < 1000 {
+                self.limit.release(reserved);
+                self.reject_local(conn, sent_at, reserved);
                 return Ok(());
             }
             let first = self.attempts.len();
@@ -393,7 +454,7 @@ impl<'a> Generator<'a> {
             let data = &mut frames[..reserved];
             for (i, out) in data.iter_mut().enumerate() {
                 let id = id_for(first + i);
-                *out = wire::query(id, self.cfg.deadline_us, self.cfg.key(p.index, base + i));
+                *out = wire::query(id, left / 1000, self.cfg.key(p.index, base + i));
             }
             let result = p.output.send(&mut p.stream, data.as_flattened());
             self.limit
@@ -410,10 +471,16 @@ impl<'a> Generator<'a> {
                 self.partial += 1;
             }
             self.schedule.advance(conn, sent_at, started);
+            self.deadlines.push(Reverse((
+                sent_at + self.deadline - paced_ns,
+                first,
+                first + started,
+            )));
             p.window.sent(id_for(first + started - 1));
             self.attempts.extend((0..started).map(|i| Attempt {
                 ordinal: (base + i) as u32,
                 start: sent_at,
+                paced_ns,
                 conn,
                 latency: 0,
                 outcome: Outcome::Pending,
@@ -446,17 +513,25 @@ impl<'a> Generator<'a> {
 
     fn expire(&mut self, now: u64) {
         let before = self.pending;
-        while let Some(a) = self.attempts.get_mut(self.first_live) {
-            if a.outcome == Outcome::Pending {
-                if now - a.start < self.deadline {
-                    break;
+        while let Some(&Reverse((expires, first, end))) = self.deadlines.peek() {
+            if expires > now {
+                break;
+            }
+            self.deadlines.pop();
+            for index in first..end {
+                let a = &mut self.attempts[index];
+                if a.outcome != Outcome::Pending {
+                    continue;
                 }
-                self.peers[a.conn].outstanding -= 1;
+                let id = (index * self.cfg.generators + self.shard + 1) as u64;
+                let peer = &mut self.peers[a.conn];
+                peer.outstanding -= 1;
                 self.pending -= 1;
                 a.outcome = Outcome::Timeout;
+                peer.window
+                    .observe(id, a, self.schedule.period, self.deadline);
                 self.schedule.wake(a.conn);
             }
-            self.first_live += 1;
         }
         self.limit.release(before - self.pending);
     }
@@ -490,15 +565,14 @@ impl<'a> Generator<'a> {
                 .with_context(|| format!("incorrect reply for request {id}"))?;
             self.verified_hits += u64::from(reply.status == Status::Hit);
             self.verified_misses += u64::from(reply.status == Status::Miss);
-            if a.finish(now, self.deadline, reply.status)? {
+            self.naks += u64::from(reply.status == Status::Rejected);
+            let released = a.finish(now, self.deadline, reply.status)?;
+            if released {
                 peer.outstanding -= 1;
                 self.pending -= 1;
+                peer.window
+                    .observe(id, a, self.schedule.period, self.deadline);
                 self.schedule.wake(conn);
-            }
-            if reply.status == Status::Rejected {
-                peer.window.nak(id);
-            } else if matches!(a.outcome, Outcome::Hit | Outcome::Miss) {
-                peer.window.success(id);
             }
             peer.owed -= 1;
             self.unanswered -= 1;
@@ -579,6 +653,13 @@ impl<'a> Generator<'a> {
             for i in 0..bins {
                 let ms = start + i * cfg.sample_ms;
                 let mut sample = Counts::default();
+                for local in generators
+                    .iter()
+                    .filter_map(|c| c.local_rejected.get(&(ms / cfg.sample_ms)))
+                {
+                    sample.local.rejected += local.rejected;
+                }
+                total.local.rejected += sample.local.rejected;
                 for iter in &mut streams {
                     while let Some(a) = iter.next_if(|a| a.start < (ms + cfg.sample_ms) * MS) {
                         sample.record(a);
@@ -602,7 +683,7 @@ impl Attempt {
             was_live || self.outcome == Outcome::Timeout,
             "duplicate or unsent ID"
         );
-        self.latency = now - self.start;
+        self.latency = now - self.start + self.paced_ns;
         self.outcome = if !was_live || self.latency >= deadline {
             Outcome::Late(status)
         } else {
@@ -719,6 +800,8 @@ pub fn bench(mut cfg: Bench) -> Result<()> {
         "peak_live_total": limit.peak_after_drain(),
         "virtual_clients": cfg.connections, "max_live_total": cfg.max_live_total,
         "target_gets_per_write": (0..cfg.rates.len()).map(|i| Pacer::width(&cfg, i)).collect::<Vec<_>>(),
+        "local_rejected": generators.iter().flat_map(|c| c.local_rejected.values()).map(|v| v.rejected).sum::<usize>(),
+        "timing": "submission_to_reply", "deadline_us": cfg.deadline_us,
         "sent_per_stream": sent_per_stream,
         "min_send_mss": min_send_mss,
         "max_send_mss": max_send_mss,
@@ -729,8 +812,12 @@ pub fn bench(mut cfg: Bench) -> Result<()> {
         "partial_writes": outputs.iter().map(|o| o.partial).sum::<usize>(),
         "blocked_writes": outputs.iter().map(|o| o.blocked).sum::<usize>(),
         "peak_live_per_stream": generators.iter().map(|c| c.peak_live_per_stream).max(),
-        "naks": windows.iter().map(|w| w.naks).sum::<u64>(),
-        "window_cuts": windows.iter().map(|w| w.cuts).sum::<u64>(),
+        "naks": generators.iter().map(|c| c.naks).sum::<u64>(),
+        "nak_delays": windows.iter().map(|w| w.nak_delays).sum::<u64>(),
+        "timeout_delays": windows.iter().map(|w| w.timeout_delays).sum::<u64>(),
+        "nak_cuts": windows.iter().map(|w| w.nak_cuts).sum::<u64>(),
+        "timeout_cuts": windows.iter().map(|w| w.timeout_cuts).sum::<u64>(),
+        "window_cuts": windows.iter().map(|w| w.nak_cuts + w.timeout_cuts).sum::<u64>(),
         "window_increases": windows.iter().map(|w| w.increases).sum::<u64>(),
         "final_min_window": windows.iter().map(|w| w.limit).min(),
         "verified_hits": generators.iter().map(|c| c.verified_hits).sum::<u64>(),

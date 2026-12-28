@@ -26,6 +26,7 @@ pub(super) struct Pacer {
     blocked: Option<u64>,
     waited: u64,
     parked: bool,
+    offered: Option<u64>,
 }
 
 impl Pacer {
@@ -59,6 +60,7 @@ impl Pacer {
             blocked: None,
             waited: 0,
             parked: false,
+            offered: None,
         }
     }
 
@@ -77,6 +79,7 @@ impl Pacer {
     pub(super) fn advance(&mut self, now: u64, started: usize) {
         debug_assert!(started > 0 && started <= self.due(now));
         self.remaining -= started;
+        self.offered = None;
         let at = (now - self.begin) * self.rate;
         let cost = started as u64 * self.step;
         // Keep cadence through small scheduling delays, but never accumulate
@@ -100,6 +103,7 @@ impl Pacer {
 /// write readiness without forcing a scan of every connection on each tick.
 pub(super) struct Schedule {
     pub(super) end: u64,
+    pub(super) period: u64,
     pacers: Vec<Pacer>,
     next: BinaryHeap<Reverse<(u64, usize)>>,
 }
@@ -118,6 +122,7 @@ impl Schedule {
             .collect();
         Self {
             end: pacers[0].end,
+            period: pacers[0].step.div_ceil(pacers[0].rate),
             pacers,
             next,
         }
@@ -136,6 +141,18 @@ impl Schedule {
         p.parked = true;
         let Reverse((_, scheduled)) = self.next.pop().unwrap();
         debug_assert_eq!(scheduled, conn);
+    }
+
+    pub(super) fn offered(&self, conn: usize) -> Option<u64> {
+        self.pacers[conn].offered
+    }
+
+    pub(super) fn defer(&mut self, conn: usize, now: u64, time: u64) {
+        let p = &mut self.pacers[conn];
+        p.blocked(now);
+        p.offered.get_or_insert(now);
+        p.next = (time.min(p.end) - p.begin) * p.rate;
+        *self.next.peek_mut().unwrap() = Reverse((p.next, conn));
     }
 
     pub(super) fn wake(&mut self, conn: usize) {

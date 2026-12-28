@@ -54,6 +54,7 @@ fn late_reply_never_releases_a_second_slot_or_becomes_goodput() -> Result<()> {
         let mut a = Attempt {
             ordinal: 0,
             start: 100,
+            paced_ns: 0,
             latency: 0,
             conn: 0,
             outcome: state,
@@ -79,47 +80,125 @@ fn nearest_rank_percentiles() {
     assert_eq!(quantile(&[], 500), None);
 }
 
+impl Window {
+    fn feedback(&mut self, id: u64, outcome: Outcome, start: u64, period: u64, deadline: u64) {
+        let a = Attempt {
+            conn: 0,
+            ordinal: 0,
+            start,
+            paced_ns: 0,
+            latency: 0,
+            outcome,
+        };
+        self.observe(id, &a, period, deadline);
+    }
+}
+
 #[test]
-fn a_nak_only_cuts_once_for_everything_already_in_flight() {
-    let mut w = Window::new(16);
-    w.sent(42);
-    w.nak(31);
-    let after = w.limit;
-    assert_eq!(after, 12);
-    // The last response in this burst can be for an older GET. Even if
-    // more GETs have started, old replies neither cut nor earn recovery.
-    w.sent(60);
-    w.nak(42);
-    w.nak(22);
-    for id in 1..22 {
-        w.success(id);
+fn floor_pacing_slows_a_sender_even_when_the_nominal_period_has_elapsed() {
+    let mut w = Window::new(1, 1, 42);
+    let a = Attempt {
+        conn: 0,
+        ordinal: 0,
+        start: MS,
+        paced_ns: 300_000,
+        latency: 800_000,
+        outcome: Outcome::Rejected,
+    };
+    w.sent(1);
+    w.observe(1, &a, 10_000, 2 * MS);
+    assert!(w.earliest > MS + 500_000);
+    assert_eq!(w.nak_delays, 1);
+}
+
+#[test]
+fn only_new_feedback_can_change_the_clients_window() {
+    let mut w = Window::new(16, 16, 11);
+    w.sent(70);
+    for id in 1..=64 {
+        w.feedback(
+            id,
+            if id <= 4 {
+                Outcome::Rejected
+            } else {
+                Outcome::Hit
+            },
+            0,
+            MS,
+            2 * MS,
+        );
     }
-    assert_eq!(w.limit, after);
-    assert_eq!((w.naks, w.cuts, w.increases), (3, 1, 0));
-    w.nak(43);
-    assert!(w.limit < after);
-    assert_eq!(w.cuts, 2);
-    // Repeated pressure still permits one probe. Sustained useful replies
-    // can restore the original cap but never exceed it.
-    for id in 61..=100 {
+    assert_eq!((w.limit, w.nak_cuts), (12, 1));
+
+    // Replies to the old window can arrive out of order or time out.
+    w.sent(82);
+    for id in (65..=70).rev() {
+        w.feedback(id, Outcome::Timeout, 0, MS, 2 * MS);
+    }
+    assert_eq!((w.limit, w.timeout_cuts), (12, 0));
+    for id in 71..=82 {
+        w.feedback(id, Outcome::Timeout, 0, MS, 2 * MS);
+    }
+    assert_eq!((w.limit, w.timeout_cuts), (6, 1));
+    w.sent(83);
+    w.feedback(83, Outcome::Late(Status::Rejected), 0, MS, 2 * MS);
+    assert_eq!((w.limit, w.timeout_cuts, w.nak_cuts), (3, 2, 1));
+
+    // A few refusals keep the window steady. Four clean samples grow it.
+    for id in 84..148 {
         w.sent(id);
-        w.nak(id);
+        w.feedback(
+            id,
+            if id < 87 {
+                Outcome::Rejected
+            } else {
+                Outcome::Miss
+            },
+            0,
+            MS,
+            2 * MS,
+        );
     }
-    assert_eq!(w.limit, 1);
-    for id in 101..=115 {
+    assert_eq!(w.limit, 3);
+    for id in 148..404 {
         w.sent(id);
-        w.success(id);
+        w.feedback(id, Outcome::Hit, 0, MS, 2 * MS);
     }
-    assert_eq!(w.limit, 1);
-    w.sent(116);
-    w.success(116);
-    assert_eq!(w.limit, 2);
-    for id in 117..=400 {
+    assert_eq!((w.limit, w.increases), (4, 1));
+    for id in 404..4000 {
         w.sent(id);
-        w.success(id);
+        w.feedback(id, Outcome::Hit, 0, MS, 2 * MS);
     }
-    assert_eq!(w.increases, 15);
     assert_eq!(w.limit, 16);
+}
+
+#[test]
+fn back_off_below_one_slot_without_delaying_another_client() {
+    let mut w = Window::new(16, 1, 7);
+    let other = Window::new(16, 1, 8);
+    let mut now = 0;
+    for (i, signal) in [Outcome::Rejected, Outcome::Timeout]
+        .into_iter()
+        .enumerate()
+    {
+        let id = i as u64 + 1;
+        w.sent(id);
+        w.feedback(id, signal, now, 4 * MS, 2 * MS);
+        assert!(w.earliest > now + 4 * MS);
+        assert_eq!(w.limit, 1);
+        assert_eq!(other.earliest, 0);
+        let first = w.earliest;
+        w.feedback(id, Outcome::Late(Status::Rejected), now, 4 * MS, 2 * MS);
+        assert_eq!(w.earliest, first);
+        now = first;
+    }
+    assert_eq!((w.nak_delays, w.timeout_delays), (1, 1));
+    for id in 3..80 {
+        w.sent(id);
+        w.feedback(id, Outcome::Hit, now, 4 * MS, 2 * MS);
+        now = w.earliest.max(now + 4 * MS);
+    }
+    assert!(w.earliest <= now);
 }
 
 #[test]
@@ -392,12 +471,12 @@ fn a_fragmented_nak_belongs_only_to_its_own_client() -> Result<()> {
     assert_eq!(read_get(&mut other)?.id, 2);
     rx.write_all(&wire::header(1, Status::Rejected, 0))?;
     for _ in 0..HEADER {
-        assert_eq!(c.peers[0].window.naks, 0);
+        assert_eq!(c.peers[0].window.nak_delays, 0);
         c.receive(0, &mut [0; 1])?;
     }
     assert_eq!(c.attempts[0].outcome, Outcome::Rejected);
-    assert_eq!(c.peers[0].window.naks, 1);
-    assert_eq!(c.peers[1].window.naks, 0);
+    assert_eq!(c.peers[0].window.nak_delays, 1);
+    assert_eq!(c.peers[1].window.nak_delays, 0);
     // With the first stream writable again, its own next GET is ID 3.
     // ID 2 is still outstanding and cannot be reassigned to stream one.
     step(&mut c)?;
@@ -434,7 +513,14 @@ fn a_late_nak_after_timeout_cannot_release_a_new_slot() -> Result<()> {
     rx.write_all(&wire::header(1, Status::Rejected, 0))?;
     c.receive(0, &mut [0; HEADER])?;
     assert_eq!(c.attempts[0].outcome, Outcome::Late(Status::Rejected));
-    assert_eq!(c.peers[0].window.naks, 1);
+    assert_eq!(
+        (
+            c.naks,
+            c.peers[0].window.timeout_delays,
+            c.peers[0].window.nak_delays
+        ),
+        (1, 1, 0)
+    );
     assert!(limit.full());
     other.write_all(&wire::header(2, Status::Miss, 0))?;
     c.receive(1, &mut [0; HEADER])?;
@@ -554,7 +640,9 @@ fn sizing_a_write_respects_the_tcp_payload_hint_and_nak_window() -> Result<()> {
     assert_eq!(peer.width(64), 55);
     assert_eq!(peer.width(16), 16);
     peer.window.sent(64);
-    peer.window.nak(1);
+    for id in 1..=64 {
+        peer.window.feedback(id, Outcome::Rejected, 0, MS, 2 * MS);
+    }
     assert_eq!(peer.width(64), peer.window.limit as usize);
     assert!(peer.width(64) < 55);
     peer.send_mss = FRAME - 1;
@@ -574,6 +662,7 @@ fn nak_percentiles_include_late_feedback_without_counting_it_twice() {
         counts.record(&Attempt {
             ordinal: 0,
             start: 0,
+            paced_ns: 0,
             latency,
             conn: 0,
             outcome,
@@ -586,4 +675,68 @@ fn nak_percentiles_include_late_feedback_without_counting_it_twice() {
     assert_eq!(counts.latency, [6_000]);
     assert_eq!(quantile(&counts.nak_latency, 500), Some(4.0));
     assert_eq!(quantile(&counts.nak_latency, 990), Some(2100.0));
+}
+
+#[test]
+#[ignore = "requires loopback TCP"]
+fn paced_submission_spends_its_original_budget_and_can_expire_first() -> Result<()> {
+    let cfg = tcp_config(&["--connections", "2", "--max-live", "1"]);
+    let limit = LiveLimit::new(2);
+    let mut g = Generator::new(&cfg, 0, 2, &limit)?;
+    let (mut first, mut a) = socket_pair(&cfg)?;
+    let (second, mut b) = socket_pair(&cfg)?;
+    first.window.earliest = SEC;
+    g.peers.extend([first, second]);
+    g.generate(0)?;
+    let offered = g.schedule.offered(0).unwrap();
+    assert!(g.attempts.is_empty());
+    assert_eq!(limit.peak_after_drain(), 0);
+    // The second client sends immediately even though it shares the thread.
+    step(&mut g)?;
+    assert_eq!(read_get(&mut b)?.budget, cfg.deadline_us);
+    g.start -= Duration::from_secs(1);
+    step(&mut g)?;
+    let deferred = read_get(&mut a)?;
+    assert!(deferred.budget < cfg.deadline_us - 900_000);
+    assert_eq!(
+        deferred.budget,
+        (g.deadline - g.attempts[1].paced_ns) / 1000
+    );
+    assert_eq!(deferred.id, 2);
+    assert_eq!(g.attempts[1].start - g.attempts[1].paced_ns, offered);
+    // Order on the wire is the reverse of deadline order.
+    g.expire(offered + g.deadline);
+    assert_eq!(g.attempts[0].outcome, Outcome::Pending);
+    assert_eq!(g.attempts[1].outcome, Outcome::Timeout);
+    assert_eq!(g.pending, 1);
+    assert_eq!(g.peers[0].window.timeout_delays, 1);
+    assert_eq!(g.peers[1].window.timeout_delays, 0);
+    a.write_all(&wire::header(2, Status::Rejected, 0))?;
+    g.receive(0, &mut [0; HEADER])?;
+    assert_eq!(g.peers[0].window.nak_delays, 0);
+    assert_eq!(g.pending, 1);
+    g.expire(g.attempts[0].start + g.deadline);
+    assert_eq!(limit.peak_after_drain(), 2);
+    Ok(())
+}
+
+#[test]
+fn the_wire_estimator_excludes_pacing_but_the_budget_includes_it() -> Result<()> {
+    let mut attempt = Attempt {
+        ordinal: 0,
+        start: 2 * MS,
+        paced_ns: 1_500_000,
+        latency: 0,
+        conn: 0,
+        outcome: Outcome::Pending,
+    };
+    assert!(attempt.finish(2 * MS + 500_000, 2 * MS, Status::Miss)?);
+    assert_eq!(attempt.outcome, Outcome::Late(Status::Miss));
+    let mut counts = Counts::default();
+    counts.record(&attempt);
+    assert_eq!(counts.paced_gets, 1);
+    assert_eq!(counts.wire_answers, [500_000]);
+    assert_eq!(counts.late_answers, [2 * MS]);
+    assert_eq!(counts.misses, 0);
+    Ok(())
 }

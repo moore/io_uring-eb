@@ -156,7 +156,7 @@ footer .pairs{margin:10px 0;gap:5px 18px}
       <p id="description"></p>
     </div>
     <table aria-label="Resource ownership for the GETs in this example">
-      <thead><tr><th scope="col">After this step</th><th scope="col">GET 12</th><th id="other" scope="col">GET 20</th></tr></thead>
+      <thead><tr><th scope="col">After this step</th><th id="first" scope="col">GET 12</th><th id="other" scope="col">GET 20</th></tr></thead>
       <tbody id="ledger"></tbody>
     </table>
     <p id="charge"></p>
@@ -337,7 +337,7 @@ footer .pairs{margin:10px 0;gap:5px 18px}
       <li data-label="Generate one GET">
         <span class="kicker">Client</span>
         <h3>GET 20 starts with its full budget</h3>
-        <p>The generator takes the slot, builds one new request and starts its deadline at the socket write. There is no backlog to replay.</p>
+        <p>This client has no backoff left. The generator builds one new GET. There is no backlog to replay.</p>
         <data value="hit retired">GET 12 · Verified hit · 0 B</data>
         <data value="live">GET 20 · Live · 0 B</data>
       </li>
@@ -378,10 +378,10 @@ footer .pairs{margin:10px 0;gap:5px 18px}
         <p>The socket accepts all 13 bytes. The receiver gets the receipt and frees the stream’s header slot. No GET retired.</p>
         <data value="live refused">GET 12 · Live · Rejection sent · 0 B</data>
       </li>
-      <li data-label="Reduce the window">
+      <li data-label="Record pressure">
         <span class="kicker">Client</span>
         <h3>The client knows ID 12 never ran</h3>
-        <p>The NAK arrives before the deadline. The client releases ID 12, records a rejection and shrinks this stream's window. It leaves other requests in flight.</p>
+        <p>The NAK arrives before the deadline. The client releases ID 12 and counts the refusal in its own sample. At one slot it delays its next send. Other clients keep their own schedules.</p>
         <data value="refused refused">GET 12 · Rejected · Rejection sent · 0 B</data>
       </li>
     </ol>
@@ -406,15 +406,15 @@ footer .pairs{margin:10px 0;gap:5px 18px}
       </li>
       <li data-label="Cut once">
         <span class="kicker">Client</span>
-        <h3>The first NAK reduces concurrency</h3>
-        <p>The client reduces the window from 16 GETs to 12. It remembers the last ID it already sent on this stream. The next batch can contain at most 12 GETs.</p>
+        <h3>The sample reaches the threshold</h3>
+        <p>This is the fourth NAK in 64 timely replies. The client cuts its window from 16 GETs to 12 and remembers the last ID it already sent. The next batch can contain at most 12 GETs.</p>
         <data value="refused refused">GET 12 · Rejected · Rejection sent · 0 B</data>
         <data value="live refused">GET 20 · Live · Rejection sent · 0 B</data>
       </li>
       <li data-label="Release the second ID">
         <span class="kicker">Client</span>
         <h3>ID 20 used the same window</h3>
-        <p>ID 20 was already in flight. Its NAK frees one slot and leaves the limit at 12. After 16 newer timely answers, the limit can grow to 13. Neither ID is retried.</p>
+        <p>ID 20 was already in flight. Its NAK frees one slot and leaves the limit at 12. Four healthy samples can grow the limit to 13. Neither ID is retried.</p>
         <data value="refused refused">GET 12 · Rejected · Rejection sent · 0 B</data>
         <data value="refused refused">GET 20 · Rejected · Rejection sent · 0 B</data>
       </li>
@@ -439,7 +439,7 @@ footer .pairs{margin:10px 0;gap:5px 18px}
       <li data-label="Timeout">
         <span class="kicker">Client</span>
         <h3>The client stops waiting</h3>
-        <p>The benchmark releases a live slot and keeps the request ID to recognize a late reply. The server has no cancellation message.</p>
+        <p>The client returns the live slot and halves the window or slows its send rate at one slot. It keeps the ID to recognize a late reply. The server has no cancellation message.</p>
         <data value="timed partial">GET 12 · Timed out · Partial reply · 4,109 B</data>
       </li>
       <li data-label="Finish the frame">
@@ -524,7 +524,7 @@ for(const story of document.querySelectorAll("#guide details")){
     body:item.querySelector("p").textContent,
     ids:Array.from(item.querySelectorAll("data"),entry=>{
       const [name,state="none"]=entry.value.split(" ");
-      return {client:name,...states[state]};
+      return {client:name,subject:entry.textContent.split(" · ")[0],...states[state]};
     })
   }));
   cases[story.id]={
@@ -568,7 +568,9 @@ function show(index){
   el("heading").textContent=step.title;
   el("description").textContent=step.body;
   el("point").textContent=c.point;
+  el("first").textContent=step.ids[0].subject;
   el("other").hidden=step.ids.length===1;
+  if(step.ids.length>1)el("other").textContent=step.ids[1].subject;
   const ledger=el("ledger");
   ledger.replaceChildren();
   for(const [label,display] of rows){

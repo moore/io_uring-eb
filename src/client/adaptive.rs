@@ -1,30 +1,45 @@
-//! Each connection reacts independently to its own NAKs.
+//! One congestion controller per virtual client. The generator thread
+//! merely multiplexes sockets and never combines their feedback.
+use super::{Attempt, Outcome, SEC};
 
-// Small windows should not probe for more space after every single reply.
-const MIN_GROWTH_REPLIES: u64 = 16;
+const MIN_SAMPLE: u64 = 64;
 
 pub(super) struct Window {
     ceiling: u64,
     pub(super) limit: u64,
     sent_through: u64,
     ignore_through: u64,
-    good: u64,
-    pub(super) naks: u64,
-    pub(super) cuts: u64,
+    replies: u64,
+    refusals: u64,
+    healthy: u64,
+    pub(super) nak_cuts: u64,
+    pub(super) timeout_cuts: u64,
     pub(super) increases: u64,
+    gap: u64,
+    pub(super) earliest: u64,
+    random: u64,
+    pub(super) nak_delays: u64,
+    pub(super) timeout_delays: u64,
 }
 
 impl Window {
-    pub(super) fn new(ceiling: u64) -> Self {
+    pub(super) fn new(ceiling: u64, first_write: usize, seed: u64) -> Self {
         Self {
             ceiling,
-            limit: ceiling,
+            limit: ceiling.min(first_write as u64),
             sent_through: 0,
             ignore_through: 0,
-            good: 0,
-            naks: 0,
-            cuts: 0,
+            replies: 0,
+            refusals: 0,
+            healthy: 0,
+            nak_cuts: 0,
+            timeout_cuts: 0,
             increases: 0,
+            gap: 0,
+            earliest: 0,
+            random: seed,
+            nak_delays: 0,
+            timeout_delays: 0,
         }
     }
 
@@ -33,32 +48,112 @@ impl Window {
         self.sent_through = last_id;
     }
 
-    pub(super) fn nak(&mut self, id: u64) {
-        self.naks += 1;
-        // IDs increase in send order on this stream. All GETs already on
-        // the wire saw the old window, even when replies arrive out of order.
+    fn adjust(&mut self, limit: u64) {
+        self.limit = limit;
+        self.replies = 0;
+        self.refusals = 0;
+        self.healthy = 0;
+        // IDs increase on each stream. All GETs already on the wire saw
+        // the old window, even when their replies arrive out of order.
+        self.ignore_through = self.sent_through;
+    }
+
+    // Once a sender reaches one slot it can still control the time of
+    // its next send. Return true while backoff prevents window growth.
+    fn pace_one(&mut self, a: &Attempt, period: u64, deadline: u64) -> bool {
+        let outcome = a.outcome;
+        // At the floor the actual cycle includes the wait for feedback.
+        // Backing off from a shorter nominal period would have no effect
+        // if the next send was already due before the refusal arrived.
+        let cycle = period.max(match outcome {
+            Outcome::Rejected => a.latency - a.paced_ns,
+            Outcome::Timeout | Outcome::Late(_) => deadline,
+            _ => 0,
+        });
+        let previous = self.gap.max(cycle);
+        // Keep probing under sustained loss. A slow client's cap must
+        // still leave room for a real decrease from its normal rate.
+        let max_gap = SEC.max(2 * period).max(2 * deadline);
+        match outcome {
+            Outcome::Timeout | Outcome::Late(_) => {
+                self.gap = (previous * 2).min(max_gap);
+                self.timeout_delays += 1;
+            }
+            Outcome::Rejected => {
+                self.gap = (previous * 4).div_ceil(3).min(max_gap);
+                self.nak_delays += 1;
+            }
+            Outcome::Hit | Outcome::Miss if self.gap != 0 => {
+                self.gap -= self.gap.div_ceil(16);
+                if self.gap <= period {
+                    self.gap = 0;
+                    self.earliest = 0;
+                }
+            }
+            _ => (),
+        }
+        if self.gap == 0 {
+            return false;
+        }
+        // Desynchronize the next probes. Keep independent streams
+        // of pseudo-random numbers and never outrun local demand.
+        self.random = self.random.wrapping_add(1);
+        let mix = super::mix(self.random) >> 48;
+        let span = (self.gap / 2).min(self.gap.saturating_sub(cycle));
+        let delay = self.gap - span + ((2 * span * mix) >> 16);
+        self.earliest = a.start + delay;
+        true
+    }
+
+    // Called exactly once when an attempt gives back its slot. A reply first
+    // observed past its deadline has the same effect as an explicit expiry.
+    pub(super) fn observe(&mut self, id: u64, a: &Attempt, period: u64, deadline: u64) {
+        let outcome = a.outcome;
         if id <= self.ignore_through {
             return;
         }
-        self.ignore_through = self.sent_through;
-        self.good = 0;
-        let live = self.limit;
-        // Keep some batching headroom. Cut by a quarter (at least one
-        // slot) and always permit one GET so recovery remains possible.
-        let next = (live - (live / 4).max(1)).max(1);
-        self.cuts += u64::from(next < self.limit);
-        self.limit = next;
-    }
-
-    pub(super) fn success(&mut self, id: u64) {
-        if self.limit == self.ceiling || id <= self.ignore_through {
+        if self.limit == 1 && self.pace_one(a, period, deadline) {
+            self.adjust(1);
             return;
         }
-        self.good += 1;
-        if self.good >= self.limit.max(MIN_GROWTH_REPLIES) {
-            self.good = 0;
-            self.limit += 1;
+        match outcome {
+            Outcome::Timeout | Outcome::Late(_) => {
+                let next = (self.limit / 2).max(1);
+                self.timeout_cuts += u64::from(next < self.limit);
+                self.adjust(next);
+                return;
+            }
+            Outcome::Rejected => self.refusals += 1,
+            Outcome::Hit | Outcome::Miss => (),
+            Outcome::Pending => unreachable!("a pending GET still owns a slot"),
+        }
+        self.replies += 1;
+        let sample = self.limit.max(MIN_SAMPLE);
+        if self.replies < sample {
+            return;
+        }
+
+        // At least 5% timely NAKs signal sustained pressure. Below 1%,
+        // four healthy samples earn one more GET. Hold in between.
+        if 20 * self.refusals >= self.replies {
+            let next = (self.limit - self.limit.div_ceil(4)).max(1);
+            self.nak_cuts += u64::from(next < self.limit);
+            self.adjust(next);
+            return;
+        }
+        if self.refusals * 100 < self.replies {
+            self.healthy += 1;
+        } else {
+            self.healthy = 0;
+        }
+        // If the next GET is not even due within the deadline, a
+        // larger concurrency window could never increase useful demand.
+        if self.healthy >= 4 && self.limit < self.ceiling && period < deadline {
             self.increases += 1;
+            self.adjust(self.limit + 1);
+        } else {
+            self.replies = 0;
+            self.refusals = 0;
         }
     }
 }

@@ -135,12 +135,12 @@ class ExampleTests(unittest.TestCase):
 
 class ReportTests(unittest.TestCase):
     def test_busy_boundary_and_drain_share_a_clock_read(self):
-        phase = dict(target=20_000, sent=10_003, hits=10_000, misses=1,
+        phase = dict(target=20_000, local_rejected=91, sent=10_003, hits=10_000, misses=1,
                      rejected=1, timeouts=1, late=1, late_naks=1, unanswered=0,
                      window_wait_pct=42.25, answer_p99_us=450)
-        blocked = dict(phase, sent=0, hits=0, misses=0, rejected=0, timeouts=0,
+        blocked = dict(phase, local_rejected=0, sent=0, hits=0, misses=0, rejected=0, timeouts=0,
                        late=0, late_naks=0, window_wait_pct=100, answer_p99_us=None)
-        client = dict(naks=2, unanswered=0, window_cuts=1, window_increases=1,
+        client = dict(naks=2, local_rejected=91, unanswered=0, window_cuts=1, window_increases=1,
                       final_min_window=9, verified_hits=10_000, verified_misses=1)
         summary = dict(
             stats=dict(admitted=10_001, received=10_003, rejected_full=2,
@@ -152,6 +152,7 @@ class ReportTests(unittest.TestCase):
         )
         with redirect_stdout(StringIO()) as output:
             retire.report([phase, blocked], summary, client)
+        self.assertIn("Local counts", output.getvalue())
         self.assertIn("42.25%", output.getvalue())
         self.assertIn("100.00%", output.getvalue())
         self.assertIn("99.98%", output.getvalue())
@@ -161,7 +162,8 @@ class ReportTests(unittest.TestCase):
         self.assertIn("10.0 µs", output.getvalue())
         with self.assertRaises(RuntimeError):
             retire.report([phase], summary, dict(client, naks=1))
-        for changes in [dict(target=10_000), dict(late=0), dict(late_naks=0),
+        for changes in [dict(target=10_000), dict(local_rejected=0),
+                        dict(target=10_050), dict(late=0), dict(late_naks=0),
                         dict(hits=9_999), dict(window_wait_pct=101)]:
             with self.subTest(changes=changes), self.assertRaises(RuntimeError), redirect_stdout(StringIO()):
                 retire.report([dict(phase, **changes)], summary, client)

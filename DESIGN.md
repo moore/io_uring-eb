@@ -243,33 +243,82 @@ worker-wide benchmark modeled a different source of demand.
    Other sockets keep their own schedules. No unsent GETs accumulate.
    By default there is no shared concurrency cap. `--max-live-total`
    explicitly adds one for coordinated experiments.
-2. Reserve capacity and write the group. Only touched frames get IDs.
-   Each GET has its full budget when its write starts.
+2. When the backoff would leave less than one whole microsecond of
+   budget, reject the submission locally without assigning an ID.
+3. If the pause fits, record the offer time and check again at wakeup.
+   Only the remaining budget goes on the wire.
+4. The generator reserves capacity and writes. A short write commits
+   only the touched frames. A partial frame keeps its suffix and its
+   original deadline. A would-block write that started no frame returns
+   all reservations. No missed starts are replayed after a stall.
+5. Each write has a deadline in a min-heap. A paced GET may expire
+   before an earlier write. A reply or expiry gives back the slot
+   exactly once. A late reply is still verified by ID. There is no
+   automatic retry.
 
-### How a NAK changes the window
+### How a NAK or timeout changes the window
 
-1. On a NAK, reduce the effective limit by a quarter, rounding the
-   reduction down with a minimum of one. Always allow at least one
-   GET. For example, a window of 16 becomes 12. Existing GETs keep
-   their slots. New work must fit the smaller window.
-2. Remember the last ID sent on this connection at the cut. IDs increase
-   in send order. All replies through that ID belong to the old window,
-   even if they arrive out of order. They still resolve individual
-   requests, but cannot cause another cut or earn growth.
-3. Add one slot after a window's worth of newer, timely hits and misses,
-   with a minimum of 16 such replies per step. Stop at `--max-live`.
-   A new NAK resets the growth count. No GET is retried.
+Each client starts with room for one local write, up to `--max-live`.
+A timeout halves the window, rounding down. With more than one slot,
+the client samples at least 64 timely replies or one window, whichever
+is larger. At 5% NAKs or above, it removes one quarter of the slots,
+rounding the cut up. Four consecutive samples below 1% NAKs earn one
+slot if another GET can become due within the deadline.
 
-The [synchronous client](examples/retire.py) sends one group at a time.
-It uses the size of the group that encountered a refusal for the cut.
-It waits for all its replies before sending the next group.
+At **one slot**, the client increases the time between sends. A NAK
+multiplies the longer of the current interval and the measured NAK
+round trip by 4/3. A timeout doubles the longer of the interval and
+the deadline. The nominal interval is capped at the largest of one
+second, two normal intervals and two deadlines. Each client adds
+independent jitter of up to ±50% to spread out probes while respecting
+its own demand ceiling.
+
+A timely hit or miss shortens the interval by one sixteenth until
+normal pacing resumes.
+
+A window adjustment records the last ID already sent on that stream.
+Older responses still resolve their requests but cannot repeatedly
+reduce or regrow the window. A timeout followed by a late NAK counts
+as one timeout with a late refusal. It causes only one backoff.
+
+The [Python example](examples/retire.py) is a separate synchronous
+client. It sends one group at a time within a shared call deadline,
+shrinks its group on refusal and closes the stream on timeout.
 
 ## What the client measures
 
-A GET belongs to the sample in which its first write began. Answer
-latency measures the write through receipt of the complete reply.
-Window wait is the fraction of virtual client time stalled on capacity.
-Counts per stream are in connection order.
+The generator assigns each sent GET to the time bin of the first write
+that touched it. Local refusals belong to the bin of the decision.
+Pacing after submission counts toward latency. Waiting for a free
+window before a submission is possible is measured separately.
+
+| JSON field | Meaning |
+| --- | --- |
+| `load`, `target` | Aggregate rate ceiling and corresponding count for the interval. |
+| `local_rejected` | GETs refused by the generator's budget check before sending. |
+| `sent`, `send_rate` | GETs started by a write and their rate per second. |
+| `hits`, `misses`, `goodput` | Verified timely answers and their combined rate per second. |
+| `rejected` | Timely server NAKs. |
+| `timeouts` | Late replies plus requests unanswered after the final drain. |
+| `late`, `late_naks` | All late replies and the subset that were refusals. |
+| `p50_us`, `p99_us`, `p999_us` | Submission to complete answer for timely hits and misses. |
+| `answer_p99_us` | All verified hits and misses including late ones, with pacing. |
+| `wire_answer_p99_us` | Same answers, measured from socket write to complete reply. |
+| `nak_p50_us`, `nak_p99_us` | Submission to complete refusal, including late NAKs. |
+| `paced_gets`, `pacing_ns` | Sent GETs delayed by pacing and their combined delay. |
+| `window_wait_pct` | Share of virtual-client time waiting for room or a scheduled backoff to finish. |
+
+For each phase, `sent = hits + misses + rejected + timeouts` and
+`sent + local_rejected ≤ target`. Any gap includes unissued demand
+when windows or the generator could not keep up. `window_wait_ns`
+sums observed waits across clients. Its percentage denominator is the
+phase duration times the virtual client count.
+
+The `client` row reports `nak_cuts` and `timeout_cuts` for window
+reductions and `nak_delays` and `timeout_delays` for pacing at one
+slot. `naks` includes late refusals. `sent_per_stream` is in connection order. Each client
+independently generates the miss pattern, staggered by client index.
+The default is one miss every 20 GETs.
 
 ## Window pacing experiment
 

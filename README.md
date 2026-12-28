@@ -17,7 +17,10 @@ miss received on time counts toward useful throughput.
 When the server refuses a GET, it sends a 13-byte **NAK** (`Rejected`)
 with its ID. NAKs have their own capacity and skip lookup and file I/O.
 Each benchmark connection represents one independent virtual client.
-Each client reduces its own send window on a NAK.
+It responds to NAKs and timeouts by reducing its window. At one live
+GET it can still slow down by pacing its next send. The client checks
+the remaining pause against its budget
+before sending. There are no automatic retries.
 
 [How a GET works](DESIGN.md) · [Reactor and slow-client tests](docs/network.md) ·
 [Earlier window pacing results](DESIGN.md#window-pacing-experiment) ·
@@ -42,7 +45,10 @@ ports and stops the servers when done. If `io_uring_setup` fails with
 
 The lookup check allows 100 ms per batch. The benchmark targets
 **20k → 450k → 20k GETs/s** in total across eight connections, with
-4 KiB values. Each GET has a 2 ms deadline from write to reply.
+4 KiB values. Each virtual client has **2 ms including congestion
+pacing and the complete reply**. The example shows local rejections,
+actual sends, timely answers, server NAKs and timeouts. Answer p99
+includes late hits and misses.
 
 To see how a tighter server target changes the limit, run
 `python3 examples/retire.py --target-us 125`. The client still allows 2 ms.
@@ -112,8 +118,12 @@ target/release/uring-kv bench --connections 32 --rates 700000 \
 ```
 
 Compare `goodput` with `send_rate` and the requested `load`.
-Each client has a separate schedule. Local stalls are measured across
-all clients, and missed opportunities are never replayed.
+`local_rejected` counts GETs that the generator predicted would miss
+the deadline. These use no wire ID and contribute nothing to `sent`.
+`rejected` counts timely server NAKs. `timeouts` includes late and
+unanswered requests. `answer_p99_us` includes congestion pacing,
+while `wire_answer_p99_us` measures the write through the complete
+answer. [Measurement details](DESIGN.md#what-the-client-measures)
 
 ### Try slow clients
 
