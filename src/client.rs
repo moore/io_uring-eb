@@ -21,7 +21,7 @@ use crate::{
 mod adaptive;
 mod pacing;
 use adaptive::Window;
-use pacing::{FRAME, LiveLimit, MAX_BATCH, Output, Pacer};
+use pacing::{FRAME, LiveLimit, MAX_BATCH, Output, Pacer, Schedule};
 
 #[derive(Args)]
 pub struct Get {
@@ -88,13 +88,13 @@ pub fn get(args: Get) -> Result<()> {
 pub struct Bench {
     #[arg(long, default_value = "127.0.0.1:7070")]
     addr: SocketAddr,
-    /// Maximum unexpired GETs per connection.
+    /// Maximum unexpired GETs per virtual client.
     #[arg(long, default_value_t = 16)]
     max_live: u64,
-    /// Shared cap across generators and connections (four full default writes).
-    #[arg(long, default_value_t = 64)]
-    max_live_total: usize,
-    /// Maximum GETs per write.
+    /// Optional shared benchmark cap. Omit to let clients operate independently.
+    #[arg(long)]
+    max_live_total: Option<usize>,
+    /// Maximum GETs from one client per write.
     #[arg(long, default_value_t = 16)]
     batch_size: usize,
     #[arg(long, default_value_t = 4096)]
@@ -104,18 +104,20 @@ pub struct Bench {
     /// Aggregate GETs/s ceiling per phase. A full window pauses generation.
     #[arg(long, value_delimiter = ',', required = true)]
     rates: Vec<u64>,
+    /// Independent virtual clients, each using one persistent TCP connection.
     #[arg(long, default_value_t = 8)]
     connections: usize,
-    /// Synchronized load generators, dividing connections evenly.
+    /// Threads multiplexing virtual clients. Does not affect client pacing.
     #[arg(long, default_value_t = 4)]
     generators: usize,
     #[arg(long, default_value_t = 1000)]
     phase_ms: u64,
     #[arg(long, default_value_t = 100)]
     sample_ms: u64,
+    /// Deadline from first write to complete reply, in microseconds.
     #[arg(long, default_value_t = 2000)]
     deadline_us: u64,
-    /// Every Nth GET on each generator misses. Zero disables misses.
+    /// Every Nth GET per client misses, staggered by client. Zero disables misses.
     #[arg(long, default_value_t = 20)]
     miss_every: u64,
     #[arg(long, default_value_t = 42)]
@@ -131,37 +133,45 @@ impl Bench {
         (self.rates[phase] * self.phase_ms).div_ceil(1000) as usize
     }
 
+    fn live_cap(&self) -> usize {
+        self.max_live_total.unwrap_or(usize::MAX)
+    }
+
     fn validate_pacing(&self) -> Result<()> {
         ensure!(
             (1..=MAX_BATCH).contains(&self.batch_size),
             "batch-size must be 1..{MAX_BATCH}"
         );
         ensure!(
-            self.max_live > 0 && self.max_live_total > 0,
+            self.max_live > 0 && self.max_live_total != Some(0),
             "max-live and max-live-total must be positive"
         );
         Ok(())
     }
 
-    fn key(&self, id: u64) -> u64 {
-        // Workers make progress independently. Using the interleaved wire
-        // ID for misses would give just one of four workers all the misses
-        // for --miss-every 20, biasing the mix when windows differ.
-        let ordinal = (id - 1) / self.generators as u64 + 1;
-        if self.miss_every > 0 && ordinal.is_multiple_of(self.miss_every) {
+    fn key(&self, client: usize, ordinal: usize) -> u64 {
+        // The sender may share a worker with thousands of other clients.
+        // Neither its key sequence nor its miss ratio depends on their pace.
+        let sequence = ordinal as u64 + 1;
+        if self.miss_every > 0 && (sequence + client as u64).is_multiple_of(self.miss_every) {
             return self.records;
         }
-        // SplitMix64 gives the same workload for each replay, independent of
-        // completion order. Keep integer keys and the miss pattern reproducible.
-        let mut x = id.wrapping_add(self.seed).wrapping_mul(0x9e3779b97f4a7c15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-        x ^= x >> 31;
-        (x ^ (x >> 31)) % self.records
+        let id = ((client as u64) << 32) | sequence;
+        mix(id.wrapping_add(self.seed)) % self.records
     }
 }
 
+fn mix(value: u64) -> u64 {
+    let mut x = value.wrapping_mul(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^= x >> 31;
+    x ^ (x >> 31)
+}
+
+// A virtual client owns its in-flight budget, congestion feedback and output.
 struct Peer {
+    index: usize,
     stream: TcpStream,
     send_mss: usize,
     input: Vec<u8>,
@@ -170,19 +180,22 @@ struct Peer {
     // Unlike the deadline window, this slot is only freed by an actual reply.
     owed: u64,
     output: Output,
+    writable: bool,
 }
 
 impl Peer {
-    fn new(stream: TcpStream, max_live: u64) -> Result<Self> {
+    fn new(stream: TcpStream, cfg: &Bench, index: usize) -> Result<Self> {
         let send_mss = socket2::SockRef::from(&stream).tcp_mss()? as usize;
         Ok(Self {
+            index,
             stream,
             send_mss,
             input: Vec::new(),
-            window: Window::new(max_live),
+            window: Window::new(cfg.max_live),
             outstanding: 0,
             owed: 0,
             output: Output::default(),
+            writable: true,
         })
     }
 
@@ -209,6 +222,7 @@ struct Attempt {
     start: u64,
     latency: u64,
     conn: usize,
+    ordinal: u32,
     outcome: Outcome,
 }
 
@@ -291,7 +305,7 @@ impl Counts {
         }
         row["answer_p99_us"] = json!(quantile(&self.latency, 990));
         if let Some(ns) = wait_ns {
-            let capacity = cfg.generators as u64 * duration_ms * MS;
+            let capacity = cfg.connections as u64 * duration_ms * MS;
             row["window_wait_ns"] = json!(ns);
             row["window_wait_pct"] = json!(100.0 * ns as f64 / capacity as f64);
         }
@@ -300,8 +314,8 @@ impl Counts {
 }
 
 // Timed-out IDs stay available for validation of late replies, but no longer
-// consume a concurrency slot. One fixed deadline means expiry order is FIFO.
-struct Client<'a> {
+// consume a concurrency slot.
+struct Generator<'a> {
     cfg: &'a Bench,
     shard: usize,
     peers: Vec<Peer>,
@@ -311,7 +325,7 @@ struct Client<'a> {
     limit: &'a LiveLimit,
     window_wait_ns: Vec<u64>,
     partial: usize,
-    rotate: usize,
+    schedule: Schedule,
     pending: usize,
     unanswered: usize,
     peak_unanswered: usize,
@@ -323,7 +337,7 @@ struct Client<'a> {
     expected: Vec<u8>,
 }
 
-impl<'a> Client<'a> {
+impl<'a> Generator<'a> {
     fn new(cfg: &'a Bench, shard: usize, capacity: usize, limit: &'a LiveLimit) -> Result<Self> {
         Ok(Self {
             cfg,
@@ -335,7 +349,7 @@ impl<'a> Client<'a> {
             limit,
             window_wait_ns: Vec::with_capacity(cfg.rates.len()),
             partial: 0,
-            rotate: 0,
+            schedule: Schedule::new(cfg, 0, shard),
             pending: 0,
             unanswered: 0,
             peak_unanswered: 0,
@@ -352,67 +366,58 @@ impl<'a> Client<'a> {
         self.start.elapsed().as_nanos() as u64
     }
 
-    // A generator creates GETs only once both the connection and the shared
-    // window can take them. Rotate by write so a busy peer cannot block others.
-    fn generate(&mut self, pace: &mut Pacer, now: u64) -> Result<()> {
-        let width = pace.due(now);
-        if width == 0 {
-            return Ok(());
-        }
-        if self.limit.full() {
-            pace.blocked(now);
-            return Ok(());
-        }
-        let peers = self.peers.len();
-        for offset in 0..peers {
-            let conn = (self.rotate + offset) % peers;
+    // A due client can use only its own stream. Park a blocked client
+    // until the relevant event, then consider the next independent sender.
+    fn generate(&mut self, now: u64) -> Result<()> {
+        while let Some((conn, width)) = self.schedule.due(now) {
             let p = &mut self.peers[conn];
-            // Allow the NAK window to shrink our next write. When only
-            // part of that group fits, wait for credits without creating it.
             let reserved = p.width(width);
-            if p.window.limit.saturating_sub(p.outstanding) < reserved as u64 || p.output.pending()
-            {
+            if !p.writable || p.window.limit.saturating_sub(p.outstanding) < reserved as u64 {
+                self.schedule.park(conn, now);
                 continue;
             }
             if !self.limit.reserve(reserved) {
+                self.schedule.blocked(conn, now);
                 break;
+            }
+            // A short write starts only the touched IDs.
+            let sent_at = self.start.elapsed().as_nanos() as u64;
+            if sent_at >= self.schedule.end {
+                self.limit.release(reserved);
+                return Ok(());
             }
             let first = self.attempts.len();
             let id_for = |i: usize| (i * self.cfg.generators + self.shard + 1) as u64;
             let mut frames = [[0; FRAME]; MAX_BATCH];
+            let base = p.output.started;
             let data = &mut frames[..reserved];
             for (i, out) in data.iter_mut().enumerate() {
                 let id = id_for(first + i);
-                *out = wire::query(id, self.cfg.deadline_us, self.cfg.key(id));
-            }
-            // Timestamp the write, not the rate tick or credit reservation.
-            // WouldBlock starts nothing. A short write starts only touched IDs.
-            let sent_at = self.start.elapsed().as_nanos() as u64;
-            if sent_at >= pace.end {
-                self.limit.release(reserved);
-                return Ok(());
+                *out = wire::query(id, self.cfg.deadline_us, self.cfg.key(p.index, base + i));
             }
             let result = p.output.send(&mut p.stream, data.as_flattened());
             self.limit
                 .release(reserved - result.as_ref().copied().unwrap_or(0));
             let started = result?;
-            self.rotate = (conn + 1) % peers;
-            if started == 0 {
-                return Ok(());
+            if started == 0 || p.output.pending() {
+                p.writable = false;
+                self.reactor
+                    .change(&p.stream, conn, Interest::IN | Interest::OUT)?;
+                if started == 0 {
+                    self.schedule.park(conn, sent_at);
+                    return Ok(());
+                }
+                self.partial += 1;
             }
-            pace.sent(sent_at, started);
+            self.schedule.advance(conn, sent_at, started);
             p.window.sent(id_for(first + started - 1));
-            self.attempts.extend((0..started).map(|_| Attempt {
+            self.attempts.extend((0..started).map(|i| Attempt {
+                ordinal: (base + i) as u32,
                 start: sent_at,
                 conn,
                 latency: 0,
                 outcome: Outcome::Pending,
             }));
-            if p.output.pending() {
-                self.reactor
-                    .change(&p.stream, conn, Interest::IN | Interest::OUT)?;
-                self.partial += 1;
-            }
             self.unanswered += started;
             self.peak_unanswered = self.peak_unanswered.max(self.unanswered);
             p.outstanding += started as u64;
@@ -421,18 +426,21 @@ impl<'a> Client<'a> {
             self.pending += started;
             return Ok(());
         }
-        pace.blocked(now);
         Ok(())
     }
 
     fn finish_write(&mut self, conn: usize) -> Result<()> {
         let peer = &mut self.peers[conn];
-        debug_assert!(peer.output.pending());
-        peer.output.finish(&mut peer.stream)?;
-        if !peer.output.pending() {
+        if peer.output.pending() {
+            peer.output.finish(&mut peer.stream)?;
+            if peer.output.pending() {
+                return Ok(());
+            }
             self.partial -= 1;
-            self.reactor.change(&peer.stream, conn, Interest::IN)?;
         }
+        peer.writable = true;
+        self.reactor.change(&peer.stream, conn, Interest::IN)?;
+        self.schedule.wake(conn);
         Ok(())
     }
 
@@ -446,6 +454,7 @@ impl<'a> Client<'a> {
                 self.peers[a.conn].outstanding -= 1;
                 self.pending -= 1;
                 a.outcome = Outcome::Timeout;
+                self.schedule.wake(a.conn);
             }
             self.first_live += 1;
         }
@@ -476,17 +485,17 @@ impl<'a> Client<'a> {
                 .get_mut((id - 1) as usize / self.cfg.generators)
                 .context("unknown response ID")?;
             ensure!(conn == a.conn, "response on wrong connection");
-            verify(self.cfg, &reply, &mut self.expected)
+            let key = self.cfg.key(peer.index, a.ordinal as usize);
+            verify(self.cfg, key, &reply, &mut self.expected)
                 .with_context(|| format!("incorrect reply for request {id}"))?;
             self.verified_hits += u64::from(reply.status == Status::Hit);
             self.verified_misses += u64::from(reply.status == Status::Miss);
             if a.finish(now, self.deadline, reply.status)? {
                 peer.outstanding -= 1;
                 self.pending -= 1;
+                self.schedule.wake(conn);
             }
             if reply.status == Status::Rejected {
-                // Even a late NAK conveys pressure. Only finish() can release
-                // a live slot, and a late reply never earns growth credit.
                 peer.window.nak(id);
             } else if matches!(a.outcome, Outcome::Hit | Outcome::Miss) {
                 peer.window.success(id);
@@ -506,20 +515,21 @@ impl<'a> Client<'a> {
         let duration = phase_ns * loads.len() as u64;
         let mut events = Vec::with_capacity(self.peers.len().min(256));
         let mut scratch = vec![0; 65536];
-        let mut pace = Some(Pacer::new(cfg, 0, self.shard));
         let mut drain_start = None;
         ready.wait();
         self.start = *epoch.get_or_init(Instant::now);
         loop {
             let now = self.now();
             self.expire(now);
-            while pace.as_ref().is_some_and(|p| now >= p.end) {
-                self.window_wait_ns.push(pace.take().unwrap().finish());
+            while self.window_wait_ns.len() < loads.len() && now >= self.schedule.end {
+                self.window_wait_ns.push(self.schedule.finish());
                 let phase = self.window_wait_ns.len();
-                pace = (phase < loads.len()).then(|| Pacer::new(cfg, phase, self.shard));
+                if phase < loads.len() {
+                    self.schedule = Schedule::new(cfg, phase, self.shard);
+                }
             }
-            if let Some(p) = &mut pace {
-                self.generate(p, now)?;
+            if now < duration {
+                self.generate(now)?;
             }
             if now >= duration && self.partial > 0 {
                 ensure!(
@@ -556,9 +566,9 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    fn report(clients: &[Self]) {
-        let cfg = clients[0].cfg;
-        let mut streams: Vec<_> = clients
+    fn report(generators: &[Self]) {
+        let cfg = generators[0].cfg;
+        let mut streams: Vec<_> = generators
             .iter()
             .map(|c| c.attempts.iter().peekable())
             .collect();
@@ -577,7 +587,7 @@ impl<'a> Client<'a> {
                 }
                 sample.report(cfg, phase, ms, None);
             }
-            let wait_ns = clients.iter().map(|c| c.window_wait_ns[phase]).sum();
+            let wait_ns = generators.iter().map(|c| c.window_wait_ns[phase]).sum();
             total.report(cfg, phase, start, Some(wait_ns));
         }
         assert!(streams.iter_mut().all(|s| s.next().is_none()));
@@ -606,8 +616,7 @@ impl Attempt {
     }
 }
 
-fn verify(cfg: &Bench, reply: &Reply<'_>, expected: &mut [u8]) -> Result<()> {
-    let key = cfg.key(reply.id);
+fn verify(cfg: &Bench, key: u64, reply: &Reply<'_>, expected: &mut [u8]) -> Result<()> {
     match reply.status {
         Status::Rejected => (),
         Status::Miss => ensure!(key >= cfg.records, "false miss"),
@@ -620,7 +629,7 @@ fn verify(cfg: &Bench, reply: &Reply<'_>, expected: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn bench(cfg: Bench) -> Result<()> {
+pub fn bench(mut cfg: Bench) -> Result<()> {
     cfg.validate_pacing()?;
     ensure!(
         (1..=MAX_CONNECTIONS).contains(&cfg.connections)
@@ -643,45 +652,38 @@ pub fn bench(cfg: Bench) -> Result<()> {
         "invalid load schedule"
     );
     ensure!(
-        (1..=128).contains(&cfg.generators) && cfg.connections.is_multiple_of(cfg.generators),
-        "generators must evenly divide connections and be in 1..128"
+        (1..=128).contains(&cfg.generators),
+        "generators must be 1..128"
     );
-    let mut starts = 0usize;
-    for phase in 0..cfg.rates.len() {
-        let count = cfg.starts(phase);
-        ensure!(
-            count.is_multiple_of(cfg.generators),
-            "the number of starts per phase must divide evenly across generators"
-        );
-        starts += count;
-    }
+    cfg.generators = cfg.generators.min(cfg.connections);
+    let starts = (0..cfg.rates.len()).map(|i| cfg.starts(i)).sum::<usize>();
     ensure!(
         starts <= MAX_ATTEMPTS,
         "split the experiment into smaller runs"
     );
-    // Interleave worker IDs for constant-time reply lookup. Each worker
-    // rotates writes across its streams as their windows allow.
-    let limit = LiveLimit::new(cfg.max_live_total);
-    let mut clients: Vec<_> = (0..cfg.generators)
-        .map(|shard| Client::new(&cfg, shard, starts / cfg.generators, &limit))
+    // Interleave worker IDs for constant-time reply lookup. The global
+    // counter measures peak concurrency even with no explicit shared cap.
+    let limit = LiveLimit::new(cfg.live_cap());
+    let mut generators: Vec<_> = (0..cfg.generators)
+        .map(|shard| Generator::new(&cfg, shard, starts.div_ceil(cfg.generators), &limit))
         .collect::<Result<_>>()?;
     for i in 0..cfg.connections {
         let stream = TcpStream::connect(cfg.addr)?;
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
-        let worker = &mut clients[i % cfg.generators];
+        let worker = &mut generators[i % cfg.generators];
         worker.reactor.add(&stream, worker.peers.len())?;
-        worker.peers.push(Peer::new(stream, cfg.max_live)?);
+        worker.peers.push(Peer::new(stream, &cfg, i)?);
     }
     let ready = Barrier::new(cfg.generators);
     let epoch = OnceLock::new();
     if cfg.generators == 1 {
-        clients[0].run(&ready, &epoch)?;
+        generators[0].run(&ready, &epoch)?;
     } else {
         thread::scope(|scope| -> Result<()> {
-            let workers: Vec<_> = clients
+            let workers: Vec<_> = generators
                 .iter_mut()
-                .map(|client| scope.spawn(|| client.run(&ready, &epoch)))
+                .map(|generator| scope.spawn(|| generator.run(&ready, &epoch)))
                 .collect();
             for worker in workers {
                 worker
@@ -694,44 +696,49 @@ pub fn bench(cfg: Bench) -> Result<()> {
     let mut min_send_mss = usize::MAX;
     let mut max_send_mss = 0;
     let mut outputs = Vec::with_capacity(cfg.connections);
+    let mut sent_per_stream = vec![0; cfg.connections];
     let mut windows = Vec::with_capacity(cfg.connections);
-    for client in &mut clients {
-        for peer in client.peers.drain(..) {
+    for generator in &mut generators {
+        for peer in generator.peers.drain(..) {
             ensure!(
                 !peer.output.pending() && peer.outstanding == 0,
                 "unresolved outgoing requests"
             );
             min_send_mss = min_send_mss.min(peer.send_mss);
             max_send_mss = max_send_mss.max(peer.send_mss);
+            sent_per_stream[peer.index] = peer.output.started;
             outputs.push(peer.output);
             windows.push(peer.window);
         }
     }
-    let report = json!({"kind":"client", "cpu_us":crate::net::cpu_us(),
-               "elapsed_us": clients[0].now()/1000,
-               "sent_per_generator": clients.iter().map(|c| c.attempts.len()).collect::<Vec<_>>(),
-               "sum_worker_peaks": clients.iter().map(|c| c.peak_unanswered).sum::<usize>(),
-               "peak_live_total": limit.peak_after_drain(),
-               "timing": "write_to_reply", "deadline_us": cfg.deadline_us,
-               "sent_per_stream": outputs.iter().map(|o| o.started).collect::<Vec<_>>(),
-               "min_send_mss": min_send_mss,
-               "max_send_mss": max_send_mss,
-               "request_writes": outputs.iter().map(|o| o.writes).sum::<usize>(),
-               "group_writes": outputs.iter().map(|o| o.groups).sum::<usize>(),
-               "grouped_gets": outputs.iter().map(|o| o.grouped).sum::<usize>(),
-               "largest_write_gets": outputs.iter().map(|o| o.largest).max(),
-               "partial_writes": outputs.iter().map(|o| o.partial).sum::<usize>(),
-               "blocked_writes": outputs.iter().map(|o| o.blocked).sum::<usize>(),
-               "peak_live_per_stream": clients.iter().map(|c| c.peak_live_per_stream).max(),
-               "naks": windows.iter().map(|w| w.naks).sum::<u64>(),
-               "window_cuts": windows.iter().map(|w| w.cuts).sum::<u64>(),
-               "window_increases": windows.iter().map(|w| w.increases).sum::<u64>(),
-               "final_min_window": windows.iter().map(|w| w.limit).min(),
-               "verified_hits": clients.iter().map(|c| c.verified_hits).sum::<u64>(),
-               "verified_misses": clients.iter().map(|c| c.verified_misses).sum::<u64>(),
-               "unanswered": clients.iter().map(|c| c.unanswered).sum::<usize>()});
+    let report = json!({
+        "kind": "client", "cpu_us": crate::net::cpu_us(),
+        "elapsed_us": generators[0].now() / 1000,
+        "sent_per_generator": generators.iter().map(|c| c.attempts.len()).collect::<Vec<_>>(),
+        "sum_worker_peaks": generators.iter().map(|c| c.peak_unanswered).sum::<usize>(),
+        "peak_live_total": limit.peak_after_drain(),
+        "virtual_clients": cfg.connections, "max_live_total": cfg.max_live_total,
+        "target_gets_per_write": (0..cfg.rates.len()).map(|i| Pacer::width(&cfg, i)).collect::<Vec<_>>(),
+        "sent_per_stream": sent_per_stream,
+        "min_send_mss": min_send_mss,
+        "max_send_mss": max_send_mss,
+        "request_writes": outputs.iter().map(|o| o.writes).sum::<usize>(),
+        "group_writes": outputs.iter().map(|o| o.groups).sum::<usize>(),
+        "grouped_gets": outputs.iter().map(|o| o.grouped).sum::<usize>(),
+        "largest_write_gets": outputs.iter().map(|o| o.largest).max(),
+        "partial_writes": outputs.iter().map(|o| o.partial).sum::<usize>(),
+        "blocked_writes": outputs.iter().map(|o| o.blocked).sum::<usize>(),
+        "peak_live_per_stream": generators.iter().map(|c| c.peak_live_per_stream).max(),
+        "naks": windows.iter().map(|w| w.naks).sum::<u64>(),
+        "window_cuts": windows.iter().map(|w| w.cuts).sum::<u64>(),
+        "window_increases": windows.iter().map(|w| w.increases).sum::<u64>(),
+        "final_min_window": windows.iter().map(|w| w.limit).min(),
+        "verified_hits": generators.iter().map(|c| c.verified_hits).sum::<u64>(),
+        "verified_misses": generators.iter().map(|c| c.verified_misses).sum::<u64>(),
+        "unanswered": generators.iter().map(|c| c.unanswered).sum::<usize>()
+    });
     println!("{report}");
-    Client::report(&clients);
+    Generator::report(&generators);
     Ok(())
 }
 

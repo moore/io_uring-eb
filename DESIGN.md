@@ -208,49 +208,43 @@ finished writing a refusal. Only admitted GETs contribute to `retired`.
 
 ## How the sender reacts
 
-The [load generator](src/client.rs) has no queue of unsent requests.
-Each generator owns a subset of TCP streams. All generators share
-one limit on live GETs, `--max-live-total` (default 64). Each stream
-also has a [window](src/client/adaptive.rs) that starts at `--max-live`
-(default 16).
+One [benchmark](src/client.rs) TCP stream represents one virtual
+client. Each has its own allowance, [pacer](src/client/pacing.rs),
+send window and [latency estimate](src/client/adaptive.rs). A generator
+thread multiplexes sockets. It cannot move requests, unused demand
+or congestion signals from one client to another.
 
-1. When a write is due, the worker rotates among its streams. The next
-   group is bounded by the target width, remaining phase allowance,
-   shared ceiling and that stream's current window. It skips a stream
-   whose available slots cannot fit the group or that has an unfinished
-   frame. It reserves the entire group in the shared counter atomically.
-2. If no group can start, the generator continues processing replies.
-   No ID, key, frame, attempt or deadline is created while it waits.
-   A NAK or a successful reply can change the size of the next write.
-3. Once it has capacity, the worker builds the frames and timestamps the
-   socket write. Each GET gets its full budget. A write that would block
-   starts zero GETs. The worker returns reservations for untouched frames
-   immediately. A partially written GET already owns a slot and a deadline.
-   Only its remaining bytes need to be saved and sent before the next write.
-4. A complete response or a timeout releases the live slot. The generator
-   retains the ID of a timed-out GET to recognize a late reply. That reply
-   never releases a second slot. No refused or timed-out GET is retried.
+### Demand and batching
 
-The [pacer](src/client/pacing.rs) divides demand among workers. Each
-worker can use any one of its connections for a write. Below 10,000
-GETs/s per worker it sends single requests. Otherwise it targets one
-plus the number of whole GETs in 700 µs of that worker's demand.
-Opening extra streams leaves this calculation unchanged.
+For an aggregate rate `R` and `N` connections, each client gets
+`R / N` GETs/s. Nominal starts are staggered in connection order.
+If a phase has 201 starts across seven clients, five clients get 29
+each and two get 28. Changing `--generators` leaves this split unchanged.
+The worker keeps at most one scheduled wakeup per stream in a min-heap.
 
-The write must fit `--batch-size` (default 16), the shared cap and the
-current window on the chosen stream. The worker also caps a write at
-the number of 26-byte GETs that fit the initial TCP send MSS, with a
-minimum of one. The client reads this size at connect time and reports
-the range as `min_send_mss` and `max_send_mss`. An MSS of 1,448 bytes
-allows 55 GETs. A 16-GET window still limits the write to 416 bytes.
-There is no wait to fill a segment. TCP may split or combine writes.
-Use `--batch-size 1` for independent single requests.
+Below 10,000 GETs/s per client, the target is one GET per write.
+Otherwise the target is one plus 700 µs of that client's demand,
+rounded down. The ceiling is the smallest of the remaining allowance,
+`--batch-size`, the client's own window, any explicit shared limit and
+the number of 26-byte GETs that fit the initial TCP send MSS. An MSS
+of 1,448 bytes fits 55 GETs. A 16-GET cap limits a write to 416 bytes.
+TCP may still merge or split writes. The client never waits for a
+packet to fill.
 
-For example, four workers dividing a 640,000 GET/s target can each
-send 16 GETs every 100 µs. If one worker spends 2 ms waiting for space,
-it can generate one group when space returns. Its next opportunity
-is 100 µs later for another group of 16. It owes no missed starts.
-A phase ends at its wall-clock boundary, even if a generator is blocked.
+At 700k GETs/s across 4,000 clients each can send 175 GETs/s, or
+one GET every 5.71 ms. At the same aggregate rate across eight clients,
+each can generate a 16-GET write from its own demand. The former
+worker-wide benchmark modeled a different source of demand.
+
+### Before a GET goes on the wire
+
+1. A client needs space for its next write. A full window or partial
+   frame parks that client until a reply, timeout or writable event.
+   Other sockets keep their own schedules. No unsent GETs accumulate.
+   By default there is no shared concurrency cap. `--max-live-total`
+   explicitly adds one for coordinated experiments.
+2. Reserve capacity and write the group. Only touched frames get IDs.
+   Each GET has its full budget when its write starts.
 
 ### How a NAK changes the window
 
@@ -272,36 +266,10 @@ It waits for all its replies before sending the next group.
 
 ## What the client measures
 
-Each sample and phase contains GETs that **started a write** during
-that interval. A later response is still attributed to the original
-write. Send-to-reply time includes network transfer, server work and
-the delay before the client reads the complete response. Only verified
-hits and confirmed misses arriving before the deadline count as timely.
-
-| JSON field | Meaning |
-| --- | --- |
-| `load`, `target` | Requested aggregate GETs/s and corresponding count for the interval. Individual writes can straddle the ideal pacing schedule. |
-| `sent`, `send_rate` | Actual GETs started and actual GETs/s. |
-| `hits`, `misses`, `goodput` | Timely answers by outcome and the sum per second. |
-| `rejected` | Timely NAKs. Each one identifies a specific refused GET. |
-| `timeouts` | Late replies plus GETs still unanswered after the final drain. |
-| `late`, `late_naks` | All late replies and the subset that were refusals. Late NAKs still trigger backoff. |
-| `p50_us`, `p99_us`, `p999_us` | Latency percentiles among timely answers. |
-| `answer_p99_us` | Latency p99 of verified hits and misses including late replies. Refusals and unanswered GETs are excluded. |
-| `nak_p50_us`, `nak_p99_us` | Write to complete refusal, including late NAKs. Null when no refusal was received. |
-| `window_wait_pct` | Phase only. Fraction of total worker time from finding insufficient send capacity for a due group to resuming or ending the phase, expressed as a percentage. |
-
-The accounting identity is `sent = hits + misses + rejected + timeouts`.
-A shortfall against `target` represents demand the generator never
-issued. It may reflect backpressure or time spent running the generator.
-`window_wait_ns` sums observed stalls across workers, so two workers
-waiting 1 ms contribute 2 ms. The phase percentage divides by the
-duration times the worker count.
-
-The `client` row contains cumulative window changes, NAKs including
-late ones, and actual counts per worker and per stream in worker order.
-Each worker independently makes every twentieth GET a miss by default
-so different rates of progress preserve the intended mix.
+A GET belongs to the sample in which its first write began. Answer
+latency measures the write through receipt of the complete reply.
+Window wait is the fraction of virtual client time stalled on capacity.
+Counts per stream are in connection order.
 
 ## Window pacing experiment
 

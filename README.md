@@ -16,13 +16,11 @@ miss received on time counts toward useful throughput.
 
 When the server refuses a GET, it sends a 13-byte **NAK** (`Rejected`)
 with its ID. NAKs have their own capacity and skip lookup and file I/O.
-The benchmark client reduces its send window on that
-connection, then gradually increases it as timely answers arrive.
-Requests already in flight keep their slots. Refused GETs are never
-retried automatically.
+Each benchmark connection represents one independent virtual client.
+Each client reduces its own send window on a NAK.
 
 [How a GET works](DESIGN.md) · [Reactor and slow-client tests](docs/network.md) ·
-[Window pacing results](DESIGN.md#window-pacing-experiment) ·
+[Earlier window pacing results](DESIGN.md#window-pacing-experiment) ·
 [NAK experiment](DESIGN.md#nak-experiment) ·
 [Step through two GETs](docs/get-lifecycle.html) ·
 [File and wire formats](SPEC.md)
@@ -44,11 +42,7 @@ ports and stops the servers when done. If `io_uring_setup` fails with
 
 The lookup check allows 100 ms per batch. The benchmark targets
 **20k → 450k → 20k GETs/s** in total across eight connections, with
-4 KiB values. A generator waits for space in the send window before
-creating GETs. Each GET has **2 ms from the first write to the complete
-reply**. The example shows the target, actual sends, timely answers,
-refusals, timeouts and the fraction of generator time blocked by the
-windows. Its answer p99 includes late hits and misses.
+4 KiB values. Each GET has a 2 ms deadline from write to reply.
 
 To see how a tighter server target changes the limit, run
 `python3 examples/retire.py --target-us 125`. The client still allows 2 ms.
@@ -90,36 +84,36 @@ Remove `--reject-overload` from older launch commands.
 
 ### Measure backpressure
 
-`bench` uses a fixed duration and an aggregate rate ceiling. New
-requests have **no client send queue**. A full window pauses generation
-while the worker processes replies. When capacity returns, it resumes
-at the current time. It never replays a backlog of scheduled starts.
+To model 4,000 separate callers, start the server with `--clients 4000`.
+In another terminal, run the following command against the same fixture.
 
-For a 32-connection test, start `serve` with `--clients 32`. In another
-terminal, run the following with the desired shared window.
+```sh
+target/release/uring-kv bench --connections 4000 --generators 4 \
+  --rates 100000,700000,100000 --phase-ms 3000
+```
+
+Each client owns its rate allowance, send window, latency estimate and
+TCP connection. The four generator threads share the work of servicing
+these sockets. At the peak each client gets 175 GETs/s. Check that
+`largest_write_gets` is 1 and `grouped_gets` is 0. Loopback simulates
+independent demand on one host. It cannot reproduce 4,000 physical
+machines or their network paths.
+
+A client with enough of its own demand can send several GETs in one
+write. `--batch-size` and `--max-live` both default to 16. Use
+`--batch-size 1` to force single GETs at any load. Only specify
+`--max-live-total` for a coordinated experiment with a shared ceiling.
+The previous default was 64. For example, use `--clients 32` on the
+server and this command to exercise that ceiling.
 
 ```sh
 target/release/uring-kv bench --connections 32 --rates 700000 \
   --phase-ms 6000 --max-live-total 64
 ```
 
-The default shared window is 64, enough for four full writes. Use
-`--max-live-total 256` for the previous default. Each stream allows 16
-unexpired GETs and each write can start up to 16. Use `--max-live`
-and `--batch-size` to change those limits. To exercise NAKs, restart
-the server with `--per-connection 4`. The generator sizes writes from
-demand per worker, the initial TCP send MSS and the available windows.
-Use `--batch-size 1` to model single requests on independent streams.
-
-Compare `send_rate` with `load`, the requested GETs/s across all
-connections. Then compare `goodput` with `send_rate`. A high success
-rate can coexist with much lower throughput than requested. The
-`phase` rows report `window_wait_pct` separately. `answer_p99_us`
-includes all verified answers. `p99_us` covers only timely answers.
-Both measure network round trips, including server work and client
-receive scheduling. `nak_p50_us` and `nak_p99_us` measure the time to
-receive a refusal and include late NAKs.
-[Measurement details](DESIGN.md#what-the-client-measures)
+Compare `goodput` with `send_rate` and the requested `load`.
+Each client has a separate schedule. Local stalls are measured across
+all clients, and missed opportunities are never replayed.
 
 ### Try slow clients
 

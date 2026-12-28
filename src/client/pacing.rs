@@ -1,4 +1,6 @@
 use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
     io::{self, Write},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
@@ -10,12 +12,12 @@ use super::{Bench, MS, SEC, wire};
 pub(super) const MAX_BATCH: usize = 64;
 pub(super) const FRAME: usize = wire::QUERY;
 
-/// The phase rate is a ceiling shared by the workers. Only the next write
-/// has a due time. A blocked generator never builds a list of missed starts.
+/// One virtual client owns one TCP stream and its own share of the phase.
+/// No unused allowance can be transferred to a more responsive neighbor.
 pub(super) struct Pacer {
     begin: u64,
     pub(super) end: u64,
-    // Relative nanoseconds multiplied by rate, to avoid per-write rounding.
+    // Relative nanoseconds multiplied by aggregate rate to avoid rounding.
     rate: u64,
     step: u64,
     next: u64,
@@ -23,31 +25,40 @@ pub(super) struct Pacer {
     batch: usize,
     blocked: Option<u64>,
     waited: u64,
+    parked: bool,
 }
 
 impl Pacer {
-    pub(super) fn new(cfg: &Bench, phase: usize, shard: usize) -> Self {
-        let rate = cfg.rates[phase];
-        let begin = phase as u64 * cfg.phase_ms * MS;
-        // This worker can use any of its streams for the next write.
-        // Keep single GETs for light traffic and cap the burst by 700 us
-        // of demand here. Opening more sockets does not change the rate.
-        let per_worker = rate / cfg.generators as u64;
-        let batch = if per_worker < 10_000 {
+    pub(super) fn width(cfg: &Bench, phase: usize) -> usize {
+        let demand = cfg.rates[phase] / cfg.connections as u64;
+        let target = if demand < 10_000 {
             1
         } else {
-            1 + per_worker * 700 / 1_000_000
-        } as usize;
+            1 + demand * 700 / 1_000_000
+        };
+        (target.min(cfg.max_live) as usize)
+            .min(cfg.batch_size)
+            .min(cfg.live_cap())
+    }
+
+    pub(super) fn new(cfg: &Bench, phase: usize, client: usize) -> Self {
+        let begin = phase as u64 * cfg.phase_ms * MS;
+        // Stripe the nominal starts across all virtual clients, independently
+        // of the number of generator threads. A client may batch only its own.
         Self {
             begin,
             end: begin + cfg.phase_ms * MS,
-            rate,
-            step: cfg.generators as u64 * SEC,
-            next: shard as u64 * SEC,
-            remaining: cfg.starts(phase) / cfg.generators,
-            batch: batch.min(cfg.batch_size).min(cfg.max_live_total),
+            rate: cfg.rates[phase],
+            step: cfg.connections as u64 * SEC,
+            next: client as u64 * SEC,
+            remaining: cfg
+                .starts(phase)
+                .saturating_sub(client)
+                .div_ceil(cfg.connections),
+            batch: Self::width(cfg, phase),
             blocked: None,
             waited: 0,
+            parked: false,
         }
     }
 
@@ -63,31 +74,99 @@ impl Pacer {
         self.blocked.get_or_insert(now);
     }
 
-    fn resume(&mut self, now: u64) -> bool {
-        if let Some(start) = self.blocked.take() {
-            self.waited += now - start;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn sent(&mut self, now: u64, started: usize) {
+    pub(super) fn advance(&mut self, now: u64, started: usize) {
         debug_assert!(started > 0 && started <= self.due(now));
         self.remaining -= started;
         let at = (now - self.begin) * self.rate;
         let cost = started as u64 * self.step;
-        // Keep the cadence through short scheduling delays. After a
-        // stall, restart at the actual send time without catching up.
-        if self.resume(now) || at >= self.next + cost {
+        // Keep cadence through small scheduling delays, but never accumulate
+        // a backlog during a stall or transfer the missed starts elsewhere.
+        if let Some(since) = self.blocked.take() {
+            self.waited += now - since;
+            self.next = at;
+        } else if at >= self.next + cost {
             self.next = at;
         }
         self.next += cost;
     }
 
-    pub(super) fn finish(mut self) -> u64 {
-        self.resume(self.end);
-        self.waited
+    pub(super) fn finish(&self) -> u64 {
+        self.waited + self.blocked.map_or(0, |since| self.end - since)
+    }
+}
+
+/// The heap contains at most one wakeup per socket. It holds no request
+/// IDs, keys or payloads. A blocked client waits for its own credit or
+/// write readiness without forcing a scan of every connection on each tick.
+pub(super) struct Schedule {
+    pub(super) end: u64,
+    pacers: Vec<Pacer>,
+    next: BinaryHeap<Reverse<(u64, usize)>>,
+}
+
+impl Schedule {
+    pub(super) fn new(cfg: &Bench, phase: usize, shard: usize) -> Self {
+        let pacers: Vec<_> = (shard..cfg.connections)
+            .step_by(cfg.generators)
+            .map(|id| Pacer::new(cfg, phase, id))
+            .collect();
+        let next = pacers
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.remaining != 0)
+            .map(|(conn, p)| Reverse((p.next, conn)))
+            .collect();
+        Self {
+            end: pacers[0].end,
+            pacers,
+            next,
+        }
+    }
+
+    pub(super) fn due(&self, now: u64) -> Option<(usize, usize)> {
+        let &Reverse((_, conn)) = self.next.peek()?;
+        let width = self.pacers[conn].due(now);
+        (width > 0).then_some((conn, width))
+    }
+
+    pub(super) fn park(&mut self, conn: usize, now: u64) {
+        let p = &mut self.pacers[conn];
+        debug_assert!(!p.parked);
+        p.blocked(now);
+        p.parked = true;
+        let Reverse((_, scheduled)) = self.next.pop().unwrap();
+        debug_assert_eq!(scheduled, conn);
+    }
+
+    pub(super) fn wake(&mut self, conn: usize) {
+        let p = &mut self.pacers[conn];
+        if p.parked {
+            p.parked = false;
+            self.next.push(Reverse((p.next, conn)));
+        }
+    }
+
+    // An explicit process-wide test cap can stall any sender. Keep it
+    // scheduled because another generator may return the required credit.
+    pub(super) fn blocked(&mut self, conn: usize, now: u64) {
+        self.pacers[conn].blocked(now);
+    }
+
+    pub(super) fn advance(&mut self, conn: usize, now: u64, started: usize) {
+        let p = &mut self.pacers[conn];
+        p.advance(now, started);
+        let mut entry = self.next.peek_mut().unwrap();
+        let Reverse((_, scheduled)) = *entry;
+        debug_assert_eq!(scheduled, conn);
+        if p.remaining != 0 {
+            *entry = Reverse((p.next, conn));
+        } else {
+            std::collections::binary_heap::PeekMut::pop(entry);
+        }
+    }
+
+    pub(super) fn finish(&self) -> u64 {
+        self.pacers.iter().map(Pacer::finish).sum()
     }
 }
 
@@ -108,6 +187,7 @@ impl LiveLimit {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn full(&self) -> bool {
         self.used.load(Relaxed) == self.cap
     }

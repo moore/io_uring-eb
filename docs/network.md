@@ -15,22 +15,28 @@ and resource limits.
 
 ## Three-thread server
 
+These historical runs used the generator at `34b0faf` and an experimental
+variant. Both could size writes using a worker's combined demand. Their
+throughput describes applications able to batch that work. Use the
+[independent-client model](../DESIGN.md#how-the-sender-reacts) for
+separate callers.
+
 The table separates the server change from an experimental client
 change. Each cell is the median number of verified hits and misses
 per second received within 2 ms. NAKs and late answers are excluded.
 
 | Workload and sender | Single-thread server at `4159d32` | Three-thread server |
 | --- | ---: | ---: |
-| 32 streams, 64 live, 700k/s offered, current client | 489,513 | 529,974 |
-| 1,024 streams, 1,024 live, 1.5M/s offered, current client | 14,421 | 20,697 |
+| 32 streams, 64 live, 700k/s offered, earlier client | 489,513 | 529,974 |
+| 1,024 streams, 1,024 live, 1.5M/s offered, earlier client | 14,421 | 20,697 |
 | Same overload, experimental aggregate window | 445,223 | 752,325 |
 
-At 1,024 streams the current client backed off on individual sockets
+At 1,024 streams the earlier client backed off on individual sockets
 until it averaged 1.13 GETs per write on the new server. The experiment
 let each generator adjust its total across sockets, starting with one
 write. It cut the window by a quarter on sustained refusals, halved it
 on timeout and grew by a write after healthy replies. It kept 16 GETs
-per write. The checked-in client still uses per-connection backoff.
+per write. The independent-client benchmark does not pool that demand.
 
 With that same experimental sender, splitting the server increased
 timely throughput by 69% and raised server CPU time per timely answer
@@ -276,10 +282,9 @@ roughly 20,000 timely GETs/s, the configured ceiling for these checks.
 
 ## What a larger write changes
 
-The load generator has four workers. Each can send its next write to
-any of its streams. Dividing demand by the number of streams used to
-turn a 16-GET write into single requests as more sockets opened.
-The current calculation uses worker demand, the initial send MSS and
+The historical generator had four workers. Each could send its next
+write to any of its streams. One version divided demand by the number
+of streams, while the other used worker demand, the initial send MSS and
 the live windows. These rows compare the two generators on the same
 async server with a shared window of 64, four runs of 2.5 seconds,
 seeds 650–653. Every stream participated in every run.

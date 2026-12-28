@@ -11,20 +11,40 @@ fn config(args: &[&str]) -> Bench {
 }
 
 #[test]
-fn reject_ambiguous_schedules_before_connecting() {
-    for (args, message) in [
-        (
-            ["--rates", "200", "--generators", "3"],
-            "evenly divide connections",
-        ),
-        (["--rates", "201", "--generators", "2"], "starts per phase"),
-    ] {
+fn reject_invalid_worker_counts_before_connecting() {
+    for count in ["0", "129"] {
+        let cfg = config(&["--rates", "201", "--generators", count]);
         assert!(
-            bench(config(&args))
+            bench(cfg)
                 .unwrap_err()
                 .to_string()
-                .contains(message)
+                .contains("generators must")
         );
+    }
+}
+
+#[test]
+fn uneven_worker_assignments_preserve_each_clients_allowance() {
+    for workers in ["1", "2", "3", "7"] {
+        let cfg = config(&[
+            "--connections",
+            "7",
+            "--generators",
+            workers,
+            "--rates",
+            "201",
+        ]);
+        let mut counts = [0; 7];
+        for shard in 0..cfg.generators {
+            let mut schedule = Schedule::new(&cfg, 0, shard);
+            for now in (0..SEC).step_by(100_000) {
+                while let Some((conn, n)) = schedule.due(now) {
+                    counts[conn * cfg.generators + shard] += n;
+                    schedule.advance(conn, now, n);
+                }
+            }
+        }
+        assert_eq!(counts, [29, 29, 29, 29, 29, 28, 28]);
     }
 }
 
@@ -32,6 +52,7 @@ fn reject_ambiguous_schedules_before_connecting() {
 fn late_reply_never_releases_a_second_slot_or_becomes_goodput() -> Result<()> {
     for state in [Outcome::Pending, Outcome::Timeout] {
         let mut a = Attempt {
+            ordinal: 0,
             start: 100,
             latency: 0,
             conn: 0,
@@ -49,6 +70,7 @@ fn late_reply_never_releases_a_second_slot_or_becomes_goodput() -> Result<()> {
     }
     Ok(())
 }
+
 #[test]
 fn nearest_rank_percentiles() {
     let sorted = (1..=1000).map(|x| x * 1000).collect::<Vec<u64>>();
@@ -176,7 +198,7 @@ fn socket_pair(cfg: &Bench) -> Result<(Peer, TcpStream)> {
     let (rx, _) = listener.accept()?;
     tx.set_read_timeout(Some(Duration::from_secs(2)))?;
     rx.set_read_timeout(Some(Duration::from_secs(2)))?;
-    Ok((Peer::new(tx, cfg.max_live)?, rx))
+    Ok((Peer::new(tx, cfg, 0)?, rx))
 }
 
 fn read_get(rx: &mut TcpStream) -> Result<wire::Request> {
@@ -184,6 +206,7 @@ fn read_get(rx: &mut TcpStream) -> Result<wire::Request> {
     rx.read_exact(&mut frame)?;
     Ok(wire::request(&frame)?.unwrap().0)
 }
+
 #[test]
 fn pacing_limits_allow_a_single_get_and_bound_each_write() {
     for args in [
@@ -208,20 +231,22 @@ fn pacing_limits_allow_a_single_get_and_bound_each_write() {
     let cfg = config(&["--rates", "700000", "--batch-size", "1"]);
     cfg.validate_pacing().unwrap();
     assert_eq!(Pacer::new(&cfg, 0, 0).due(0), 1);
+    let cfg = config(&["--rates", "700000", "--max-live", "2"]);
+    assert_eq!(Pacer::width(&cfg, 0), 2);
 }
 
 #[test]
 fn a_stall_moves_the_next_write_forward_without_catch_up() {
-    let cfg = config(&["--rates", "640000,20000"]);
+    let cfg = config(&["--rates", "640000,20000", "--connections", "4"]);
     let mut pace = Pacer::new(&cfg, 0, 0);
     assert_eq!(pace.due(0), 16);
-    // 16 GETs at a quarter of the aggregate rate cost 100 µs.
-    pace.sent(0, 16);
+    // 16 GETs for one of four independent clients cost 100 µs.
+    pace.advance(0, 16);
     assert_eq!(pace.due(99_999), 0);
     pace.blocked(100_000);
     pace.blocked(200_000);
     assert_eq!(pace.due(100 * MS), 16);
-    pace.sent(100 * MS, 16);
+    pace.advance(100 * MS, 16);
     assert_eq!(pace.due(100 * MS + 99_999), 0);
     assert_eq!(pace.due(100 * MS + 100_000), 16);
     pace.blocked(900 * MS);
@@ -230,7 +255,7 @@ fn a_stall_moves_the_next_write_forward_without_catch_up() {
     let mut next = Pacer::new(&cfg, 1, 0);
     assert_eq!(next.due(SEC - 1), 0);
     assert_eq!(next.due(SEC), 1);
-    next.sent(SEC, 1);
+    next.advance(SEC, 1);
     assert_eq!(next.due(SEC), 0);
     assert_eq!(next.finish(), 0);
 }
@@ -247,14 +272,14 @@ fn pacing_has_one_aggregate_budget_across_streams_and_generators() {
             "10",
         ]);
         let mut total = 0;
-        for shard in 0..cfg.generators {
-            let mut p = Pacer::new(&cfg, 0, shard);
+        for client in 0..cfg.connections {
+            let mut p = Pacer::new(&cfg, 0, client);
             for tick in (0..p.end).step_by(1000) {
                 let n = p.due(tick);
                 if n > 0 {
                     assert!(n <= cfg.batch_size);
                     total += n;
-                    p.sent(tick, n);
+                    p.advance(tick, n);
                 }
             }
             assert_eq!(p.due(p.end), 0);
@@ -265,21 +290,39 @@ fn pacing_has_one_aggregate_budget_across_streams_and_generators() {
 }
 
 #[test]
-fn uneven_generators_each_send_the_configured_miss_fraction() {
-    let cfg = config(&["--rates", "100"]);
-    for (shard, n) in [1000, 205, 23, 20].into_iter().enumerate() {
-        let misses = (0..n)
-            .filter(|i| cfg.key((i * cfg.generators + shard + 1) as u64) == cfg.records)
-            .count();
-        assert_eq!(misses, n / 20);
+fn workload_belongs_to_the_client_even_when_its_neighbors_stall() {
+    let a = config(&[
+        "--rates",
+        "700000",
+        "--connections",
+        "4000",
+        "--generators",
+        "4",
+    ]);
+    let b = config(&[
+        "--rates",
+        "700000",
+        "--connections",
+        "4000",
+        "--generators",
+        "7",
+    ]);
+    for client in [0, 19, 20, 500, 3999] {
+        let keys: Vec<_> = (0..200).map(|i| a.key(client, i)).collect();
+        assert_eq!(keys.iter().filter(|&&k| k == a.records).count(), 10);
+        assert_eq!(keys, (0..200).map(|i| b.key(client, i)).collect::<Vec<_>>());
     }
+    assert_eq!(
+        (0..4000).filter(|&id| a.key(id, 0) == a.records).count(),
+        200
+    );
 }
 
 // Advance only the test's monotonic clock. No sleep or timing-sensitive
 // assertions are needed to simulate a long wait before the first write.
-fn step(c: &mut Client<'_>, pace: &mut Pacer) -> Result<()> {
+fn step(c: &mut Generator<'_>) -> Result<()> {
     c.start -= Duration::from_millis(10);
-    c.generate(pace, c.now())
+    c.generate(c.now())
 }
 
 fn tcp_config(extra: &[&str]) -> Bench {
@@ -307,25 +350,24 @@ fn tcp_config(extra: &[&str]) -> Bench {
 #[ignore = "requires loopback TCP"]
 fn no_attempt_or_budget_is_spent_while_the_shared_window_is_full() -> Result<()> {
     let cfg = tcp_config(&["--connections", "1", "--max-live-total", "2"]);
-    let mut pace = Pacer::new(&cfg, 0, 0);
-    let limit = LiveLimit::new(cfg.max_live_total);
-    let mut c = Client::new(&cfg, 0, 2, &limit)?;
+    let limit = LiveLimit::new(cfg.live_cap());
+    let mut c = Generator::new(&cfg, 0, 2, &limit)?;
     let (peer, mut rx) = socket_pair(&cfg)?;
     c.peers.push(peer);
     // Another worker has used all the shared slots. Even one free slot
     // cannot yet authorize the two-GET write.
     assert!(limit.reserve(2));
-    step(&mut c, &mut pace)?;
+    step(&mut c)?;
     limit.release(1);
-    step(&mut c, &mut pace)?;
+    step(&mut c)?;
     assert!(c.attempts.is_empty());
     assert_eq!((c.pending, c.peers[0].output.writes), (0, 0));
     limit.release(1);
-    step(&mut c, &mut pace)?;
+    step(&mut c)?;
     assert_eq!(c.attempts.len(), 2);
     assert_eq!(c.attempts[0].start, c.attempts[1].start);
     assert!(c.attempts[0].start >= 30 * MS);
-    assert!(pace.finish() >= 20 * MS);
+    assert!(c.schedule.finish() >= 20 * MS);
     for i in 1..=2 {
         let req = read_get(&mut rx)?;
         assert_eq!((req.id, req.budget), (i, cfg.deadline_us));
@@ -337,46 +379,37 @@ fn no_attempt_or_budget_is_spent_while_the_shared_window_is_full() -> Result<()>
 
 #[test]
 #[ignore = "requires loopback TCP"]
-fn a_fragmented_nak_blocks_new_gets_only_on_the_affected_stream() -> Result<()> {
-    let cfg = tcp_config(&["--connections", "2", "--max-live", "2"]);
-    let mut pace = Pacer::new(&cfg, 0, 0);
+fn a_fragmented_nak_belongs_only_to_its_own_client() -> Result<()> {
+    let cfg = tcp_config(&["--connections", "2", "--max-live", "1"]);
     let limit = LiveLimit::new(8);
-    let mut c = Client::new(&cfg, 0, 7, &limit)?;
+    let mut c = Generator::new(&cfg, 0, 7, &limit)?;
     let (one, mut rx) = socket_pair(&cfg)?;
     let (two, mut other) = socket_pair(&cfg)?;
     c.peers.extend([one, two]);
-    step(&mut c, &mut pace)?;
-    step(&mut c, &mut pace)?;
-    for id in 1..=4 {
-        assert_eq!(read_get(if id < 3 { &mut rx } else { &mut other })?.id, id);
-    }
-    rx.write_all(&wire::header(2, Status::Rejected, 0))?;
+    step(&mut c)?;
+    step(&mut c)?;
+    assert_eq!(read_get(&mut rx)?.id, 1);
+    assert_eq!(read_get(&mut other)?.id, 2);
+    rx.write_all(&wire::header(1, Status::Rejected, 0))?;
     for _ in 0..HEADER {
-        assert_eq!(c.peers[0].window.limit, 2);
+        assert_eq!(c.peers[0].window.naks, 0);
         c.receive(0, &mut [0; 1])?;
     }
-    assert_eq!(c.attempts[1].outcome, Outcome::Rejected);
-    assert_eq!((c.peers[0].window.limit, c.peers[1].window.limit), (1, 2));
-    // GET 1 occupies the only remaining slot. No ID is assigned while
-    // both streams are full, despite ample room in the shared counter.
-    step(&mut c, &mut pace)?;
-    assert_eq!((c.pending, c.attempts.len()), (3, 4));
-    for id in [4, 3] {
-        other.write_all(&wire::header(id, Status::Miss, 0))?;
-        c.receive(1, &mut [0; HEADER])?;
-    }
-    step(&mut c, &mut pace)?;
-    assert_eq!(read_get(&mut other)?.id, 5);
-    assert_eq!(read_get(&mut other)?.id, 6);
-    rx.write_all(&wire::header(1, Status::Miss, 0))?;
-    c.receive(0, &mut [0; HEADER])?;
-    step(&mut c, &mut pace)?;
-    let req = read_get(&mut rx)?;
-    assert_eq!((req.id, req.budget), (7, cfg.deadline_us));
-    assert_eq!((c.pending, c.attempts.len()), (3, 7));
-    assert_eq!(c.peers[0].outstanding, 1);
+    assert_eq!(c.attempts[0].outcome, Outcome::Rejected);
+    assert_eq!(c.peers[0].window.naks, 1);
+    assert_eq!(c.peers[1].window.naks, 0);
+    // With the first stream writable again, its own next GET is ID 3.
+    // ID 2 is still outstanding and cannot be reassigned to stream one.
+    step(&mut c)?;
+    assert_eq!(read_get(&mut rx)?.id, 3);
+    step(&mut c)?;
+    assert_eq!((c.pending, c.attempts.len()), (2, 3));
+    other.write_all(&wire::header(2, Status::Miss, 0))?;
+    c.receive(1, &mut [0; HEADER])?;
+    step(&mut c)?;
+    assert_eq!(read_get(&mut other)?.id, 4);
     c.expire(c.now() + c.deadline);
-    assert_eq!(limit.peak_after_drain(), 4);
+    assert_eq!(limit.peak_after_drain(), 2);
     Ok(())
 }
 
@@ -385,24 +418,23 @@ fn a_fragmented_nak_blocks_new_gets_only_on_the_affected_stream() -> Result<()> 
 fn a_late_nak_after_timeout_cannot_release_a_new_slot() -> Result<()> {
     let cfg = tcp_config(&["--connections", "2", "--max-live-total", "1"]);
     let limit = LiveLimit::new(1);
-    let mut pace = Pacer::new(&cfg, 0, 0);
-    let mut c = Client::new(&cfg, 0, 2, &limit)?;
+    let mut c = Generator::new(&cfg, 0, 2, &limit)?;
     let (one, mut rx) = socket_pair(&cfg)?;
     let (two, mut other) = socket_pair(&cfg)?;
     c.peers.extend([one, two]);
-    step(&mut c, &mut pace)?;
+    step(&mut c)?;
     assert_eq!(read_get(&mut rx)?.id, 1);
-    step(&mut c, &mut pace)?;
+    step(&mut c)?;
     assert_eq!(c.attempts.len(), 1);
     c.start -= Duration::from_nanos(c.deadline);
     c.expire(c.now());
     assert_eq!(c.attempts[0].outcome, Outcome::Timeout);
-    step(&mut c, &mut pace)?;
+    step(&mut c)?;
     assert_eq!(read_get(&mut other)?.id, 2);
     rx.write_all(&wire::header(1, Status::Rejected, 0))?;
     c.receive(0, &mut [0; HEADER])?;
     assert_eq!(c.attempts[0].outcome, Outcome::Late(Status::Rejected));
-    assert_eq!((c.peers[0].window.naks, c.peers[0].window.cuts), (1, 1));
+    assert_eq!(c.peers[0].window.naks, 1);
     assert!(limit.full());
     other.write_all(&wire::header(2, Status::Miss, 0))?;
     c.receive(1, &mut [0; HEADER])?;
@@ -415,8 +447,8 @@ fn a_late_nak_after_timeout_cannot_release_a_new_slot() -> Result<()> {
 #[ignore = "requires loopback TCP"]
 fn partial_frame_resumes_only_on_write_readiness() -> Result<()> {
     let cfg = tcp_config(&["--connections", "1"]);
-    let limit = LiveLimit::new(cfg.max_live_total);
-    let mut c = Client::new(&cfg, 0, 1, &limit)?;
+    let limit = LiveLimit::new(cfg.live_cap());
+    let mut c = Generator::new(&cfg, 0, 1, &limit)?;
     let (mut peer, mut rx) = socket_pair(&cfg)?;
     peer.stream.set_nonblocking(true)?;
     c.reactor.add(&peer.stream, 0)?;
@@ -458,18 +490,64 @@ fn partial_frame_resumes_only_on_write_readiness() -> Result<()> {
 }
 
 #[test]
-fn adding_streams_keeps_worker_demand_and_write_size_constant() {
-    for count in ["8", "128", "4096"] {
-        let cfg = config(&["--connections", count, "--rates", "700000,20000"]);
-        assert_eq!(Pacer::new(&cfg, 0, 0).due(0), 16);
-        assert_eq!(Pacer::new(&cfg, 1, 0).due(SEC), 1);
+fn batching_depends_on_one_clients_rate_and_never_on_generator_count() {
+    for generators in ["1", "4", "8"] {
+        for (clients, size) in [("8", 16), ("32", 16), ("128", 1), ("4000", 1)] {
+            let cfg = config(&[
+                "--connections",
+                clients,
+                "--generators",
+                generators,
+                "--rates",
+                "700000,20000",
+            ]);
+            assert_eq!(Pacer::new(&cfg, 0, 0).due(0), size);
+            assert_eq!(Pacer::new(&cfg, 1, 0).due(SEC), 1);
+            assert!(cfg.max_live_total.is_none());
+        }
     }
+}
+
+#[test]
+fn a_parked_client_never_lends_its_starts_to_another_client() {
+    let cfg = config(&[
+        "--connections",
+        "4000",
+        "--generators",
+        "4",
+        "--rates",
+        "40000",
+        "--phase-ms",
+        "100",
+    ]);
+    let mut schedule = Schedule::new(&cfg, 0, 0);
+    assert_eq!(schedule.due(0), Some((0, 1)));
+    schedule.park(0, 0);
+    assert_eq!(schedule.due(99_999), None);
+    for client in 1..1000 {
+        assert_eq!(schedule.due(100 * MS - 1), Some((client, 1)));
+        schedule.advance(client, 100 * MS - 1, 1);
+    }
+    assert_eq!(schedule.due(100 * MS - 1), None);
+    schedule.wake(0);
+    schedule.wake(0);
+    assert_eq!(schedule.due(100 * MS - 1), Some((0, 1)));
+    schedule.advance(0, 100 * MS - 1, 1);
+    assert_eq!(schedule.due(100 * MS - 1), None);
+    assert_eq!(schedule.finish(), 100 * MS - 1);
 }
 
 #[test]
 #[ignore = "requires loopback TCP"]
 fn sizing_a_write_respects_the_tcp_payload_hint_and_nak_window() -> Result<()> {
-    let cfg = tcp_config(&["--connections", "1", "--max-live", "64"]);
+    let cfg = tcp_config(&[
+        "--connections",
+        "1",
+        "--max-live",
+        "64",
+        "--batch-size",
+        "64",
+    ]);
     let (mut peer, _rx) = socket_pair(&cfg)?;
     assert!(peer.send_mss >= FRAME);
     peer.send_mss = 1448;
@@ -494,6 +572,7 @@ fn nak_percentiles_include_late_feedback_without_counting_it_twice() {
         (Outcome::Late(Status::Rejected), 2_100_000),
     ] {
         counts.record(&Attempt {
+            ordinal: 0,
             start: 0,
             latency,
             conn: 0,
