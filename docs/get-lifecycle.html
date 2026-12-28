@@ -234,7 +234,7 @@ footer .pairs{margin:10px 0;gap:5px 18px}
       <li data-label="Submit the read">
         <span class="kicker">Server · io_uring</span>
         <h3>The kernel owns the hit buffer</h3>
-        <p>The server submits the read for ID 12. It can send ID 20 without waiting for a file completion.</p>
+        <p>The server checks for completed reads before writing. If ID 12 is ready, both replies can share one write. Here the hit is still pending, so the miss goes out alone.</p>
         <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
         <data value="live miss">GET 20 · Live · Miss ready · 13 B</data>
       </li>

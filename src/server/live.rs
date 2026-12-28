@@ -433,3 +433,60 @@ fn a_full_nak_queue_backpressures_only_its_own_stream() -> Result<()> {
     drained(&s);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn already_completed_hit_shares_a_write_with_a_nak_and_miss() -> Result<()> {
+    let (_tmp, mut s) = server(64, &["--initial-limit", "2"])?;
+    let mut peer = connect(&s)?;
+    s.accept()?;
+    s.admit(0, req(1, 1));
+    s.admit(0, req(2, 99));
+    s.admit(0, req(3, 2));
+    s.dispatch()?;
+    // Make the hit available deterministically. Only the test waits.
+    let mut fds = [interest(s.reads.fd(), libc::POLLIN)];
+    wait(&mut fds, 3000)?;
+    assert_ne!(fds[0].revents & libc::POLLIN, 0);
+    assert_eq!(s.conns[0].ready.len(), 2);
+    s.write_replies(&[0])?;
+
+    let mut body = [0; 64];
+    fixture::pattern(1, &mut body);
+    let mut bytes = [0; 3 * HEADER + 64];
+    peer.read_exact(&mut bytes)?;
+    assert_eq!(bytes[..HEADER], wire::header(3, Status::Rejected, 0));
+    assert_eq!(bytes[HEADER..2 * HEADER], wire::header(2, Status::Miss, 0));
+    assert_eq!(
+        bytes[2 * HEADER..3 * HEADER],
+        wire::header(1, Status::Hit, 64)
+    );
+    assert_eq!(bytes[3 * HEADER..], body);
+    assert_eq!((s.stats.output_calls, s.stats.grouped_calls), (1, 1));
+    assert_eq!((s.stats.completed, s.stats.naks_sent), (2, 1));
+    drained(&s);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn short_read_seen_before_output_resubmits_without_another_arrival() -> Result<()> {
+    let (_tmp, mut s) = server(64, &[])?;
+    let _peer = connect(&s)?;
+    s.accept()?;
+    // Simulate a truncated snapshot. Only 63 of 64 bytes remain.
+    s.index.get_mut(&3).unwrap().offset += 1;
+    s.admit(0, req(1, 3));
+    s.dispatch()?;
+    for _ in 0..2 {
+        let mut fds = [interest(s.reads.fd(), libc::POLLIN)];
+        wait(&mut fds, 3000)?;
+        assert_ne!(fds[0].revents & libc::POLLIN, 0);
+        s.write_replies(&[0])?;
+    }
+    assert!(s.conns[0].closed);
+    assert_eq!(s.stats.output_calls, 0);
+    assert_eq!((s.stats.io_errors, s.stats.canceled), (1, 1));
+    drained(&s);
+    Ok(())
+}

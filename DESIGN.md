@@ -14,7 +14,8 @@ past the client deadline.
 We sent a 52-byte write over a single TCP connection to a snapshot with
 4,096 records of 4 KiB each. ID 12 asked for key 783. ID 20 asked for
 key 4096, just past the end. We received the 13-byte miss for ID 20
-first, followed by the 4,109-byte hit for ID 12.
+first, followed by the 4,109-byte hit for ID 12. The table shows the
+case where the file read is still pending at the first socket write.
 
 | Step | What happens | Outstanding on the server |
 | --- | --- | ---: |
@@ -25,6 +26,12 @@ first, followed by the 4,109-byte hit for ID 12.
 | First write | The socket accepts the complete miss. The server records depth 2 and retires ID 20. | 1 |
 | File completion | The kernel returns ID 12's buffer. Its reply still needs a socket write. | 1 |
 | Last write | The socket accepts the final byte. The server records depth 1, retires ID 12 and measures the interval. | 0 |
+
+If the hit is ready immediately after submission, the server puts
+both replies in **one vectored write**. The miss still comes first.
+When the socket accepts all 4,122 bytes, the server retires the two
+GETs separately at depths 2 and 1. If the socket accepts only part
+of the hit, ID 12 keeps its slot until its last byte is written.
 
 A successful server write means the local socket accepted bytes. The
 client still has to receive and verify the reply. A later GET can
@@ -110,9 +117,13 @@ depth must fit the pool and a single connection may hold at most half
 the buffers. Empty hits, misses and rejection replies use inline headers.
 
 The server submits independent positional reads together. Each buffer
-has one owner. Short reads resume at the first missing byte. A stream
-can write up to 32 ready frames at once and resumes a partial frame
-before starting another. When a connection closes, the reactor releases
+has one owner. Before writing to TCP, the reactor checks the completion
+queue again without waiting. Newly ready hits can share a write with
+misses and NAKs. Short or interrupted reads are resubmitted before
+the reactor can sleep. A stream can write up to 32 ready frames at once
+and resumes a partial frame before starting another.
+
+When a connection closes, the reactor releases
 queued and ready work, then waits for any outstanding kernel reads
 before recycling their buffers and connection ID.
 

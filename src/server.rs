@@ -322,6 +322,21 @@ impl Server {
         Ok(())
     }
 
+    fn write_replies(&mut self, order: &[usize]) -> Result<()> {
+        // Cached reads can finish during submission. Pick up those hits
+        // before writing misses and NAKs, without waiting for slower reads.
+        if self.reads.pending() != 0 {
+            self.complete()?;
+            // A short or interrupted read may need another submission
+            // before the reactor can safely sleep in poll.
+            self.reads.flush()?;
+        }
+        for &conn in order {
+            self.write_ready(conn);
+        }
+        Ok(())
+    }
+
     // One nonblocking vectored write per stream per turn. Only already-ready
     // frames are included, in the order in which they became available.
     fn write_ready(&mut self, conn: usize) {
@@ -460,9 +475,7 @@ impl Server {
                 self.accept()?;
             }
             self.dispatch()?;
-            for &conn in &order {
-                self.write_ready(conn);
-            }
+            self.write_replies(&order)?;
             self.conns.retain(|_, c| !c.closed || c.outstanding > 0);
             if self.cfg.clients != 0 && self.accepted == self.cfg.clients && self.conns.is_empty() {
                 ensure!(
