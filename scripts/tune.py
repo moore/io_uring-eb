@@ -137,10 +137,46 @@ def check(ok, why):
         raise ValueError(why)
 
 
+def check_limits(plan, srv):
+    """Check each controller against the resources advertised at startup."""
+    stats = srv["stats"]
+    writers = srv["writers"]
+    if "gather" in plan:
+        check(len(writers) == plan["writers"], "writer count")
+        for key, bound in [("max_frames_per_write", plan["gather"]["frames"]),
+                           ("max_send_batch", plan["write_batch"])]:
+            check(max(w[key] for w in writers) == stats[key] <= bound, key)
+    if "receiver_idle" in srv:
+        check_idle(srv["receiver_idle"], plan["receive_polls"])
+    if "query_idle" in srv:
+        check_idle(srv["query_idle"], plan["query_spins"])
+        check(len(srv["writer_idle"]) == len(writers), "writer idle records")
+        for row in srv["writer_idle"]:
+            check_idle(row, plan["writer_spins"])
+    if "event_turn" in srv:
+        check(stats["max_ready_events"] <= srv["event_turn"]["bound"], "epoll capacity")
+        check(stats["max_read_bytes"] <= srv["read_bytes"]["bound"], "receive scratch")
+    for key in ("query_turn", "event_turn", "read_bytes", "receipt_turn", "accept_turn"):
+        if key in srv:
+            check(1 <= srv[key]["limit"] <= srv[key]["bound"], key)
+    for key in ("send_widths", "collect_turns", "output_turns"):
+        if key in srv:
+            check(len(srv[key]) == len(writers), key)
+            for row in srv[key]:
+                check(1 <= row["limit"] <= row["bound"], key)
+
+
+def check_idle(row, cap):
+    check(0 <= row["budget"] <= row["cap"] == cap, "idle budget")
+    check(row["hits"] <= row["polls"], "idle hits")
+    check(cap or not row["polls"], "polling disabled")
+
+
 def validate(d):
     c, srv = d["client"], d["server"]
     a, s, phases = srv["admission"], srv["stats"], d["phases"]
     n, _, _, size, _, target, rates = d["config"]["case"]
+    check_limits(d["hello"].get("tuning", {}), srv)
     check([x["load"] for x in phases] == rates, "phase mismatch")
     check(c["max_live_total"] is None and c["virtual_clients"] == n == s["max_connections"],
           "independent client or connection count changed")
@@ -286,6 +322,9 @@ def summarize(d):
                 writers=len(srv["writers"]), peak=s["max_outstanding"], limit=a["limit"],
                 mean_us=a["estimated_total_us"] / max(1, a["retired"]),
                 reads=s["max_reads"], send_group=s["ring_sends"] / max(1, s["ring_groups"]),
+                replies_per_send=s["completed"] / max(1, s["output_calls"]),
+                grouped_calls=s["grouped_calls"], peak_frames=s.get("max_frames_per_write"),
+                peak_events=s.get("max_ready_events"), peak_read_bytes=s.get("max_read_bytes"),
                 clocks=a["clock_reads"], completed=s["completed"], disk_bytes=d.get("disk_bytes"),
                 rss_kib=d.get("rss_kib"), cpu_rx=cpu[0], cpu_query=cpu[1], cpu_tx=sum(cpu[2:]),
                 process_cores=process_cores,

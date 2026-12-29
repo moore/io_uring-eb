@@ -1,11 +1,29 @@
 import tempfile
 import unittest
 from pathlib import Path
-from tune import CASES, placement, reached, service_threads, transitions
+from tune import CASES, check_limits, placement, reached, service_threads, transitions
 from tune_report import compare, report
 
 
 class Comparison(unittest.TestCase):
+    def test_reject_out_of_bounds_service_decisions(self):
+        plan = dict(writers=1, write_batch=8, gather=dict(frames=2), receive_polls=0)
+        counts = dict(max_frames_per_write=2, max_send_batch=6)
+        wait = dict(budget=0, cap=0, hits=0, polls=0)
+        srv = dict(stats=counts, writers=[counts], receiver_idle=wait)
+        check_limits(plan, srv)
+        counts["max_frames_per_write"] += 1
+        with self.assertRaisesRegex(ValueError, "max_frames_per_write"):
+            check_limits(plan, srv)
+        counts["max_frames_per_write"] -= 1
+        wait["polls"] = 1
+        with self.assertRaisesRegex(ValueError, "polling disabled"):
+            check_limits(plan, srv)
+        wait["polls"] = 0
+        srv["receipt_turn"] = dict(limit=65, bound=64)
+        with self.assertRaisesRegex(ValueError, "receipt_turn"):
+            check_limits(plan, srv)
+
     def test_pin_only_service_threads_in_role_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = []
