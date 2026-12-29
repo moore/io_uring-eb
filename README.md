@@ -35,7 +35,8 @@ the remaining pause plus expected round-trip time against its budget
 before sending. A low average round-trip time lets the client speed
 up again. There are no automatic retries.
 
-[How a GET works](DESIGN.md) · [Reactor and slow-client tests](docs/network.md) ·
+[How a GET works](DESIGN.md) · [Automatic tuning results](docs/tuning-results.md) ·
+[Reactor and slow-client tests](docs/network.md) ·
 [Silent refusal benchmarks](docs/network.md#silent-refusals) ·
 [Earlier window pacing results](DESIGN.md#window-pacing-experiment) ·
 [Silent refusals and sender backoff](DESIGN.md#refusing-a-get) ·
@@ -118,10 +119,12 @@ describes the startup probe and the fixed settings available for tests.
 
 ### Socket writers
 
-The listen message reports `tuning.writers`. The server considers the
-allowed CPU set, physical cores and local TCP costs. Writers share
-the admission and buffer limits. Each sizes its send groups from
-the number of ready sockets and never waits for a batch to fill.
+The listen message reports the cost estimate in `tuning.writer_hint`
+and the actual count in `tuning.writers`. The server compares local
+TCP and lookup costs, then limits writers by available cores and
+connections. Writers share the admission and buffer limits. Each
+sizes its send groups from the number of ready sockets and never
+waits for a batch to fill.
 
 The final JSON contains aggregate `stats` and a `writers` array.
 `output_calls` counts socket send operations and `grouped_calls` counts

@@ -1,5 +1,9 @@
 # Testing automatic server decisions
 
+Read the [integrated results](tuning-results.md) and
+[individual experiments](tuning-trials.md) for the measurements
+behind these choices.
+
 A successful GET is a verified hit or miss at the caller before its deadline.
 The server only observes local delivery and the return of each receipt. A
 small server residence estimate does not guarantee a timely answer. Always
@@ -32,13 +36,16 @@ Every comparison uses one client executable. Each trial starts a new
 server, uses separate persistent loopback connections, sends the same
 workload and reconciles server credits with the verified client responses.
 The script resumes completed observations only if configuration and
-both binary hashes still match.
+both binary hashes still match. When the server reports `writer_hint`,
+the runner recomputes it from the recorded costs. It checks the
+resulting writer count against the core and connection limits or
+the requested experimental override.
 
 The default is eight matched repetitions. Shuffle a block and reverse its
 order in the following block. Rotate physical server cores per seed.
 Give clients their own cores, using siblings for extra generators as
-needed. The explicit eight-core SMT test on an eight-core machine places
-clients on server siblings, even on a larger host. On smaller machines
+needed. The `smt`, `neighbors` and `shared` cases place clients on
+siblings of server CPUs, even on a larger host. On smaller machines
 use `--server-cores N` to change the affinity budget for every variant.
 Leave a core for generators or use `--share-cpus` to put them on
 server cores, preferring siblings. Sharing can move the bottleneck to
@@ -50,13 +57,29 @@ placement itself, use two labels for the same binary and options,
 and add `--unpin-variant NAME` for just the unpinned label. This test
 requires enough physical cores to pin every server role separately.
 
+To isolate interference with a local generator on an eight-core host,
+use `--cases apart smt --server-cores 4 --no-server-pinning`. Both
+cases run 1,024 clients against four server cores. In `apart`, the
+four generators have separate physical cores. In `smt` each runs
+on a sibling of a server CPU. Check the recorded CPU groups when
+comparing against a host with different topology.
+
+For a normal launch of both processes, use `--inherit-affinity`.
+The client and server inherit the caller's full CPU set. The runner
+skips taskset and per-thread pinning and records the allowed mask
+and actual physical core count. The case supplies the traffic mix
+and generator count. This measures the co-located application and
+load generator, including any scheduling interference between them.
+
 Use `--warm` for an identical warmup
 phase before a single steady phase, and omit it to measure startup and
 convergence. For a spike the comparison uses the middle phase, retaining
 the other phases for recovery analysis.
 
 The case table in [the runner](../scripts/tune.py) defines the load and
-the reserved validation scenarios. The storage cases ask Linux to evict
+the reserved validation scenarios. We reserved the last five cases
+after the first tests exposed sensitivity to small replies and CPU sharing.
+The storage cases ask Linux to evict
 only the generated disposable data file before each run. The `storage`
 and `cold` files are 256 MiB each. The `disk` case repeats `storage`
 with a 1 GiB file. Run these without `--warm`. Check observed disk read
@@ -138,6 +161,14 @@ individual stage after startup.
 | `--retire-every` | 10,000 | Sample at this many retirements or a full drain, whichever comes first |
 | `--outbound` | 67,108,864 | Maximum pooled response storage |
 | `--max-connections` | 4,096 | Maximum simultaneous streams, including disconnects that still own work |
+
+Start with the default measurement interval. A lower count gives
+the controller more opportunities to react during sustained load,
+but a single retirement gives a very noisy estimate. In the
+[clock and feedback experiment](tuning-results.md#what-costs-so-much-at-one-retirement)
+at 125 µs, measuring and adjusting on every retirement cut the
+working limit to three or four credits. A full drain always triggers
+a measurement even when the count interval is long.
 
 The **experiment build only** accepts the following controls. All other
 decisions remain automatic. Pin other settings as needed to isolate a
@@ -236,6 +267,12 @@ larger windows. Each variant still uses the same client settings.
 credits, and `stats.max_stream_outstanding` the most GETs held by one.
 The startup `per_connection` figure is the hard bound. The working
 allowance varies with active streams and free global credits.
+If a stream above its equal share sends a burst, let it borrow spare
+credits while more than one remains. Keep the last for peers at or
+below their share. A burst refused by this rule contributes to
+`rejected_stream`. When an eligible peer finds the whole server
+full, the refusal contributes to `rejected_global` and signals
+pressure to the admission controller.
 
 ## Choosing writers
 
@@ -247,16 +284,26 @@ Reserve a receiver and a query worker. At least one writer runs even
 when that means sharing a core. Use at most eight, the width of the
 notification mask, and at most one per permitted connection.
 
-Estimate writer demand by dividing the local send and drain cost by
-the slower of two stages and rounding up. The first stage checks epoll
+Compare the local send and drain cost `S` with the time `U` for the
+slower of two upstream stages. The first stage checks epoll
 readiness and receives one 26-byte request. The second looks up a key,
 writes a response header and copies up to 8 KiB from an anonymous
 memory file with a positional read. This estimates warm lookup and
 copy cost without asking a kernel worker to service an isolated read.
-Skip it when all values are empty. Take the smaller of that demand and the available
-writer count. Missing topology or socket timing falls back to one
-writer. These probes do not measure external RTT or remote network
-bandwidth. A connection's writer never changes while the server runs.
+Skip it when all values are empty.
+
+If `S <= U`, use one writer. With evenly distributed work, adding
+writer `n` saves about `S / (n − 1) − S / n` per GET. Stop at the
+first `n` where the saving is at most `U`. Include that writer to
+allow for uneven traffic across sockets. For instance, when `S` is
+nine times `U`, the third writer saves 1.5 upstream intervals and
+the fourth saves 0.75, so the estimate is four.
+
+The startup report gives the estimate in `writer_hint`, capped at
+eight. The actual `writers` count also respects the CPU and connection
+limits. Missing topology or socket timing falls back to one writer.
+These probes do not measure external RTT or remote network bandwidth.
+A connection's writer never changes while the server runs.
 
 ## Sends across sockets
 
@@ -404,6 +451,19 @@ CPU lists, workload, kernel, seed, client and server hashes and overrides.
   includes both network directions. A missing response contributes a
   timeout and has no answer time. `timeout_pct` uses sent GETs as its
   denominator. `payload_s` counts useful bytes per second.
+- `direct_sends` and `ring_sends` count socket operations. Their sum is
+  the total output call count. `ring_send_pct` gives the percentage
+  using io_uring. `ring_enters` counts entries into the socket rings.
+  Either path can gather multiple replies for one peer. Use
+  `replies_per_send` to see how often that helped. None of these
+  fields counts TCP packets.
+- `min_sent` and `median_sent` compare stream activity over the whole
+  run. `sent_fairness` is Jain's index for the counts sent by each
+  client. Divide the squared total by the stream count times the sum
+  of squared counts. Equal positive counts score 1. Half the streams
+  sending equal counts and the rest silent score 0.5. All silent
+  leaves the field blank. Sent GETs include unanswered and late work.
+  There is no per-stream measure of timely completions in this client.
 - `cpu_us` divides sampled application-thread CPU time by timely goodput.
   `cpu_us_per_completion` also includes late verified replies in the
   denominator. These estimates combine mid-phase CPU with phase rates.
