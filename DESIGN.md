@@ -112,8 +112,10 @@ limits growth. The absolute channel bounds always apply.
 ## Bounded resources
 
 [The server](src/server.rs) uses one receiver, one query worker and
-one to eight writers. It estimates the number of writers needed to
-match the receiver using disposable TCP exchanges. It reserves CPU for
+one to eight writers. It compares the estimated saving from each
+additional writer with the slower of receiving and looking up a GET.
+The [startup probes](docs/autotuning.md#choosing-writers) use
+disposable TCP sockets and an anonymous memory file. It reserves CPU for
 the first two roles, counts physical cores in the allowed set, respects
 the process parallelism estimate and starts at least one writer.
 One byte tracks writers needing notification, limiting the set to eight.

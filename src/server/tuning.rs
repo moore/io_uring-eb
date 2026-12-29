@@ -116,19 +116,33 @@ impl Calibration {
         }
     }
 
+    fn writer_hint(&self) -> Option<usize> {
+        let send = self.send_ns?;
+        let upstream = self.receive_ns?.max(self.query_ns.unwrap_or(0));
+        if send <= upstream {
+            return Some(1);
+        }
+        // Evenly splitting the measured cost over n writers saves
+        // send/(n-1) - send/n per GET over n-1 writers. Stop at the
+        // first saving no greater than one upstream service interval.
+        // Include that writer to leave room for uneven socket loads.
+        // Compare products so rounding cannot move the crossover.
+        let count = (2..MAX_WRITERS)
+            .find(|&n| u128::from(send) <= u128::from(upstream) * n as u128 * (n - 1) as u128)
+            .unwrap_or(MAX_WRITERS);
+        Some(count)
+    }
+
     fn writers(&self, connections: usize) -> usize {
-        let (Some(send), Some(receive), Some(cores)) =
-            (self.send_ns, self.receive_ns, self.allowed_cores)
-        else {
-            return 1;
-        };
-        // Reserve a receiver and query worker. Select the smallest set
-        // that can match the slower pipeline stage, within the
-        // process's CPU allocation. Never reassign a live socket.
-        let spare = cores.min(self.parallelism).saturating_sub(2).max(1);
-        let pipeline_ns = self.query_ns.unwrap_or(0).max(receive);
-        let demand = send.div_ceil(pipeline_ns).min(MAX_WRITERS as u64) as usize;
-        demand.min(spare).min(connections).max(1)
+        // Reserve a receiver and a query worker within the process's
+        // CPU allocation. Never reassign a live socket.
+        let cores = self.allowed_cores.unwrap_or(1).min(self.parallelism);
+        let spare = cores.saturating_sub(2).max(1);
+        self.writer_hint()
+            .unwrap_or(1)
+            .min(spare)
+            .min(connections)
+            .max(1)
     }
 
     // The cost includes draining the peer and is an approximate pace.
@@ -234,6 +248,7 @@ pub(super) struct Plan {
     pub writer_spins: usize,
     pub fixed_writer_spin: bool,
     pub per_connection: usize,
+    pub writer_hint: Option<usize>,
     pub writers: usize,
     pub write_batch: usize,
     pub fixed_batch: bool,
@@ -437,6 +452,7 @@ impl Plan {
             )?,
             gather,
             fallbacks,
+            writer_hint: calibration.writer_hint(),
             calibration,
             frame_bytes,
             buffers,
@@ -492,6 +508,32 @@ mod tests {
     }
 
     #[test]
+    fn extra_writer_savings_follow_measured_costs_and_keep_one_at_parity() {
+        let mut probe = Calibration {
+            receive_ns: Some(1000),
+            ..Default::default()
+        };
+        assert_eq!(probe.writer_hint(), None);
+        for (send, count) in [
+            (500, 1),
+            (1000, 1),
+            (1001, 2),
+            (2000, 2),
+            (2001, 3),
+            (6000, 3),
+            (6001, 4),
+            (12000, 4),
+            (12001, 5),
+            (u64::MAX, MAX_WRITERS),
+        ] {
+            probe.send_ns = Some(send);
+            assert_eq!(probe.writer_hint(), Some(count));
+        }
+        probe.query_ns = Some(u64::MAX - 1);
+        assert_eq!(probe.writer_hint(), Some(2));
+    }
+
+    #[test]
     fn writer_selection_reserves_cpu_and_obeys_the_process_budget() {
         let mut probe = Calibration {
             parallelism: 16,
@@ -508,14 +550,17 @@ mod tests {
         assert_eq!(probe.writers(4096), 1);
         probe.parallelism = 16;
         probe.allowed_cores = Some(16);
-        assert_eq!(probe.writers(4096), 5);
+        assert_eq!(probe.writers(4096), 3);
         probe.query_ns = Some(4500);
         assert_eq!(probe.writers(4096), 2);
         probe.query_ns = None;
         probe.receive_ns = Some(500);
+        assert_eq!(probe.writers(4096), 5);
+        probe.receive_ns = Some(100);
         assert_eq!(probe.writers(4096), MAX_WRITERS);
-        probe.send_ns = Some(300);
+        probe.send_ns = Some(90);
         assert_eq!(probe.writers(4096), 1);
+        probe.send_ns = Some(9000);
         probe.allowed_cores = None;
         assert_eq!(probe.writers(4096), 1);
     }
