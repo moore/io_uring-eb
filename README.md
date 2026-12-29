@@ -10,7 +10,9 @@ sleep in `epoll`.
 
 One admission policy limits GETs across the entire pipeline. The
 receiver estimates mean server time when the last outstanding GET
-retires or after 10,000 retirements, whichever comes first.
+retires or after 10,000 retirements, whichever comes first. Set
+`--retire-every N` to change the count. A full drain always ends the
+measurement.
 
 Each client enforces its own deadline. A slow GET may finish on the server
 after the client stops waiting. Only a complete, verified hit or confirmed

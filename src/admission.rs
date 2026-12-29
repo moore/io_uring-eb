@@ -6,13 +6,14 @@ use anyhow::{Result, ensure};
 use clap::Args;
 use serde::Serialize;
 
-const INTERVAL: u64 = 10_000;
-
 #[derive(Args, Debug)]
 pub struct Options {
     /// Target mean time from admission to retirement, in microseconds.
     #[arg(long, default_value_t = 700, value_parser = clap::value_parser!(u64).range(1..=60_000_000))]
     pub target_us: u64,
+    /// Retirements per measurement. A full drain always ends a measurement.
+    #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u32).range(1..))]
+    pub retire_every: u32,
     /// Upper bound on admitted GETs across all connections.
     #[arg(long, default_value_t = 128)]
     pub max_outstanding: usize,
@@ -24,6 +25,7 @@ pub struct Options {
 #[derive(Debug, Serialize)]
 pub struct Admission {
     target_us: u64,
+    retire_every: u32,
     initial: usize,
     ceiling: usize,
     limit: usize,
@@ -46,6 +48,8 @@ pub struct Admission {
     drains: u64,
     count_windows: u64,
     clock_reads: u64,
+    pressure_windows: u64,
+    busy_us: u128,
     last_mean_us: Option<u64>,
     estimated_total_us: u128,
 }
@@ -64,6 +68,7 @@ impl Admission {
         );
         Ok(Self {
             target_us: options.target_us,
+            retire_every: options.retire_every,
             initial,
             ceiling,
             limit: initial,
@@ -80,6 +85,8 @@ impl Admission {
             drains: 0,
             count_windows: 0,
             clock_reads: 0,
+            pressure_windows: 0,
+            busy_us: 0,
             last_mean_us: None,
             estimated_total_us: 0,
         })
@@ -92,11 +99,11 @@ impl Admission {
     // Only a positive-budget request can reach this point. A saturated
     // peer alone must not create demand for a bigger global limit.
     pub fn admit(&mut self, stream_room: bool) -> bool {
-        if self.outstanding >= self.limit {
-            self.pressure = true;
+        if !stream_room {
             return false;
         }
-        if !stream_room {
+        if self.outstanding >= self.limit {
+            self.pressure = true;
             return false;
         }
         if self.outstanding == 0 {
@@ -112,7 +119,7 @@ impl Admission {
         self.depth_sum += self.outstanding as u64;
         self.outstanding -= 1;
         self.exits += 1;
-        if self.outstanding != 0 && self.exits < INTERVAL {
+        if self.outstanding != 0 && self.exits < u64::from(self.retire_every) {
             return;
         }
 
@@ -143,6 +150,8 @@ impl Admission {
         let mean = (area / n) as u64;
         self.last_mean_us = Some(mean);
         self.estimated_total_us += area;
+        self.pressure_windows += u64::from(self.pressure);
+        self.busy_us += elapsed_us;
         self.retired += self.exits;
 
         // Preserve the 10% dead band and bounded movement of the limit.
@@ -174,10 +183,42 @@ mod tests {
     fn policy() -> Admission {
         Admission::new(&Options {
             target_us: 700,
+            retire_every: 10_000,
             max_outstanding: 128,
             initial_limit: None,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_stream_with_no_room_does_not_signal_global_pressure() {
+        let mut a = policy();
+        a.limit = 1;
+        assert!(a.admit(true));
+        assert!(!a.admit(false));
+        assert!(!a.pressure);
+        a.retire();
+        assert_eq!(a.pressure_windows, 0);
+        assert!(a.admit(true));
+        assert!(!a.admit(true));
+        a.retire();
+        assert_eq!(a.pressure_windows, 1);
+    }
+
+    #[test]
+    fn configurable_count_preserves_shared_clock_edges_and_drain_precedence() {
+        for count in [1, 2, 7] {
+            let mut a = policy();
+            a.retire_every = count;
+            assert!(a.admit(true));
+            for _ in 1..=2 * count {
+                assert!(a.admit(true));
+                a.retire();
+            }
+            a.retire();
+            assert_eq!((a.clock_reads, a.count_windows, a.drains), (4, 2, 1));
+            assert_eq!(a.retired, 2 * u64::from(count) + 1);
+        }
     }
 
     #[test]
@@ -253,6 +294,7 @@ mod tests {
     fn smaller_ceiling_clips_the_start_and_bounds_admissions() {
         let mut opts = Options {
             target_us: 700,
+            retire_every: 10_000,
             max_outstanding: 2,
             initial_limit: None,
         };

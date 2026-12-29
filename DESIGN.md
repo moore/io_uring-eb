@@ -49,14 +49,16 @@ no sampling thread, periodic wakeup or per-request timestamp.
 2. For each receipt, the receiver samples the outstanding count
    immediately before releasing the GET. Canceled GETs occupied capacity
    and count toward this sample. Refusals are excluded.
-3. On a **full drain** or the **10,000th retirement** in the current
+3. On a **full drain** or the **Nth retirement** in the current
    interval, the server reads the clock and updates its estimate and
    limit. If work remains, this same reading starts the next interval.
    A drain resets the count and excludes idle time before the next GET.
    If both conditions coincide, the controller counts one drain.
+   `--retire-every` sets N in the range 1 through 4,294,967,295
+   (default 10,000).
 
 For a fully drained run, clock reads equal twice the number of drains
-plus the number of 10,000-GET boundaries with work remaining. Under
+plus the number of count boundaries with work remaining. Under
 light load, each isolated GET gets a start and end reading. Under
 sustained load, many GETs share each reading.
 
@@ -83,7 +85,8 @@ no new measurement. The hard capacity limits still apply.
 
 The starting limit is 32, clipped to the ceiling. The default ceiling
 is 128 and the target is 700 µs. Pressure means a positive-budget
-arrival encountered the global limit during the interval.
+arrival encountered the global limit during the interval and otherwise
+had room on its stream.
 
 - Above 110% of target, reduce the limit if there was pressure or the
   estimated average depth reached half the current limit. Use the
@@ -195,8 +198,12 @@ If the ring or file buffers are temporarily full, the worker holds
 already admitted GETs in order. They retain their admission slots.
 The worker can still cancel work from disconnected streams.
 
-`rejected_full` counts capacity refusals. Its subset `rejected_blocked`
-counts refusals with blocked output on the stream or across the pool.
+`rejected_full` counts capacity refusals. Three disjoint reasons add up
+to this total. Count blocked output first in `rejected_blocked`, a full
+stream next in `rejected_stream` and only the rest in `rejected_global`.
+Only the last group can trigger growth. `pressure_windows` counts
+measurement intervals with such arrivals and `busy_us` sums the measured
+durations, excluding idle gaps.
 `expired_on_arrival` counts zero budgets separately. `max_queued` samples
 the job FIFO and held GETs. `max_outstanding` covers the whole admitted pipeline.
 `blocked_writes` counts would-block events. `max_blocked_streams` and

@@ -68,7 +68,8 @@ and whether output on the stream is blocked.
 A blocked stream cannot admit another GET until it becomes writable.
 If blocked streams hold every read buffer, the server also refuses
 new arrivals before lookup. It estimates mean time on a full drain
-or after 10,000 retirements and adjusts capacity from that estimate.
+or after a configured number of retirements (default 10,000) and adjusts
+capacity from that estimate.
 The client decides whether the complete reply arrived on time.
 
 **Refusal is silent.** The receiver consumes the complete request, counts

@@ -175,6 +175,8 @@ fn one_policy_and_valid_limits() {
     );
     for args in [
         &["--target-us", "0"][..],
+        &["--retire-every", "0"],
+        &["--retire-every", "4294967296"],
         &["--clock", "precise"],
         &["--predict-budget"],
         &["--server-batch", "full"],
@@ -1013,6 +1015,7 @@ fn a_full_get_queue_does_not_block_reads_or_reserve_extra_credit() -> Result<()>
     assert_eq!(s.worker.jobs.capacity(), Some(1));
     assert_eq!(s.worker.jobs.len(), 1);
     assert_eq!(s.front.stats.rejected_full, 1000);
+    assert_eq!(s.front.stats.rejected_global, 1000);
     assert_eq!(s.front.conns[1].outstanding, 0);
     s.dispatch()?;
     s.step_writer()?;
@@ -1025,6 +1028,26 @@ fn a_full_get_queue_does_not_block_reads_or_reserve_extra_credit() -> Result<()>
     next.read_exact(&mut reply)?;
     assert_eq!(reply, wire::header(1002, Status::Miss, 0));
     assert_eq!(s.front.stats.completed, 2);
+    drained(&s);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn a_full_stream_cannot_grow_global_admission() -> Result<()> {
+    let (_tmp, mut s) = server(0, &["--per-connection", "1", "--initial-limit", "1"])?;
+    let mut first = connect(&s)?;
+    s.front.accept()?;
+    s.admit(0, req(1, 99))?;
+    s.admit(0, req(2, 99))?;
+    s.dispatch()?;
+    s.step_writer()?;
+    first.read_exact(&mut [0; HEADER])?;
+    let a = serde_json::json!(s.front.admission);
+    assert_eq!(a["pressure_windows"], 0);
+    assert_eq!(a["limit"], 1);
+    assert_eq!(s.front.stats.rejected_stream, 1);
+    assert_eq!(s.front.stats.rejected_global, 0);
     drained(&s);
     Ok(())
 }

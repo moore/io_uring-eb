@@ -32,6 +32,8 @@ pub(super) struct Stats {
     pub expired_on_arrival: u64,
     pub rejected_full: u64,
     pub rejected_blocked: u64,
+    pub rejected_stream: u64,
+    pub rejected_global: u64,
     pub max_connections: usize,
     pub fd_limit_pauses: u64,
     pub completed: u64,
@@ -206,12 +208,16 @@ impl Front {
         let c = &mut self.conns[conn];
         let blocked = c.peer.blocked.load(Acquire)
             || shared.blocked_buffers.load(Acquire) >= self.cfg.buffers;
-        if !self
-            .admission
-            .admit(!blocked && c.outstanding < self.per_stream)
-        {
+        let stream_full = c.outstanding >= self.per_stream;
+        if !self.admission.admit(!blocked && !stream_full) {
             self.stats.rejected_full += 1;
-            self.stats.rejected_blocked += u64::from(blocked);
+            if blocked {
+                self.stats.rejected_blocked += 1;
+            } else if stream_full {
+                self.stats.rejected_stream += 1;
+            } else {
+                self.stats.rejected_global += 1;
+            }
             return Ok(());
         }
         c.outstanding += 1;
@@ -313,6 +319,10 @@ impl Front {
             self.conns.is_empty()
                 && self.receipts.is_empty()
                 && self.admission.outstanding() == 0
+                && self.stats.rejected_full
+                    == self.stats.rejected_blocked
+                        + self.stats.rejected_stream
+                        + self.stats.rejected_global
                 && self.stats.admitted == self.stats.completed + self.stats.canceled
                 && self.stats.received
                     == self.stats.admitted
