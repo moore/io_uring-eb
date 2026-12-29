@@ -118,6 +118,7 @@ fn deliver<T>(tx: &Sender<T>, item: T) -> Result<()> {
 }
 
 struct Shared {
+    useful: AtomicUsize,
     receive: Bell,
     query: Bell,
     write: Vec<Bell>,
@@ -205,6 +206,7 @@ impl Server {
         let worker = Worker::new(index, reads, depth, work, replies, free)?;
         let front = Front::new(cfg, plan, admission, jobs, done)?;
         let shared = Shared {
+            useful: AtomicUsize::new(front.admission.limit()),
             receive: Bell::new(&front.reactor)?,
             query: Bell::new(&worker.reactor)?,
             write: writers

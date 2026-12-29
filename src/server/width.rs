@@ -36,22 +36,30 @@ impl Width {
     // before reducing it. Keep the range geometric to avoid chasing
     // every change in occupancy.
     pub fn observe(&mut self, demand: usize) {
+        self.observe_bounded(demand, self.bound);
+    }
+
+    pub fn observe_bounded(&mut self, demand: usize, useful: usize) -> bool {
         if self.fixed || demand == 0 {
-            return;
+            return false;
         }
-        self.peak = self.peak.max(demand.min(self.bound));
+        let cap = self.bound.min(useful.max(1));
+        let contracted = self.limit > cap;
+        self.peak = self.peak.max(demand).min(cap);
         self.left -= 1;
-        if self.left == 0 || self.peak > self.limit {
+        if contracted || self.left == 0 || self.peak > self.limit {
             let next = self
                 .peak
                 .next_power_of_two()
-                .clamp(self.limit.div_ceil(2), (2 * self.limit).min(self.bound));
+                .clamp(self.limit.div_ceil(2), 2 * self.limit)
+                .min(cap);
             self.increases += u64::from(next > self.limit);
             self.decreases += u64::from(next < self.limit);
             self.limit = next;
             self.left = self.bound;
             self.peak = 0;
         }
+        contracted
     }
 }
 
@@ -86,5 +94,19 @@ mod tests {
                 assert_eq!(width.limit, initial);
             }
         }
+    }
+
+    #[test]
+    fn read_depth_cannot_grow_past_the_learned_admission_limit() {
+        let mut width = Width::new(64, 512, false);
+        assert!(width.observe_bounded(100, 23));
+        assert_eq!(width.limit, 23);
+        assert!(!width.observe_bounded(100, 23));
+        assert_eq!(width.limit, 23);
+        assert!(!width.observe_bounded(100, 40));
+        assert_eq!(width.limit, 40);
+        let mut fixed = Width::new(64, 64, true);
+        assert!(!fixed.observe_bounded(100, 23));
+        assert_eq!(fixed.limit, 64);
     }
 }

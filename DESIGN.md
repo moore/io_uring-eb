@@ -195,7 +195,10 @@ capacities. An empty-only snapshot uses a single entry. Initially allow
 half of the starting GETs to be reading at once, rounded up. The worker
 observes the pending reads plus deferred work with available buffers.
 The [read limit](src/server/width.rs) grows when there is excess demand
-and contracts after repeated underuse. The ring never needs resizing.
+and contracts after repeated underuse. When more outstanding GETs
+stop helping throughput or residence rises above target, the receiver
+publishes its new limit once per retirement turn. The worker caps its
+next depth estimate at that limit. The ring never needs resizing.
 Contraction leaves in-flight reads and their memory alone.
 
 Short or interrupted file reads are resubmitted before the worker

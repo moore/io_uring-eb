@@ -140,7 +140,11 @@ stall an inline miss unless a prior GET is already waiting for a slot.
 The depth controller counts only turns starting at least one read.
 If runnable demand exceeds the current width, grow by at most a factor
 of two for the next turn. Otherwise, after one sample per physical slot, round
-peak demand up to a power of two and reduce by at most half.
+peak demand up to a power of two and reduce by at most half. Cap both
+adjustments by the latest admission limit. A drop below the current
+read depth can cut the limit immediately, even by more than half.
+`stats.read_contractions` counts these contractions. The hint carries
+no ownership information and never cancels an issued read.
 
 ## Stream sharing
 

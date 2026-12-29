@@ -182,6 +182,7 @@ impl Front {
     }
 
     pub(super) fn retire(&mut self, shared: &Shared) -> Result<()> {
+        let previous = self.admission.limit();
         for _ in 0..BATCH * 4 {
             let Ok(Receipt { conn, sent }) = self.receipts.try_recv() else {
                 break;
@@ -205,6 +206,13 @@ impl Front {
                 self.conns.remove(conn);
                 self.waiting_for_fd = false;
             }
+        }
+        if previous != self.admission.limit() {
+            // A scalar performance hint. Job and receipt channels
+            // continue to synchronize ownership and memory.
+            shared
+                .useful
+                .store(self.admission.limit(), std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }

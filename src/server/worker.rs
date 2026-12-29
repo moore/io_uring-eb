@@ -24,6 +24,7 @@ use crate::{
 pub(super) struct Stats {
     pub file_reads: u64,
     pub max_reads: usize,
+    pub read_contractions: u64,
     pub max_buffers: usize,
     pub allocated_buffers: usize,
     pub buffer_stalls: u64,
@@ -179,7 +180,13 @@ impl Worker {
         if self.stats.file_reads != before {
             // A buffer shortage cannot be relieved by deeper reads.
             let deferred = self.held.len().min(self.reads.available());
-            self.depth.observe(self.reads.pending() + deferred);
+            // Reuse the receiver's throughput and residence decisions.
+            // A stale hint can change the next batch but never its safety.
+            let useful = shared.useful.load(std::sync::atomic::Ordering::Relaxed);
+            self.stats.read_contractions += u64::from(
+                self.depth
+                    .observe_bounded(self.reads.pending() + deferred, useful),
+            );
         }
         // Signal only the writers that received work in this turn.
         while self.notify != 0 {
