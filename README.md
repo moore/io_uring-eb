@@ -1,87 +1,150 @@
-# Read-only GETs with io_uring
+# uring-kv
 
-A Linux server reads immutable values from a file over persistent TCP
-connections. One thread accepts connections and decides admission,
-one looks up keys and submits `io_uring` file reads, and the server
-selects a set of writers at startup. Each connection has one writer
-for its whole lifetime. Writers submit ready sockets together through
-`io_uring`. A lone socket gets a direct vectored write.
+`uring-kv` is an experimental read-only key-value server for Linux,
+written in Rust. It serves GETs over persistent TCP connections using
+`epoll` for readiness and `io_uring` for file reads and batched socket
+sends. The experiment asks **how much work should the server accept
+to maximize the number of correct answers that arrive on time?**
 
-`epoll` tells the receiver when to accept or read and tells a writer
-when a blocked socket can make progress. The query worker can wait
-on its file ring and its wakeup descriptor together in `epoll`.
-Before sleeping, workers can briefly check for more work. No lock is
-held across those checks.
+A 26-byte request can produce a 4,109-byte reply for a 4 KiB value.
+The input queue can be empty while slow readers still hold up megabytes
+of output. The server therefore counts each GET through the last byte
+of the socket write and adjusts how many GETs it admits based on how
+quickly they finish. A load generator measures what reaches each client
+before its deadline.
 
-One admission policy limits GETs across the entire pipeline. The
-receiver estimates mean server time when the last outstanding GET
-retires or after 10,000 retirements, whichever comes first. Set
-`--retire-every N` to change the count. A full drain always ends the
-measurement.
+The server reads one immutable snapshot of 64-bit keys and byte strings.
+Keeping the data fixed lets us isolate queueing, file I/O and TCP costs.
+Use a trusted network. There are no updates, replication, authentication
+or TLS.
 
-Each client enforces its own deadline. A slow GET may finish on the server
-after the client stops waiting. Only a complete, verified hit or confirmed
-miss received on time counts toward useful throughput.
+[Quick start](#try-it-locally) · [Request path](#follow-one-get) ·
+[Run a benchmark](#measure-backpressure) · [Results](docs/tuning-results.md) ·
+[Use your own data](#serve-your-own-values)
 
-**The server silently drops GETs it cannot admit.** A refusal adds no
-query work or reply traffic. A missing reply leaves the outcome unknown.
-Only a verified miss tells the caller that a key is absent.
+## Try it locally
 
-Each benchmark connection represents one independent virtual client.
-It releases a slot on a complete reply or expiry. A timeout removes
-a quarter of the window, rounded up, once per group already in flight.
-At one slot it doubles the nominal interval between sends. The client checks
-the remaining pause plus expected round-trip time against its budget
-before sending. A low average round-trip time lets the client speed
-up again. There are no automatic retries.
-
-[How a GET works](DESIGN.md) · [Automatic tuning results](docs/tuning-results.md) ·
-[Reactor and slow-client tests](docs/network.md) ·
-[Silent refusal benchmarks](docs/network.md#silent-refusals) ·
-[Earlier window pacing results](DESIGN.md#window-pacing-experiment) ·
-[Silent refusals and sender backoff](DESIGN.md#refusing-a-get) ·
-[Step through two GETs](docs/get-lifecycle.html) ·
-[File and wire formats](SPEC.md)
-
-## Run it
-
-Use stable Rust and Python 3 on Linux with permission to use `io_uring`
-and loopback TCP. From the repository root, as an ordinary user, run
+Use Linux with a recent stable Rust toolchain (Cargo and Rust 2024),
+Python 3 and permission to use `io_uring` and loopback TCP. Run from
+the repository root as an ordinary user.
 
 ```sh
 python3 examples/retire.py
 ```
 
-The [example](examples/retire.py) builds the release binary, checks five
-lookups across two batches on one connection, then uses the Rust client
-for a three-second load test. It uses temporary snapshots and loopback
-ports and stops the servers when done. If `io_uring_setup` fails with
-`Operation not permitted`, use a Linux session that allows the syscall.
+The [example](examples/retire.py) builds a release binary and runs two
+checks on temporary snapshots and private loopback ports.
 
-The lookup check allows 100 ms per batch. The benchmark targets
-**20k → 450k → 20k GETs/s** in total across eight connections, with
-4 KiB values. Each virtual client has **2 ms including congestion
-pacing and the complete reply**. The example shows local rejections,
-actual sends, timely answers, late answers and timeouts. Answer p99
-includes late hits and misses.
+1. It sends five GETs over one connection. The first batch asks for keys
+   `[7, 99, 7]` and gets coffee, a miss and coffee. The second asks for
+   `[42, 53]` and gets tea and an empty value. An empty value is a hit.
+2. It runs eight independent clients for three one-second phases. The
+   aggregate rate ceiling goes from 20,000 to 450,000 GETs/s and back
+   to 20,000. Compare **sent**, **timely** and **answer p99** in the
+   middle row, then look at how the server's admission limit changed.
 
-To see how a tighter server target changes the limit, run
-`python3 examples/retire.py --target-us 125`. The client still allows 2 ms.
-To sample more frequently under load, use
-`python3 examples/retire.py --retire-every 1000`. Both options apply
-only to the server in the load test.
+The first check allows 100 ms per batch. The load test gives each GET
+2 ms. Try `python3 examples/retire.py --target-us 125` to lower the
+server's mean target from 700 to 125 µs with the same client deadline.
 
-## Run the commands separately
+If `io_uring_setup` returns `Operation not permitted`, check whether
+your kernel or sandbox allows an ordinary process to create a ring.
+The server needs a working file ring even on loopback.
 
-Build a fixture in a new directory and start the server.
+## Follow one GET
+
+At startup the server loads `index.bin` into a hash map from key to
+file offset and length. Values stay in `records.bin`. The server opens
+that file for buffered reads, so a hot value can come from the Linux
+page cache. Keep both files unchanged while the server runs.
+
+```text
+TCP → receiver → admitted GETs → query worker → replies → writers → TCP
+         ↑                            ↕                     │
+         │                    io_uring file reads           │
+         └─────────── completion or cancellation ───────────┘
+```
+
+1. **Receive.** One [receiver](src/server/receive.rs) uses `epoll` and
+   nonblocking reads. A connection can carry many GETs. Each has a
+   request ID, a remaining budget in microseconds and a length-prefixed
+   key. A partial frame waits on that connection without taking a slot.
+2. **Admit.** For each complete GET, the receiver checks for a positive
+   budget, available global and per-connection slots, and blocked
+   output. Each accepted GET gets its own entry in a bounded FIFO,
+   even if several arrived in one read.
+3. **Look up.** One [query worker](src/server/worker.rs) checks the
+   index. A miss or an empty hit needs only a 13-byte reply header.
+   For a nonempty hit, the worker submits a positional read through
+   [the file ring](src/transfer.rs) into a reusable response buffer.
+   It can process other lookups while that read is in flight. A later
+   miss can finish before an earlier hit.
+4. **Send.** Each connection belongs to one [writer](src/server/send.rs)
+   for its lifetime. A writer can combine ready replies on one socket
+   with a vectored write and submit sends for several ready sockets
+   together through `io_uring`. It sends directly for a lone socket.
+   It never waits to fill a batch. A blocked socket waits for
+   `EPOLLOUT` while other streams continue.
+5. **Retire.** When the local socket accepts the whole frame, or the
+   GET is canceled, the writer sends an internal receipt. The receiver
+   releases the slot when it processes that receipt. The client may
+   still be waiting for bytes. It matches complete replies by ID.
+
+The threads exchange work through bounded channels. Each can briefly
+poll for more work before sleeping in `epoll_wait`. An `eventfd` wakes
+a sleeping consumer when another thread has work for it.
+
+Open the [two-GET walkthrough](docs/get-lifecycle.html) locally in a
+browser to step through the queues. The page embeds its data.
+
+## What happens under load?
+
+**The server silently refuses work it cannot admit.** It consumes the
+request and continues parsing the stream. This saves the file lookup
+and a socket send when output is already expensive. Only a miss reply
+establishes that a key is absent. A timeout means the outcome is
+unknown. An admitted GET can still finish late.
+
+### Server admission
+
+The [admission controller](src/admission.rs) targets **700 µs of mean
+time from admission to retirement**. It samples the outstanding count
+at each retirement. It reads the clock when work starts and again at
+a full drain or after 10,000 retirements, whichever comes first. This
+spreads the cost of a clock read across many GETs under sustained load.
+
+```text
+estimated mean residence time = mean sampled depth × busy time / retirements
+```
+
+The controller can shrink the limit when this estimate is high or try
+more slots under pressure. The estimate excludes time waiting in TCP
+before admission and ends without confirming remote delivery. The
+server never rechecks the deadline of a running GET.
+
+### Client backoff
+
+Each benchmark connection has its own send window. A full window stops
+generation, so unsent requests never form a backlog. The client skips
+a submission if its expected pacing delay plus round trip would exhaust
+the **2 ms deadline**. A reply or timeout frees a slot once. Timeouts
+shrink the window, then slow the send rate at one slot. Timely replies
+allow recovery. There are no automatic retries.
+
+## Run the server and client separately
+
+In one terminal, create a fresh test snapshot and start the server.
+The default fixture has keys 0 through 4,095 and 4 KiB per value.
 
 ```sh
 cargo build --locked --release
-target/release/uring-kv build target/example
-target/release/uring-kv serve target/example
+work=$(mktemp -d target/demo.XXXXXXXX)
+target/release/uring-kv build "$work/fixture"
+target/release/uring-kv serve "$work/fixture" --clients 10
 ```
 
-In another terminal, try a hit, a miss and the verified load test.
+Wait for the JSON line with `listen` and `tuning`. In a second terminal
+at the repository root, run the following commands.
 
 ```sh
 target/release/uring-kv get 23
@@ -89,144 +152,115 @@ target/release/uring-kv get 4096
 target/release/uring-kv bench --rates 20000,450000,20000
 ```
 
-Each `get` opens one connection. The benchmark reuses eight connections
-across all phases. By default the server listens on `127.0.0.1:7070`
-until stopped. Use `--clients 10` for the three commands above, or
-`--clients 8` for just the benchmark, to print final counters and exit
-after those connections drain.
+Expect `Hit key=23 bytes=4096`, `Miss key=4096 bytes=0`, then benchmark
+JSON lines. Each `get` opens one connection. The benchmark reuses eight
+across all phases. With `--clients 10` the server prints final counters
+and exits after all ten connections close and their work drains. Omit
+`--clients` to keep serving. All commands default to `127.0.0.1:7070`.
+Use the same `--addr` on both ends to change the address. If you change
+`--records` or `--bytes` at build time, pass the same values to `bench`.
 
-`--max-connections` limits simultaneous streams (default 4,096, maximum
-65,536). This is independent of the GET limit. If the process runs out
-of descriptors, the server waits for a connection to close before
-accepting another. Check `ulimit -n` on both ends before a large test.
+### Server settings
 
-The server estimates its starting limit and tests whether extra slots
-increase throughput under pressure. A busy connection can borrow
-spare slots while other streams are idle. Set `--target-us` to change
-the target of 700 µs of **estimated mean time from admission
-to retirement**. Refusals are counted in the server's
-final summary under `rejected_full` and `expired_on_arrival`.
+Startup probes estimate local TCP and lookup costs. The server chooses
+one to eight writers based on those costs, available cores and connection
+limits. Check `tuning.writers` in the startup line. The server also sizes
+the rings and adapts read concurrency, send groups and polling as it runs.
 
-Use `--outbound` to cap the payload pool in bytes (default 64 MiB).
-It must fit two frames as large as the largest value plus 13 bytes each.
-The pool grows on demand and reuses buffers. This budget excludes the
-index, channels, socket memory and other process overhead.
+| `serve` option | Default | What it controls |
+| --- | ---: | --- |
+| `--target-us` | 700 | Target for estimated mean server residence time in µs. |
+| `--retire-every` | 10,000 | Retirements between measurements while busy. A full drain always ends the interval. |
+| `--max-connections` | 4,096 | Simultaneous streams, including those draining work. Maximum 65,536. |
+| `--outbound` | 67,108,864 | Bytes for pooled replies. Allow at least `2 × (largest value in bytes + 13)`. |
 
-Remove `--initial-limit`, `--max-outstanding`, `--per-connection`,
-`--buffers`, `--depth`, `--writers` and `--write-batch` from old commands.
-The [tuning study](docs/autotuning.md)
-describes the startup probe and the fixed settings available for tests.
+The pool grows on demand. Budget separately for the index, queues,
+socket memory and page cache. A stalled reader can hold a buffer and
+a slot until the write progresses or the connection closes.
 
-### Socket writers
+## Measure backpressure
 
-The listen message reports the cost estimate in `tuning.writer_hint`
-and the actual count in `tuning.writers`. The server compares local
-TCP and lookup costs, then limits writers by available cores and
-connections. Writers share the admission and buffer limits. Each
-sizes its send groups from the number of ready sockets and never
-waits for a batch to fill.
+After the ten-connection example, check `ulimit -n` in both terminals.
+Each process needs room for 4,000 sockets plus other descriptors.
+Start the server again in the first terminal using the same snapshot.
 
-The final JSON contains aggregate `stats` and a `writers` array.
-`output_calls` counts socket send operations and `grouped_calls` counts
-those carrying multiple replies for one client. `ring_sends` counts the
-operations submitted through `ring_groups` groups. `ring_enters` counts
-submission and completion waits, including retries. `max_send_batch` is
-the largest number of sockets served together. `max_frames_per_write`
-is the largest number of replies combined on one socket.
+```sh
+target/release/uring-kv serve "$work/fixture" --clients 4000
+```
 
-### Measure backpressure
-
-To model 4,000 separate callers, start the server with `--clients 4000`.
-In another terminal, run the following command against the same fixture.
+In the second terminal, run the following load test.
 
 ```sh
 target/release/uring-kv bench --connections 4000 --generators 4 \
   --rates 100000,700000,100000 --phase-ms 3000
 ```
 
-Each client owns its rate allowance, send window, latency estimate and
-TCP connection. The four generator threads share the work of servicing
-these sockets. At the peak each client gets 175 GETs/s. Check that
-`largest_write_gets` is 1 and `grouped_gets` is 0. Loopback simulates
-independent demand on one host. It cannot reproduce 4,000 physical
-machines or their network paths. See the
-[earlier recovery measurements](docs/network.md#recovery-after-a-burst).
+Four threads drive 4,000 independent TCP connections. At the peak each
+client can offer 175 GETs/s, so each write carries one GET. At higher
+per-client rates, a client can group its own GETs. Clients never share
+a write or borrow one another's demand. `--batch-size` and `--max-live`
+both default to 16 per client. Only `--max-live-total` adds a shared
+limit. By default, one in 20 requests asks for a missing key.
 
-A client with enough of its own demand can send several GETs in one
-write. `--batch-size` and `--max-live` both default to 16. Use
-`--batch-size 1` to force single GETs at any load. Only specify
-`--max-live-total` for a coordinated experiment with a shared ceiling.
-The previous default was 64. For example, use `--clients 32` on the
-server and this command to exercise that ceiling.
+### Read a benchmark result
 
-```sh
-target/release/uring-kv bench --connections 32 --rates 700000 \
-  --phase-ms 6000 --max-live-total 64
-```
+Each `phase` row summarizes one requested rate. Latency from submission
+includes congestion pacing. The generator tracks waiting for a free
+slot separately in `window_wait_pct`, which also includes backoff.
 
-Compare `goodput` with `send_rate` and the requested `load`.
-`local_rejected` counts GETs that the generator predicted would miss
-the deadline. These use no wire ID and contribute nothing to `sent`.
-`rtt_rejected` is the subset that could afford the pause alone.
-`timeouts` combines `late` and `unanswered`. An unanswered GET may
-have been refused or may still be in flight when the client stops.
-`answer_p99_us` includes pacing and all verified answers, even late
-ones. `wire_answer_p99_us` measures the same answers from the first
-write through the complete reply.
-[Measurement details](DESIGN.md#what-the-client-measures)
+| Field | What it counts or measures |
+| --- | --- |
+| `load` / `send_rate` | Requested ceiling and actual GETs sent per second. |
+| `local_rejected` | Submissions the generator predicted would miss the budget. These never get a wire ID. |
+| `goodput` | Verified hits and confirmed misses received on time per second. |
+| `p99_us` | Submission to complete reply for timely answers only. |
+| `answer_p99_us` | Same interval for all verified answers, including late replies. |
+| `wire_answer_p99_us` | First write to complete reply for those same answers. |
+| `timeouts` | Late replies plus GETs still unanswered after the final drain. |
 
-### Try slow clients
+A GET without a reply has no answer latency. Report `timeouts / sent`
+alongside p99. To investigate timeouts, compare the client's total
+`unanswered` count across all phases with the server's final refusal
+count (`stats.rejected_full + stats.expired_on_arrival`). They can
+differ if a connection closes with work still in flight.
 
-With a release build, run either of the following from the repo root.
-Each run starts a private server, makes a temporary fixture and checks
-the replies before shutting down.
+For example, in [eight loopback runs](experiments/p99-0662300/README.md)
+with 4,000 connections and five server cores, the median was 306,282
+timely GETs/s. The median of the eight reply p99s was **70 µs**, yet
+two exceeded 2 ms and **1.36%** of all sent GETs missed their deadline.
+The [full study](docs/tuning-results.md) used six generator threads and
+1.2 s measurement phases for that case. The example above uses four
+generator threads, three-second phases and the caller's CPU affinity.
 
-```sh
-python3 scripts/slow_streams.py --connections 4096
-python3 scripts/slow_streams.py --connections 4096 --busy 8
-```
+## Serve your own values
 
-Each slow stream sends one 26-byte request in four pieces and reads
-any response in stages. The second run keeps eight streams busy with the
-benchmark. The output reports slow hits, unanswered GETs, fast timely
-GETs/s, fast answer p99 and server process CPU use as a percentage of
-one core. This unpinned run can show more than 100% across threads.
-A stalled reader can hold an admitted GET and its buffer until output
-resumes or the connection closes. [Measurements and limits](docs/network.md)
-
-## Read your own values
-
-For application data, use unsigned 64-bit keys and byte values. Keep
-the snapshot unchanged while serving and use a trusted network.
+Use unsigned 64-bit keys and byte strings up to 16 MiB. The Rust
+`get` and `bench` clients check the pattern generated by `build`. For
+arbitrary data, try the [Python client](examples/retire.py) with the
+release binary from above.
 
 ```sh
 python3 - <<'PY'
-from examples.retire import write_snapshot
-write_snapshot("target/menu", {7: b"coffee", 42: b"tea", 53: b""})
-PY
-target/release/uring-kv serve target/menu --clients 1
-```
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from examples.retire import Connection, server, write_snapshot
 
-In a second terminal, reuse one connection for both calls.
-
-```sh
-python3 - <<'PY'
-from examples.retire import Connection
-with Connection() as db:
-    print(db.get_many([7, 99, 7]))
-    print(db.get_many([42, 53]))
+with TemporaryDirectory() as tmp:
+    snapshot = Path(tmp) / "menu"
+    write_snapshot(snapshot, {7: b"coffee", 42: b"tea", 53: b""})
+    with server("target/release/uring-kv", snapshot, clients=1) as (addr, stats):
+        host, port = addr.split(":")
+        with Connection(host, int(port)) as db:
+            for reply in db.get_many([7, 99, 53], deadline_us=100_000):
+                print(reply.status, reply.value)
 PY
 ```
 
-The first batch returns coffee, a miss and coffee again. The second
-returns tea and an empty hit. This synchronous example sends at most
-16 GETs at once and matches replies by ID. Each call shares a 2 ms
-budget after connection setup. A single missing answer causes the
-batch to time out and closes the stream. Use a fresh connection for later
-work. Reserve `get` and `bench` for fixtures generated by `build` because
-they check the generated byte pattern.
-
-For larger records, see [buffer sizing](DESIGN.md#bounded-resources).
+Expect `hit b'coffee'`, `miss None` and `hit b''`. The helper matches
+replies by ID and returns them in input order. It accepts up to 16 keys
+per call with one shared deadline. A timeout closes the stream and
+fails the batch. To keep a snapshot, call `write_snapshot` with a fresh
+directory path and pass it to `uring-kv serve`.
 
 ## Verify the checkout
 
@@ -236,25 +270,42 @@ python3 -m unittest discover -s scripts
 cargo test --locked --release -- --include-ignored --test-threads=1
 ```
 
-The last command includes real TCP and `io_uring` tests.
+The last command includes real TCP and `io_uring` tests. To exercise
+fragmented requests and slow readers alongside eight busy clients,
+run this separate test with the release binary.
 
-## Earlier experiments
+```sh
+python3 scripts/slow_streams.py --connections 4096 --busy 8 --independent
+```
 
-The earlier protocol at `3eab77c` used a 13-byte negative acknowledgment
-(NAK) for each refusal. Current clients accept only hits and misses.
-Upgrade servers first. Consumers of benchmark JSON should use
-`sent = hits + misses + timeouts`. The old `rejected` field and NAK
-counters are gone. Server refusal counts and local generator rejections
-are separate measurements.
+## Further reading
 
-The earlier generator at `95c56fc` scheduled starts independently of
-send capacity. Its deadlines included local waiting. Remove `--backlog`
-and `--batch-wait-us` from old commands.
-Replace `offered` with `target` for demand and use `sent` for actual
-requests. Queue, skip and pre-send delay fields have been retired.
+* [How a GET moves through the server](DESIGN.md) covers bounded
+  channels, wakeups, the admission estimate and client backoff.
+* [Snapshot and TCP specification](SPEC.md) defines every field and
+  the handling of partial frames, late replies and disconnects.
+* [Automatic tuning](docs/autotuning.md) explains how to reproduce
+  comparisons and interpret per-thread counters. The [individual
+  trials](docs/tuning-trials.md) explain the decisions behind the defaults.
+* [Network experiments](docs/network.md) cover slow clients, reactor
+  choices and the tradeoff between explicit and silent refusals.
 
-The server uses retirement-based admission by default. Remove
-`--preset retire` and the old mode switches from launch commands.
-The [previous revision](https://github.com/moore/io_uring-eb/tree/347f409c7a410910c3ae7f5a06e9567b7a3e0dba8432bc265004299b473a213d)
-preserves the comparison servers, other admission policies, experiment
-scripts and historical data.
+<details>
+<summary>Updating commands from earlier experiments</summary>
+
+* Remove `--preset retire`, `--initial-limit`, `--max-outstanding`,
+  `--per-connection`, `--buffers`, `--depth`, `--writers` and
+  `--write-batch` from normal server launches. The
+  [tuning guide](docs/autotuning.md#repeating-an-isolated-measurement)
+  covers fixed settings for laboratory comparisons.
+* Upgrade the server first when migrating from explicit negative
+  acknowledgments. Clients accept only hits and misses. Use
+  `sent = hits + misses + timeouts` in benchmark reports.
+* Remove `--backlog` and `--batch-wait-us` from older benchmark commands.
+  Use `target` for demand and `sent` for actual requests. The
+  [historical checkout](https://github.com/moore/io_uring-eb/tree/347f409c7a410910c3ae7f5a06e9567b7a3e0dba8432bc265004299b473a213d)
+  preserves the earlier comparison servers and scripts.
+
+</details>
+
+[GNU Affero General Public License v3](LICENSE)
