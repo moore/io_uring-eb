@@ -35,6 +35,8 @@ pub(super) struct Stats {
     pub rejected_stream: u64,
     pub rejected_global: u64,
     pub max_connections: usize,
+    pub max_active_streams: usize,
+    pub max_stream_outstanding: usize,
     pub fd_limit_pauses: u64,
     pub completed: u64,
     pub canceled: u64,
@@ -59,6 +61,7 @@ pub(super) struct Front {
     accepted: usize,
     pub conns: Slab<Connection>,
     per_stream: usize,
+    active_streams: usize,
     jobs: Sender<Job>,
     receipts: Receiver<Receipt>,
     pub admission: Admission,
@@ -77,11 +80,14 @@ impl Front {
         listener.set_nonblocking(true)?;
         let reactor = Reactor::new()?;
         reactor.add(&listener, LISTENER)?;
-        // Reserve a slot for another connection if the ceiling allows it.
-        let per_stream = admission
-            .ceiling()
-            .saturating_sub(1)
-            .clamp(1, plan.per_connection);
+        let per_stream = if cfg.max_connections == 1 {
+            plan.per_connection.min(admission.ceiling())
+        } else {
+            admission
+                .ceiling()
+                .saturating_sub(1)
+                .clamp(1, plan.per_connection)
+        };
         Ok(Self {
             cfg,
             plan,
@@ -92,6 +98,7 @@ impl Front {
             accepted: 0,
             conns: Slab::new(),
             per_stream,
+            active_streams: 0,
             jobs,
             receipts,
             admission,
@@ -184,6 +191,9 @@ impl Front {
             }
             let c = &mut self.conns[conn];
             c.outstanding -= 1;
+            if c.outstanding == 0 {
+                self.active_streams -= 1;
+            }
             self.admission.retire(sent);
             if sent {
                 self.stats.completed += 1;
@@ -199,6 +209,29 @@ impl Front {
         Ok(())
     }
 
+    fn stream_full(&self, used: usize) -> bool {
+        if used == 0 {
+            return false;
+        }
+        if used >= self.per_stream {
+            return true;
+        }
+        if self.cfg.fixed.per_connection.is_some() {
+            return false;
+        }
+        let limit = self.admission.limit();
+        let free = limit.saturating_sub(self.admission.outstanding());
+        // Do not let a single stream take the last credit if a neighbor
+        // is connected. Idle peers otherwise contribute no demand.
+        if self.active_streams == 1 {
+            return self.conns.len() > 1 && limit > 1 && free <= 1;
+        }
+        // A stream can borrow idle capacity. As slots run low, prefer
+        // peers below their share. Exact equality is still demand for
+        // global growth when every active peer has filled its share.
+        free < self.active_streams && used * self.active_streams > limit
+    }
+
     pub(super) fn admit(&mut self, conn: usize, req: Request, shared: &Shared) -> Result<()> {
         self.stats.received += 1;
         // A refusal consumes the input frame but creates no job, receipt
@@ -207,10 +240,10 @@ impl Front {
             self.stats.expired_on_arrival += 1;
             return Ok(());
         }
+        let stream_full = self.stream_full(self.conns[conn].outstanding);
         let c = &mut self.conns[conn];
         let blocked = c.peer.blocked.load(Acquire)
             || shared.blocked_buffers.load(Acquire) >= self.plan.buffers;
-        let stream_full = c.outstanding >= self.per_stream;
         if !self.admission.admit(!blocked && !stream_full) {
             self.stats.rejected_full += 1;
             if blocked {
@@ -222,7 +255,12 @@ impl Front {
             }
             return Ok(());
         }
+        if c.outstanding == 0 {
+            self.active_streams += 1;
+            self.stats.max_active_streams = self.stats.max_active_streams.max(self.active_streams);
+        }
         c.outstanding += 1;
+        self.stats.max_stream_outstanding = self.stats.max_stream_outstanding.max(c.outstanding);
         self.stats.admitted += 1;
         self.stats.max_outstanding = self.stats.max_outstanding.max(self.admission.outstanding());
         deliver(
@@ -320,6 +358,7 @@ impl Front {
         ensure!(
             self.conns.is_empty()
                 && self.receipts.is_empty()
+                && self.active_streams == 0
                 && self.admission.outstanding() == 0
                 && self.admission.limit() <= self.plan.channel_capacity
                 && self.stats.rejected_full

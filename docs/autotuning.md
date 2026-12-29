@@ -140,3 +140,12 @@ The depth controller counts only turns starting at least one read.
 If runnable demand exceeds the current width, grow by at most a factor
 of two for the next turn. Otherwise, after one sample per physical slot, round
 peak demand up to a power of two and reduce by at most half.
+
+## Stream sharing
+
+Use the runner's `--max-live 64` to let each client individually test
+larger windows. Each variant still uses the same client settings.
+`stats.max_active_streams` counts the peak number of streams holding
+credits, and `stats.max_stream_outstanding` the most GETs held by one.
+The startup `per_connection` figure is the hard bound. The working
+allowance varies with active streams and free global credits.

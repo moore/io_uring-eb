@@ -43,7 +43,11 @@ fn main() -> Result<()> {
             && let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg)
             && matches!(
                 arg.as_str(),
-                "--initial-limit" | "--depth" | "--buffers" | "--max-outstanding"
+                "--initial-limit"
+                    | "--per-connection"
+                    | "--depth"
+                    | "--buffers"
+                    | "--max-outstanding"
             )
         {
             let tip = format!(

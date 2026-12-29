@@ -25,6 +25,8 @@ CASES = {
     "tight": (128, 4, 4, 4096, 20, 125, [700000]),
     "miss": (128, 4, 4, 0, 1, 700, [1000000]),
     "share": (128, 2, 4, 64, 2, 350, [500000]),
+    "three": (128, 3, 4, 4096, 20, 700, [700000]),
+    "six": (128, 6, 4, 4096, 20, 700, [700000]),
     "spike": (128, 4, 4, 4096, 20, 700, [20000, 700000, 20000]),
     "wide": (128, 5, 6, 65536, 0, 700, [100000]),
     "single": (1, 3, 1, 4096, 0, 700, [300000]),
@@ -133,8 +135,13 @@ def validate(d):
               "GET capacity")
     if "read_depth" in srv:
         depth = srv["read_depth"]
+        plan = d["hello"]["tuning"]
         check(1 <= depth["limit"] <= depth["bound"] <= plan["buffers"] and
               s["max_reads"] <= depth["bound"], "read depth")
+    if "max_active_streams" in s:
+        check(s["max_active_streams"] <= n, "active stream count")
+        check(s["max_stream_outstanding"] <= d["hello"]["tuning"]["per_connection"],
+              "per-stream hard bound")
     for p in phases:
         check(p["sent"] == p["hits"] + p["misses"] + p["timeouts"] and
               p["timeouts"] == p["late"] + p["unanswered"], "client totals")

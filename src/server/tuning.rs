@@ -18,6 +18,8 @@ pub(super) struct Fixed {
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub max_outstanding: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub per_connection: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub depth: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub buffers: Option<usize>,
@@ -139,7 +141,7 @@ impl Plan {
             (2..=allowed).contains(&buffers),
             "buffers must be 2..{allowed}"
         );
-        let per_connection = cfg.per_connection.unwrap_or(16.min(buffers / 2));
+        let per_connection = cfg.fixed.per_connection.unwrap_or(buffers / 2);
         ensure!(
             (1..=buffers / 2).contains(&per_connection),
             "per-connection must be 1..buffers/2"

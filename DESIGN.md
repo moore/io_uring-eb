@@ -165,7 +165,7 @@ wake the appropriate thread. No periodic timer drives admission.
 | --- | ---: | --- |
 | Accepted connections | 4,096 | The peer disconnects and all receipts return. |
 | Admitted GETs | Adaptive, at most 4,096 | The receiver processes each GET receipt. |
-| GETs per connection | 16 | The same receipt returns the stream slot. |
+| GETs per connection | Adaptive, at most half the buffer count | The same receipt returns the stream slot. |
 | File reads in flight | Adaptive within the pool | A complete read or error is reaped. |
 | Read buffers | Up to 2,048 | A finished or canceled value returns to the pool after the kernel releases it. |
 | Response buffer budget | 64 MiB | Allocated payloads stay in the pool until shutdown. |
@@ -202,6 +202,16 @@ allows the receiver to reuse the connection ID. A finite `--clients`
 run checks all credits and buffers after joining all helper threads.
 
 ## Refusing a GET
+
+The receiver counts streams with outstanding GETs. When a stream
+has all the work and a second socket is connected, leave one slot
+for that neighbor if the limit exceeds one. With several active
+streams and fewer free slots than active streams, refuse additional
+requests from a stream already above its equal share. Otherwise
+allow it to borrow spare slots, subject to the hard per-stream cap.
+The check takes constant time and never scans idle connections.
+The first GET on a stream can always compete for global capacity.
+This preference does not guarantee an equal rate to every peer.
 
 A stream whose previous write is still blocked cannot admit more GETs.
 If every file buffer is held by blocked streams, dispatch cannot advance

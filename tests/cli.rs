@@ -23,6 +23,7 @@ fn serve_exposes_contracts_and_explains_obsolete_flags() {
     }
     for key in [
         "--initial-limit",
+        "--per-connection",
         "--depth",
         "--buffers",
         "--max-outstanding",

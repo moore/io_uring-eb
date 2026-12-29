@@ -92,10 +92,10 @@ of descriptors, the server waits for a connection to close before
 accepting another. Check `ulimit -n` on both ends before a large test.
 
 The server estimates its starting limit and tests whether extra slots
-increase throughput under pressure. It allows up to 16 per connection
-by default and targets 700 µs of **estimated mean time from admission
-to retirement**. Use `--per-connection` and `--target-us`.
-Refusals are counted in the server's
+increase throughput under pressure. A busy connection can borrow
+spare slots while other streams are idle. Set `--target-us` to change
+the target of 700 µs of **estimated mean time from admission
+to retirement**. Refusals are counted in the server's
 final summary under `rejected_full` and `expired_on_arrival`.
 
 Use `--outbound` to cap the payload pool in bytes (default 64 MiB).
@@ -103,7 +103,8 @@ It must fit two frames as large as the largest value plus 13 bytes each.
 The pool grows on demand and reuses buffers. This budget excludes the
 index, channels, socket memory and other process overhead.
 
-Remove `--initial-limit`, `--max-outstanding`, `--buffers` and `--depth` from old commands.
+Remove `--initial-limit`, `--max-outstanding`, `--per-connection`,
+`--buffers` and `--depth` from old commands.
 The [tuning study](docs/autotuning.md)
 describes the startup probe and the fixed settings available for tests.
 

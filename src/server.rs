@@ -62,9 +62,6 @@ pub struct Config {
     #[cfg_attr(any(test, feature = "tuning-lab"), command(flatten))]
     #[cfg_attr(not(any(test, feature = "tuning-lab")), arg(skip))]
     fixed: tuning::Fixed,
-    /// Maximum queued and active requests on each connection.
-    #[arg(long)]
-    per_connection: Option<usize>,
     /// Socket writers (1 or 2). Each connection stays with one writer.
     #[arg(long, default_value_t = 2)]
     writers: usize,

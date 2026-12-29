@@ -169,7 +169,7 @@ fn one_policy_and_valid_limits() {
         (
             cfg.admission.target_us,
             cfg.admission.retire_every,
-            cfg.per_connection
+            cfg.fixed.per_connection
         ),
         (700, 10_000, None)
     );
@@ -1130,6 +1130,30 @@ fn depth_can_grow_after_a_burst_without_losing_held_jobs() -> Result<()> {
     reap_all(&mut s)?;
     s.step_writer()?;
     assert_eq!(s.front.stats.completed, 8);
+    drained(&s);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn a_stream_can_borrow_idle_capacity_but_leaves_room_for_a_neighbor() -> Result<()> {
+    let (_tmp, mut s) = server(0, &["--initial-limit", "24"])?;
+    let _bulk = connect(&s)?;
+    let _occasional = connect(&s)?;
+    s.front.accept()?;
+    for id in 0..24 {
+        s.admit(0, req(id, 42))?;
+    }
+    assert_eq!(s.front.conns[0].outstanding, 23);
+    assert_eq!(s.front.stats.rejected_stream, 1);
+    s.admit(1, req(1000, 42))?;
+    s.admit(0, req(1001, 42))?;
+    assert_eq!(s.front.stats.rejected_stream, 2);
+    assert_eq!(s.front.stats.max_active_streams, 2);
+    assert_eq!(s.front.stats.max_stream_outstanding, 23);
+    s.dispatch()?;
+    s.step_writer()?;
+    assert_eq!(s.front.stats.completed, 24);
     drained(&s);
     Ok(())
 }
