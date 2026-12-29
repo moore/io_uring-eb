@@ -21,7 +21,8 @@ def load(root):
         validate(data)
         cfg = data["config"]
         identity = (cfg["server_sha"], cfg["options"], cfg["client_sha"],
-                    cfg.get("pin_server", True), cfg.get("placement_test"))
+                    cfg.get("pin_server", True), cfg.get("placement_test"),
+                    cfg.get("inherit_affinity", False))
         check(binaries.setdefault(cfg["variant"], identity) == identity, "changed variant")
         row = summarize(data)
         case = rows[cfg["name"]][cfg["variant"]]
@@ -41,6 +42,8 @@ def compare(control, variant):
             check(ca[key] == cb[key], f"unmatched {key}")
         check(ca.get("common") == cb.get("common"), "unmatched common settings")
         check(ca.get("client_args") == cb.get("client_args"), "unmatched client settings")
+        check(ca.get("inherit_affinity", False) == cb.get("inherit_affinity", False),
+              "unmatched inherited affinity")
         same_placement = ca.get("pin_server", True) == cb.get("pin_server", True)
         if "placement_test" in ca or "placement_test" in cb:
             check(ca.get("placement_test") == cb.get("placement_test") and not same_placement

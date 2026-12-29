@@ -1,8 +1,9 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from tune import (CASES, SMT_CASES, check_history, check_limits, check_overrides, check_samples,
-                  placement, reached, scheduling, send_paths, service_threads, stream_counts,
+                  placement, reached, run, scheduling, send_paths, service_threads, stream_counts,
                   transitions)
 from tune_report import compare, medians, report
 
@@ -147,6 +148,15 @@ class Comparison(unittest.TestCase):
         with self.assertRaises(ValueError):
             placement(cores[:4], CASES["busy"], 0)
 
+    def test_inherited_placement_keeps_the_entire_mask_and_launches_directly(self):
+        groups = [[2, 9], [5], [20, 24]]
+        mask = [2, 5, 9, 20, 24]
+        self.assertEqual(placement(groups, CASES["busy"], 2, inherit=True), [mask, mask])
+        args = [sys.executable, "-c", "print('inherits')"]
+        with run(None, args) as process:
+            self.assertEqual(process.args, args)
+            self.assertEqual(process.communicate()[0], "inherits\n")
+
     def test_shared_cores_and_small_machines(self):
         groups = [[x, x+1] for x in range(0, 20, 2)]
         shared_four = list(CASES["smt"])
@@ -217,6 +227,10 @@ class Comparison(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "client settings"):
             compare(a, b)
         del b[0][1]["client_args"]
+        b[0][1]["inherit_affinity"] = True
+        with self.assertRaisesRegex(ValueError, "inherited affinity"):
+            compare(a, b)
+        del b[0][1]["inherit_affinity"]
         b[0][1]["pin_server"] = False
         with self.assertRaisesRegex(ValueError, "thread placement"):
             compare(a, b)

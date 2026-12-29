@@ -90,8 +90,11 @@ def machine(cores):
                 cpu_groups=cores, page_bytes=os.sysconf("SC_PAGE_SIZE"), timing=timing)
 
 
-def placement(cores, case, rep, *, share=False, smt=False):
+def placement(cores, case, rep, *, share=False, smt=False, inherit=False):
     _, n, threads, *_ = case
+    if inherit:
+        mask = sorted(cpu for group in cores for cpu in group)
+        return [mask, mask]
     if not 1 <= n <= len(cores):
         raise ValueError(f"need {n} server cores")
     order = cores[rep % n:n] + cores[:rep % n]
@@ -109,8 +112,8 @@ def placement(cores, case, rep, *, share=False, smt=False):
 
 @contextmanager
 def run(cpus, args):
-    with subprocess.Popen(["taskset", "-c", ",".join(map(str, cpus)), *args],
-                          stdout=subprocess.PIPE, text=True) as child:
+    prefix = [] if cpus is None else ["taskset", "-c", ",".join(map(str, cpus))]
+    with subprocess.Popen([*prefix, *args], stdout=subprocess.PIPE, text=True) as child:
         try:
             yield child
         finally:
@@ -396,6 +399,10 @@ def trial(config, client, binary, fixture):
     n, _, g, b, miss, target, rates = config["case"]
     ms = config["ms"]
     server_cpus, clients = config["cpus"]
+    inherit = config.get("inherit_affinity", False)
+    if inherit:
+        check(not config["pin_server"] and server_cpus == clients == sorted(os.sched_getaffinity(0)),
+              "changed inherited affinity")
     opts = config["options"]
     cmd = [binary, "serve", fixture, "--addr", "127.0.0.1:0", "--clients", str(n),
            "--target-us", str(target), *config.get("common", []), *opts]
@@ -404,7 +411,7 @@ def trial(config, client, binary, fixture):
         with (fixture / "records.bin").open("rb") as f:
             os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
     start = NOW()
-    with run(server_cpus, cmd) as srv:
+    with run(None if inherit else server_cpus, cmd) as srv:
         answer = srv.stdout.readline()
         check(answer, "server failed to listen")
         hello = json.loads(answer)
@@ -425,12 +432,12 @@ def trial(config, client, binary, fixture):
                  "--phase-ms", str(ms), "--sample-ms", "100", "--seed", str(config["seed"]),
                  *config.get("client_args", [])]
         launch = NOW()
-        with run(clients, bench) as user:
+        with run(None if inherit else clients, bench) as user:
             generators = [Path(f"/proc/{user.pid}")]
             if g > 1:
                 threads = ready(user, 1 + g)
                 generators = threads[1:]
-                if len(clients) == g:
+                if not inherit and len(clients) == g:
                     for task, cpu in zip(threads[1:], clients):
                         os.sched_setaffinity(int(task.name), {cpu})
             epoch = NOW()
@@ -589,8 +596,12 @@ def main():
                          help="let Linux place service threads within the server CPU set")
     pinning.add_argument("--unpin-variant", metavar="NAME",
                          help="test placement only, using two labels for identical server settings")
+    pinning.add_argument("--inherit-affinity", action="store_true",
+                         help="start both processes directly with the caller's full CPU set")
     p.add_argument("--variant", action="append", required=True, help="name=binary[,flag=number]")
     args = p.parse_args()
+    if args.inherit_affinity and (args.server_cores is not None or args.share_cpus):
+        p.error("--inherit-affinity cannot change the CPU set with --server-cores or --share-cpus")
     check(args.ms >= 400 and args.ms % 100 == 0 and args.pairs > 0, "duration or pair count")
     args.out.mkdir(exist_ok=True, parents=True)
     client = args.client.resolve()
@@ -624,9 +635,12 @@ def main():
             jobs = [(name, order[::-1]) for name, order in reversed(jobs)]
         for name, order in jobs:
             case = list(CASES[name])
+            if args.inherit_affinity:
+                case[1] = len(cores)
             if args.server_cores is not None:
                 case[1] = args.server_cores
-            cpus = placement(cores, case, rep, share=args.share_cpus, smt=name in SMT_CASES)
+            cpus = placement(cores, case, rep, share=args.share_cpus, smt=name in SMT_CASES,
+                             inherit=args.inherit_affinity)
             if args.warm and len(case[-1]) == 1:
                 case[-1] = case[-1] * 2
             size = case[3]
@@ -643,7 +657,9 @@ def main():
                 cfg = dict(variant=label, name=name, server_sha=digest, client_sha=sha,
                            seed=args.seed + rep, cpus=cpus, case=case,
                            options=opts, ms=args.ms, records=records, kernel=os.uname().release)
-                if args.no_server_pinning:
+                if args.inherit_affinity:
+                    cfg["inherit_affinity"] = True
+                if args.no_server_pinning or args.inherit_affinity:
                     cfg["pin_server"] = False
                 if args.unpin_variant:
                     cfg["placement_test"] = args.unpin_variant
