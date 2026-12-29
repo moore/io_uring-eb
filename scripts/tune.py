@@ -28,6 +28,7 @@ CASES = {
     "three": (128, 3, 4, 4096, 20, 700, [700000]),
     "six": (128, 6, 4, 4096, 20, 700, [700000]),
     "spike": (128, 4, 4, 4096, 20, 700, [20000, 700000, 20000]),
+    "pulse": (128, 4, 4, 4096, 20, 125, [20000, 180000, 20000]),
     "wide": (128, 5, 6, 65536, 0, 700, [100000]),
     "single": (1, 3, 1, 4096, 0, 700, [300000]),
     "idle": (8, 4, 4, 4096, 20, 700, [1000]),
@@ -202,11 +203,31 @@ def check_idle(row, cap):
     check(cap or not row["polls"], "polling disabled")
 
 
+def check_history(a):
+    check(1 <= a["lowest"] <= a["limit"] <= a["highest"] <= a["ceiling"],
+          "admission bounds")
+    if "recent" not in a:
+        return
+    trace = a["recent"]
+    changes = a["increases"] + a["decreases"]
+    check(len(trace) == min(32, changes), "missing decisions")
+    at = 0
+    limit = trace[0]["from"] if changes > len(trace) else a["initial"]
+    for event in trace:
+        check(at < event["retired"] <= a["retired"] and event["from"] == limit,
+              "broken admission history")
+        check(a["lowest"] <= event["to"] <= a["highest"] and event["to"] != limit,
+              "invalid admission decision")
+        limit, at = event["to"], event["retired"]
+    check(limit == a["limit"], "last admission decision")
+
+
 def validate(d):
     c, srv = d["client"], d["server"]
     a, s, phases = srv["admission"], srv["stats"], d["phases"]
     n, _, _, size, _, target, rates = d["config"]["case"]
     check_limits(d["hello"].get("tuning", {}), srv)
+    check_history(a)
     check([x["load"] for x in phases] == rates, "phase mismatch")
     check(c["max_live_total"] is None and c["virtual_clients"] == n == s["max_connections"],
           "independent client or connection count changed")
@@ -275,6 +296,7 @@ def trial(config, client, binary, fixture):
                  "--rates", ",".join(map(str, rates)), "--miss-every", str(miss),
                  "--phase-ms", str(ms), "--sample-ms", "100", "--seed", str(config["seed"]),
                  *config.get("client_args", [])]
+        launch = NOW()
         with run(clients, bench) as user:
             generators = [Path(f"/proc/{user.pid}")]
             if g > 1:
@@ -284,6 +306,10 @@ def trial(config, client, binary, fixture):
                     for task, cpu in zip(threads[1:], clients):
                         os.sched_setaffinity(int(task.name), {cpu})
             epoch = NOW()
+            # The client connects all streams before spawning generators.
+            # A single generator runs on the original thread, with no
+            # observable thread creation to mark readiness.
+            client_ready_ms = (epoch - launch) / 1e6 if g > 1 else None
             # Measure the middle of the test phase. The single-client case
             # includes its (one socket) setup in this epoch approximation.
             at = epoch + (len(rates) // 2) * ms * 1_000_000
@@ -298,7 +324,8 @@ def trial(config, client, binary, fixture):
         final, _ = srv.communicate(timeout=15)
         check(srv.returncode == 0, "unreconciled server")
     row, *bins = map(json.loads, raw.splitlines())
-    data = dict(config=config, startup_us=startup_us, hello=hello, disk_bytes=disk, rss_kib=rss, server=json.loads(final),
+    data = dict(config=config, startup_us=startup_us, client_ready_ms=client_ready_ms,
+                hello=hello, disk_bytes=disk, rss_kib=rss, server=json.loads(final),
                 client=row, cpu=[a, z], epoch=epoch,
                 phases=[v for v in bins if v["kind"] == "phase"],
                 samples=[v for v in bins if v["kind"] == "sample"])
@@ -351,12 +378,16 @@ def summarize(d):
                 late=p["late"], silent=p["unanswered"], local=p["local_rejected"],
                 payload_s=p["useful_bytes"] * 1000 / p["ms"], cores=cores,
                 cpu_us=cores * 1e6 / max(1, p["goodput"]), startup_ms=d["startup_us"] / 1e3,
+                client_ready_ms=d.get("client_ready_ms"),
                 writers=len(srv["writers"]), peak=s["max_outstanding"], limit=a["limit"],
                 mean_us=a["estimated_total_us"] / max(1, a["retired"]),
                 reads=s["max_reads"], send_group=s["ring_sends"] / max(1, s["ring_groups"]),
                 replies_per_send=s["completed"] / max(1, s["output_calls"]),
                 grouped_calls=s["grouped_calls"], peak_frames=s.get("max_frames_per_write"),
                 peak_events=s.get("max_ready_events"), peak_read_bytes=s.get("max_read_bytes"),
+                peak_receipts=s.get("max_receipts_per_turn"),
+                peak_replies=s.get("max_queued_replies"), peak_ready=s.get("max_ready_streams"),
+                inactive_streams=d["client"]["sent_per_stream"].count(0),
                 clocks=a["clock_reads"], completed=s["completed"], disk_bytes=d.get("disk_bytes"),
                 rss_kib=d.get("rss_kib"), cpu_rx=cpu[0], cpu_query=cpu[1], cpu_tx=sum(cpu[2:]),
                 process_cores=process_cores,
@@ -369,6 +400,7 @@ def summarize(d):
                 recovery_rate=d["phases"][-1]["goodput"] if len(d["phases"]) == 3 else None,
                 initial=a["initial"], lowest=a["lowest"], highest=a["highest"],
                 limit_changes=a["increases"] + a["decreases"],
+                deferred_shrinks=a.get("deferred_shrinks"),
                 last_change_at=trace[-1]["retired"] if trace else None,
                 refusals=s["rejected_full"], expired=s["expired_on_arrival"],
                 stream_refusals=s.get("rejected_stream"), global_refusals=s.get("rejected_global"),

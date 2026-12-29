@@ -1,11 +1,25 @@
 import tempfile
 import unittest
 from pathlib import Path
-from tune import CASES, check_limits, placement, reached, scheduling, service_threads, transitions
+from tune import (CASES, check_history, check_limits, placement, reached, scheduling,
+                  service_threads, transitions)
 from tune_report import compare, medians, report
 
 
 class Comparison(unittest.TestCase):
+    def test_reject_inconsistent_admission_trace(self):
+        a = dict(lowest=3, highest=5, initial=4, limit=3, ceiling=8, retired=100,
+                 increases=1, decreases=1,
+                 recent=[{"retired": 10, "from": 4, "to": 5},
+                         {"retired": 55, "from": 5, "to": 3}])
+        check_history(a)
+        a["recent"][1]["retired"] = 9
+        with self.assertRaisesRegex(ValueError, "broken admission history"):
+            check_history(a)
+        a["recent"].pop()
+        with self.assertRaisesRegex(ValueError, "missing decisions"):
+            check_history(a)
+
     def test_scheduler_samples_separate_roles_and_support_old_trials(self):
         self.assertIsNone(scheduling([1, []], [2, []])["rx_runq_ms_s"])
         start = [0, [], 0, dict(server=[[0, 0, 0]] * 4, client=[[10, 20, 30]])]
