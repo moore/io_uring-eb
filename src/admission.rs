@@ -1,8 +1,10 @@
 //! The receiver owns admission. A GET stays outstanding from enqueue until
 //! the receiver processes the writer’s completion or cancellation receipt.
 mod capacity;
+mod feedback;
 use capacity::Capacity;
-use std::time::Instant;
+use feedback::Feedback;
+use std::{collections::VecDeque, time::Instant};
 
 use anyhow::{Result, ensure};
 use clap::Args;
@@ -18,6 +20,17 @@ pub struct Options {
     pub retire_every: u32,
 }
 
+// A bounded trace of changes, with no additional clock reads.
+const HISTORY: usize = 32;
+
+#[derive(Debug, Serialize)]
+struct Decision {
+    retired: u64,
+    from: usize,
+    to: usize,
+    mean_us: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Admission {
     target_us: u64,
@@ -31,6 +44,8 @@ pub struct Admission {
     decreases: u64,
     outstanding: usize,
     capacity: Capacity,
+    feedback: Feedback,
+    recent: VecDeque<Decision>,
     #[serde(skip)]
     canceled: bool,
 
@@ -75,6 +90,8 @@ impl Admission {
             decreases: 0,
             outstanding: 0,
             capacity: Capacity::default(),
+            feedback: Feedback::default(),
+            recent: VecDeque::with_capacity(HISTORY),
             canceled: false,
             start: None,
             pressure: false,
@@ -162,23 +179,43 @@ impl Admission {
         self.busy_us += elapsed_us;
         self.retired += self.exits;
 
-        // Preserve the 10% dead band and bounded movement of the limit.
-        // Never evict a GET after admission or grow without demand.
         let old = self.limit;
         let target = self.target_us;
         let half_full = 2 * u128::from(self.depth_sum) >= old as u128 * n;
-        if self.canceled || !self.pressure {
+        if !self.pressure || self.canceled {
             self.capacity.reset();
         }
-        if mean > target + target / 10 && (self.pressure || half_full) {
-            self.capacity.reset();
-            let desired = n * u128::from(target) / elapsed_us;
-            self.limit = (desired.min((old - 1) as u128) as usize).max(old.div_ceil(2));
-        } else if !self.canceled && self.pressure && mean < target - target / 10 {
-            let next = (old + (old / 16).max(1)).min(self.ceiling);
-            self.limit = self
-                .capacity
-                .probe(old, next, self.exits, elapsed_us, target);
+        if self.canceled || (!self.pressure && !half_full) {
+            // Disconnects and sparse drains still count toward residence,
+            // but are poor measurements of available processing capacity.
+            self.feedback.reset();
+        } else {
+            let bound = if mean > target {
+                (n * u128::from(target) / elapsed_us).clamp(1, self.ceiling as u128) as usize
+            } else {
+                self.ceiling
+            };
+            let next = self.feedback.step(old, mean, target, bound, self.pressure);
+            self.limit = if next < old {
+                self.capacity.reset();
+                next
+            } else if self.pressure {
+                self.capacity
+                    .probe(old, next, self.exits, elapsed_us, target)
+            } else {
+                old
+            };
+        }
+        if self.limit != old {
+            if self.recent.len() == HISTORY {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(Decision {
+                retired: self.retired,
+                from: old,
+                to: self.limit,
+                mean_us: mean,
+            });
         }
         self.increases += u64::from(self.limit > old);
         self.decreases += u64::from(self.limit < old);
@@ -314,10 +351,32 @@ mod tests {
             (a.limit, a.last_mean_us.unwrap())
         };
         assert_eq!(window(1000, 16, false), (32, 160)); // no pressure
-        assert_eq!(window(1000, 16, true), (34, 160));
-        assert_eq!(window(4500, 16, true), (34, 720)); // dead band
-        assert_eq!(window(5000, 32, false), (17, 1600)); // at most halve
-        assert_eq!(window(100_000, 1, false), (17, 1000)); // sparse outlier
+        let (larger, _) = window(1000, 16, true);
+        assert!(larger > 32);
+        let (smaller, _) = window(5000, 32, false);
+        assert!((larger / 2..larger).contains(&smaller));
+        assert_eq!(window(100_000, 1, false), (smaller, 1000)); // sparse outlier
+    }
+
+    #[test]
+    fn limit_trace_is_bounded_and_no_admitted_work_is_evicted() {
+        let mut a = policy();
+        for _ in 0..32 {
+            assert!(a.admit(true));
+        }
+        for _ in 0..2 * HISTORY {
+            for us in [100_000, 100] {
+                a.exits = 100;
+                a.depth_sum = a.limit as u64 * 100;
+                a.pressure = true;
+                a.update(us);
+                assert!((1..=a.ceiling).contains(&a.limit));
+            }
+        }
+        assert_eq!(a.outstanding(), 32);
+        assert_eq!(a.recent.len(), HISTORY);
+        assert_eq!(a.recent.back().unwrap().to, a.limit);
+        assert!(!a.admit(true));
     }
 
     #[test]

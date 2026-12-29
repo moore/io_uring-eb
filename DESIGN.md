@@ -89,14 +89,17 @@ Pressure means a positive-budget
 arrival encountered the global limit during the interval and otherwise
 had room on its stream.
 
-- Above 110% of target, reduce the limit if there was pressure or the
-  estimated average depth reached half the current limit. Use the
-  observed retirement rate times the target, rounded down. Reduce by at
-  least one when possible and by at most half in one update.
-- Below 90% of target, grow only under pressure. Try adding one sixteenth
-  of the current limit, rounded down with a minimum of one.
-- Otherwise leave the limit alone. A reduction affects future arrivals.
-  Existing GETs keep their slots until retirement.
+- Ignore cancellations and sparse intervals without pressure when
+  choosing a limit. They still count toward the mean residence estimate.
+- Estimate variation as the midpoint of the previous estimate and the
+  absolute change between two eligible interval means. Apply the previous
+  estimate, capped at half the target, as a margin around the target.
+- Above the margin, move halfway toward the observed retirement rate
+  times the target, always keeping at least one slot. Below the margin,
+  try increasing by at most the square root of the limit in proportion
+  to the remaining headroom. Growth requires pressure.
+- A reduction affects future arrivals. Existing GETs keep their slots
+  until retirement. `admission.recent` records the last 32 changes.
 
 At sustained pressure, [compare the completion rate](src/admission/capacity.rs)
 after a trial increase with the previous interval. An increase without

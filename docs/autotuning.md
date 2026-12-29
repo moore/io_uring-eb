@@ -112,3 +112,10 @@ rate and growth bound, the number of trial increases and the number
 rolled back. These are local decisions. Only the client can report how
 many of the replies were useful. Any fall in the limit applies to new
 arrivals and leaves admitted work in place.
+
+The feedback margin is learned from the change between interval means.
+Inspect `feedback.variation_us` for the last variation estimate and
+`recent` for the last 32 changes with retirement number and mean in µs.
+The estimator ignores sparse intervals for control when there was no
+pressure and mean depth was below half the limit. Canceled GETs still
+contribute residence time but invalidate the interval for control.
