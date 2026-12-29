@@ -61,6 +61,9 @@ includes late hits and misses.
 
 To see how a tighter server target changes the limit, run
 `python3 examples/retire.py --target-us 125`. The client still allows 2 ms.
+To sample more frequently under load, use
+`python3 examples/retire.py --retire-every 1000`. Both options apply
+only to the server in the load test.
 
 ## Run the commands separately
 

@@ -131,7 +131,7 @@ class ReportTests(unittest.TestCase):
             stats=dict(admitted=10_002, completed=10_002, received=10_003, rejected_full=1,
                        expired_on_arrival=0, io_errors=0, framing_errors=0, canceled=0),
             admission=dict(retired=10_002, outstanding=0, drains=1, count_windows=1,
-                           clock_reads=3, estimated_total_us=100_020, target_us=700,
+                           clock_reads=3, estimated_total_us=100_020, target_us=700, retire_every=10_001,
                            initial=32, lowest=32, highest=34, limit=34, increases=1, decreases=0),
         )
         with redirect_stdout(StringIO()) as output:
@@ -145,6 +145,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("450.0 µs", output.getvalue())
         self.assertIn("1 silently refused, 1 unanswered", output.getvalue())
         self.assertIn("3 policy clock reads", output.getvalue())
+        self.assertIn("windows of 10,001 GETs", output.getvalue())
         self.assertIn("10.0 µs", output.getvalue())
         with self.assertRaises(RuntimeError):
             retire.report([phase], summary, dict(client, unanswered=2))

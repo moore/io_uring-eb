@@ -123,12 +123,14 @@ class Connection:
 
 
 @contextmanager
-def server(binary, snapshot, clients, target_us=None):
+def server(binary, snapshot, clients, target_us=None, retire_every=None):
     """Start a disposable server and collect its counters after the clients close."""
     args = [binary, "serve", snapshot,
             "--addr", "127.0.0.1:0", "--clients", str(clients)]
     if target_us is not None:
         args.extend(["--target-us", str(target_us)])
+    if retire_every is not None:
+        args.extend(["--retire-every", str(retire_every)])
     with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as child:
         try:
             ready = child.stdout.readline()
@@ -148,7 +150,7 @@ def server(binary, snapshot, clients, target_us=None):
                 child.kill()
 
 
-def demo(binary, path, target_us=None):
+def demo(binary, path, target_us=None, retire_every=None):
     data = path / "data"
     write_snapshot(data, {7: b"coffee", 42: b"tea", 53: b""})
     with server(binary, data, 1) as (addr, final):
@@ -168,7 +170,7 @@ def demo(binary, path, target_us=None):
     # The Rust benchmark verifies a deterministic pattern, so use its own fixture.
     fixture = path / "fixture"
     subprocess.run([binary, "build", fixture], check=True)
-    with server(binary, fixture, 8, target_us) as (addr, final):
+    with server(binary, fixture, 8, target_us, retire_every) as (addr, final):
         raw = subprocess.check_output([binary, "bench", "--addr", addr,
                                        "--rates", "20000,450000,20000"], text=True, timeout=30)
     rows = list(map(json.loads, raw.splitlines()))
@@ -226,7 +228,7 @@ def report(phases, final, client):
               f'{client["probe_recoveries"]:,} fast probes and '
               f'{client["rtt_recoveries"]:,} low RTT estimates.')
     print(f'{ctrl["drains"]:,} drains, {ctrl["count_windows"]:,} windows of '
-          f'10,000 GETs while busy, '
+          f'{ctrl["retire_every"]:,} GETs while busy, '
           f'{ctrl["clock_reads"]:,} policy clock reads.')
 
 
@@ -234,13 +236,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-us", type=int,
                         help="server mean target for the spike test (default 700 µs)")
+    parser.add_argument("--retire-every", type=int,
+                        help="retirements per busy measurement in the spike test (default 10000)")
     args = parser.parse_args()
     if args.target_us is not None and not 1 <= args.target_us <= 60_000_000:
         parser.error("--target-us must be in 1..60000000")
+    if args.retire_every is not None and not 1 <= args.retire_every < 2**32:
+        parser.error("--retire-every must be in 1..4294967295")
     subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT, check=True)
     target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
     with tempfile.TemporaryDirectory(dir=target) as scratch:
-        demo(target / "release/uring-kv", Path(scratch), args.target_us)
+        demo(target / "release/uring-kv", Path(scratch), args.target_us, args.retire_every)
 
 
 if __name__ == "__main__":
