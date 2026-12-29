@@ -280,6 +280,27 @@ def check_history(a):
     check(limit == a["limit"], "last admission decision")
 
 
+def check_writer_plan(options, plan):
+    """Recompute the startup estimate and check CPU and stream constraints."""
+    if "writer_hint" not in plan:
+        return  # Older revisions did not publish this estimate.
+    cost = plan["calibration"]
+    send, receive = cost["send_ns"], cost["receive_ns"]
+    hint = None
+    if send is not None and receive is not None:
+        upstream = max(receive, cost["query_ns"] or 0)
+        hint = 1 if send <= upstream else 2
+        while 1 < hint < 8 and send > upstream * hint * (hint - 1):
+            hint += 1
+    check(hint == plan["writer_hint"], "writer cost estimate")
+    if "--writers" not in options:
+        flags = dict(zip(options[::2], options[1::2]))
+        connections = int(flags.get("--max-connections", 4096))
+        cores = min(cost["allowed_cores"] or 1, cost["parallelism"])
+        check(plan["writers"] == min(hint or 1, max(1, cores - 2), connections),
+              "automatic writer count")
+
+
 def check_overrides(options, plan, srv):
     """Verify experimental controls on replay, including the last live widths."""
     a = srv["admission"]
@@ -340,9 +361,12 @@ def validate(d):
     c, srv = d["client"], d["server"]
     a, s, phases = srv["admission"], srv["stats"], d["phases"]
     n, _, _, size, _, target, rates = d["config"]["case"]
-    check_limits(d["hello"].get("tuning", {}), srv)
+    plan = d["hello"].get("tuning", {})
+    flags = d["config"].get("common", []) + d["config"]["options"]
+    check_limits(plan, srv)
+    check_writer_plan(flags, plan)
     check_history(a)
-    check_overrides(d["config"]["options"], d["hello"].get("tuning", {}), srv)
+    check_overrides(d["config"]["options"], plan, srv)
     check([x["load"] for x in phases] == rates, "phase mismatch")
     check_samples(phases, d["samples"], d["config"]["ms"], size)
     check(c["max_live_total"] is None and c["virtual_clients"] == n == s["max_connections"],
@@ -361,8 +385,6 @@ def validate(d):
         check(s["rejected_full"] == s["rejected_global"] + s["rejected_stream"] +
               s["rejected_blocked"], "refusal classification")
     if "allocated_buffers" in s:
-        plan = d["hello"]["tuning"]
-        flags = d["config"].get("common", []) + d["config"]["options"]
         budget = int(flags[flags.index("--outbound") + 1]) if "--outbound" in flags else 64 * 1024**2
         check(plan["frame_bytes"] == size + 13 and 2 <= plan["buffers"] <= 2048 and
               plan["frame_bytes"] * plan["buffers"] <= budget, "response memory")

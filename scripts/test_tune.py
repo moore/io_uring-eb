@@ -3,12 +3,29 @@ import tempfile
 import unittest
 from pathlib import Path
 from tune import (CASES, SMT_CASES, check_history, check_limits, check_overrides, check_samples,
-                  placement, reached, run, scheduling, send_paths, service_threads, stream_counts,
-                  transitions)
+                  check_writer_plan, placement, reached, run, scheduling, send_paths,
+                  service_threads, stream_counts, transitions)
 from tune_report import compare, medians, report
 
 
 class Comparison(unittest.TestCase):
+    def test_writer_cost_estimate_and_resource_caps(self):
+        cost = dict(send_ns=12000, receive_ns=500, query_ns=1000, allowed_cores=8,
+                    parallelism=5)
+        plan = dict(calibration=cost, writer_hint=4, writers=3)
+        check_writer_plan([], plan)
+        check_writer_plan(["--max-connections", "2"], dict(plan, writers=2))
+        check_writer_plan(["--writers", "6"], dict(plan, writers=6))
+        with self.assertRaisesRegex(ValueError, "automatic writer count"):
+            check_writer_plan([], dict(plan, writers=4))
+        cost["send_ns"] += 1
+        with self.assertRaisesRegex(ValueError, "writer cost estimate"):
+            check_writer_plan([], plan)
+        cost["allowed_cores"] = None
+        check_writer_plan([], dict(plan, writer_hint=5, writers=1))
+        cost["send_ns"] = None
+        check_writer_plan([], dict(plan, writer_hint=None, writers=1))
+
     def test_generators_with_the_same_total_can_be_uneven(self):
         self.assertIsNone(stream_counts([0, 0])["sent_fairness"])
         self.assertEqual(stream_counts([10, 10, 10, 10])["sent_fairness"], 1)
