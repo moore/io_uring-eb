@@ -240,8 +240,12 @@ still count each GET.
 
 ## How long to poll
 
-On an empty reactor, measure a zero-timeout epoll wait. Separately
-measure an empty channel check and spin hint. Time a one-byte exchange
+On an empty reactor, measure a zero-timeout epoll wait. The writer
+checks the reply count. The query worker also tries to receive a
+recycled buffer. Measure each empty path separately, including the
+spin hint. Time 1,024 checks together at startup to amortize the cost
+of the clock. This sample size places no limit on a live idle wait.
+Time a one-byte exchange
 over a private Unix socket pair with a temporary helper thread. Half
 a round trip estimates one wake, including socket overhead. The helper
 exits before service. These measurements share the same startup
@@ -254,13 +258,13 @@ target and divide by the cost of one check to obtain a ceiling in
 polls. Without measurements or a second core, park immediately.
 
 The receiver uses the epoll cost. The query worker and each writer
-use the channel cost. All have separate local state. After doing work,
+use their corresponding channel costs. All have separate local state. After doing work,
 try a bounded number of checks. Count a hit if work returns before the
 thread parks. Continuous channel work never enters a gap. Take the
 integer square root of the ceiling as the number of gaps per sample,
 with a minimum of two. At the end of each sample, compare
-the number of checks spent with the number of hits times the cost of one
-wake in checks. Double a profitable budget up to the ceiling, otherwise
+the number of checks spent with the number of hits times the calibrated
+exchange allowance in checks. Double a profitable budget up to the ceiling, otherwise
 halve it. Use a full trial once per sample so a short budget can still
 discover a longer gap. The poll count of an individual gap needs no
 timestamps.

@@ -9,7 +9,7 @@ use std::{
     net::{Ipv4Addr, TcpListener, TcpStream},
     time::{Duration, Instant},
 };
-use wait::WaitCost;
+use wait::{Check, WaitCost};
 
 use serde::Serialize;
 
@@ -321,17 +321,19 @@ impl Plan {
         } else if cpus < 2 + writers {
             fallbacks.push("CPU shared across roles, prorate polling budgets");
         }
-        let receive_polls = cfg
-            .fixed
-            .receive_polls
-            .unwrap_or_else(|| calibration.idle_turns(writers, cfg.admission.target_us, true));
+        let receive_polls = cfg.fixed.receive_polls.unwrap_or_else(|| {
+            calibration.idle_turns(writers, cfg.admission.target_us, Check::Receiver)
+        });
         ensure!(
             receive_polls <= u16::MAX as usize,
             "receive-polls is too large"
         );
-        let spin = calibration.idle_turns(writers, cfg.admission.target_us, false);
-        let query_spins = cfg.fixed.query_spins.unwrap_or(spin);
-        let writer_spins = cfg.fixed.writer_spins.unwrap_or(spin);
+        let query_spins = cfg.fixed.query_spins.unwrap_or_else(|| {
+            calibration.idle_turns(writers, cfg.admission.target_us, Check::Query)
+        });
+        let writer_spins = cfg.fixed.writer_spins.unwrap_or_else(|| {
+            calibration.idle_turns(writers, cfg.admission.target_us, Check::Writer)
+        });
         ensure!(
             query_spins.max(writer_spins) <= u16::MAX as usize,
             "channel spin budget is too large"

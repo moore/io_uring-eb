@@ -6,6 +6,7 @@ use super::{Calibration, Instant, Serialize, io, median_cost};
 pub(crate) struct WaitCost {
     pub poll_ns: u64,
     pub channel_ns: u64,
+    pub ready_ns: u64,
     pub wake_ns: u64,
 }
 
@@ -22,10 +23,14 @@ impl WaitCost {
                 .map_err(Into::into)
         })?;
         let (_sender, empty) = crossbeam_channel::bounded::<()>(1);
-        let channel_ns = median_cost(end, || {
+        // Writers check the reply count. The query worker also tries
+        // to take a recycled buffer, even on an empty iteration.
+        let channel_ns = check_cost(end, || {
             let _ = std::hint::black_box(empty.try_recv());
-            std::hint::spin_loop();
-            Ok(())
+            std::hint::black_box(empty.len());
+        })?;
+        let ready_ns = check_cost(end, || {
+            std::hint::black_box(empty.len());
         })?;
         let wake_ns = std::thread::scope(|scope| -> io::Result<u64> {
             use std::{
@@ -57,22 +62,42 @@ impl WaitCost {
         Ok(Self {
             poll_ns,
             channel_ns,
+            ready_ns,
             wake_ns,
         })
     }
 }
 
+// The clock itself can take longer than dozens of empty checks.
+// Time groups of them so clock overhead does not dominate the cost.
+fn check_cost(end: Instant, mut check: impl FnMut()) -> io::Result<u64> {
+    let group = median_cost(end, || {
+        for _ in 0..super::GROUP {
+            check();
+            std::hint::spin_loop();
+        }
+        Ok(())
+    })?;
+    Ok(group.div_ceil(super::GROUP as u64))
+}
+
+pub(super) enum Check {
+    Receiver,
+    Query,
+    Writer,
+}
+
 impl Calibration {
-    pub(super) fn idle_turns(&self, writers: usize, target_us: u64, receiver: bool) -> usize {
+    pub(super) fn idle_turns(&self, writers: usize, target_us: u64, check: Check) -> usize {
         let Some(cost) = &self.wait else { return 0 };
         let available = self.allowed_cores.unwrap_or(0).min(self.parallelism);
         if available <= 1 {
             return 0;
         }
-        let poll = if receiver {
-            cost.poll_ns
-        } else {
-            cost.channel_ns
+        let poll = match check {
+            Check::Receiver => cost.poll_ns,
+            Check::Query => cost.channel_ns,
+            Check::Writer => cost.ready_ns,
         };
         // Once the receiver gives up the CPU, receiving a job and
         // getting its receipt back may each require a wake. Use one
@@ -96,23 +121,26 @@ mod tests {
             parallelism: 4,
             ..Default::default()
         };
-        assert_eq!(c.idle_turns(2, 700, true), 0);
+        assert_eq!(c.idle_turns(2, 700, Check::Receiver), 0);
         c.wait = Some(WaitCost {
             poll_ns: 200,
             channel_ns: 20,
+            ready_ns: 10,
             wake_ns: 8000,
         });
-        assert_eq!(c.idle_turns(2, 700, true), 80);
-        assert_eq!(c.idle_turns(2, 1, true), 5);
-        assert_eq!(c.idle_turns(2, 700, false), 800);
-        assert_eq!(c.idle_turns(3, 700, false), 640);
+        assert_eq!(c.idle_turns(2, 700, Check::Receiver), 80);
+        assert_eq!(c.idle_turns(2, 1, Check::Receiver), 5);
+        assert_eq!(c.idle_turns(2, 700, Check::Query), 800);
+        assert_eq!(c.idle_turns(2, 700, Check::Writer), 1600);
+        assert_eq!(c.idle_turns(2, 1, Check::Writer), 100);
+        assert_eq!(c.idle_turns(3, 700, Check::Query), 640);
         c.parallelism = 2;
-        assert_eq!(c.idle_turns(1, 700, false), 533);
+        assert_eq!(c.idle_turns(1, 700, Check::Query), 533);
         c.parallelism = 1;
-        assert_eq!(c.idle_turns(1, 700, false), 0);
+        assert_eq!(c.idle_turns(1, 700, Check::Query), 0);
         c.parallelism = 4;
         c.allowed_cores = None;
-        assert_eq!(c.idle_turns(2, 700, true), 0);
+        assert_eq!(c.idle_turns(2, 700, Check::Receiver), 0);
     }
 
     #[test]
