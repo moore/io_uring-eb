@@ -266,6 +266,29 @@ def check_overrides(options, plan, srv):
                       not width["decreases"], f"changed override {flag}")
 
 
+def check_samples(phases, samples, ms, size):
+    """A missing 100 ms interval can give a false convergence or recovery time."""
+    check([s["start_ms"] for s in samples] == list(range(0, ms * len(phases), 100)),
+          "missing or out-of-order samples")
+    for i, p in enumerate(phases):
+        check(p["ms"] == ms and p["phase"] == i and p["start_ms"] == i * ms, "phase timing")
+        bins = samples[i * ms // 100:(i + 1) * ms // 100]
+        check(all(b["ms"] == 100 and b["phase"] == i and b["load"] == p["load"] for b in bins),
+              "sample phase")
+        for field in ("sent", "hits", "misses", "late", "unanswered"):
+            check(sum(b[field] for b in bins) == p[field], f"sample total {field}")
+        for row in [p, *bins]:
+            good = row["hits"] + row["misses"]
+            check(row["goodput"] == good * 1000 / row["ms"] and
+                  row["useful_bytes"] == size * row["hits"], "useful work")
+            answer, wire = row["answer_p99_us"], row["wire_answer_p99_us"]
+            if good + row["late"]:
+                check(wire is not None and answer is not None and 0 <= wire <= answer,
+                      "accepted p99")
+            else:
+                check(wire is None and answer is None, "latency without a reply")
+
+
 def validate(d):
     c, srv = d["client"], d["server"]
     a, s, phases = srv["admission"], srv["stats"], d["phases"]
@@ -274,6 +297,7 @@ def validate(d):
     check_history(a)
     check_overrides(d["config"]["options"], d["hello"].get("tuning", {}), srv)
     check([x["load"] for x in phases] == rates, "phase mismatch")
+    check_samples(phases, d["samples"], d["config"]["ms"], size)
     check(c["max_live_total"] is None and c["virtual_clients"] == n == s["max_connections"],
           "independent client or connection count changed")
     check(not any(s[k] for k in ("io_errors", "framing_errors", "canceled")), "failed I/O")
@@ -291,6 +315,11 @@ def validate(d):
               s["rejected_blocked"], "refusal classification")
     if "allocated_buffers" in s:
         plan = d["hello"]["tuning"]
+        flags = d["config"].get("common", []) + d["config"]["options"]
+        budget = int(flags[flags.index("--outbound") + 1]) if "--outbound" in flags else 64 * 1024**2
+        check(plan["frame_bytes"] == size + 13 and 2 <= plan["buffers"] <= 2048 and
+              plan["frame_bytes"] * plan["buffers"] <= budget, "response memory")
+        check(1 <= plan["per_connection"] <= plan["buffers"] // 2, "stream bound")
         check(s["max_reads"] <= s["max_buffers"] <= s["allocated_buffers"] <= plan["buffers"],
               "response pool accounting")
         check(plan["preallocate"] <= s["allocated_buffers"], "lost payload buffers")

@@ -1,12 +1,26 @@
 import tempfile
 import unittest
 from pathlib import Path
-from tune import (CASES, check_history, check_limits, check_overrides, placement, reached, scheduling,
-                  service_threads, transitions)
+from tune import (CASES, check_history, check_limits, check_overrides, check_samples, placement,
+                  reached, scheduling, service_threads, transitions)
 from tune_report import compare, medians, report
 
 
 class Comparison(unittest.TestCase):
+    def test_samples_keep_late_answers_and_timing_gaps_visible(self):
+        row = dict(ms=100, start_ms=0, phase=0, load=100, hits=0, misses=0, late=1, sent=1,
+                   unanswered=0, goodput=0, useful_bytes=0, answer_p99_us=2100,
+                   wire_answer_p99_us=1800)
+        quiet = dict(row, start_ms=100, sent=0, late=0, answer_p99_us=None, wire_answer_p99_us=None)
+        phase = dict(row, ms=200)
+        check_samples([phase], [row, quiet], 200, 64)
+        with self.assertRaisesRegex(ValueError, "missing or out-of-order"):
+            check_samples([phase], [row], 200, 64)
+        with self.assertRaisesRegex(ValueError, "accepted p99"):
+            check_samples([phase], [dict(row, answer_p99_us=120), quiet], 200, 64)
+        with self.assertRaisesRegex(ValueError, "useful work"):
+            check_samples([phase], [dict(row, goodput=10), quiet], 200, 64)
+
     def test_reject_controls_that_changed_during_service(self):
         width = dict(limit=2, increases=0, decreases=0)
         srv = dict(writers=[{}, {}], collect_turns=[width, width.copy()],
