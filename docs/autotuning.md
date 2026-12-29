@@ -194,7 +194,23 @@ socket, bypass the ring. The final `send_widths` are per writer. Look at
 `ring_sends / ring_groups` for the actual mean multi-socket group, which
 can be much smaller than the cap.
 
-### Reading a trial record
+## Replies on one socket
+
+Use the disposable TCP socket's send buffer size, capped by the payload
+budget, as a byte allowance for one writer round. If the socket probe
+fails, use the payload budget. Divide by the number of ready sockets
+at the start of the round. This is a fairness heuristic. Linux may
+accept only a prefix of a write, and each connection has its own socket
+buffer. Give a partial frame a turn by itself. Always attempt at least
+one frame and never combine more than the 32 available vector entries.
+Both the direct and ring paths use the same rule.
+
+Check `stats.completed / stats.output_calls` for replies per attempted
+send and `max_frames_per_write` for the largest vector. A single clock
+sample or a single send can cover many GETs. Admission and retirement
+still count each GET.
+
+## Reading a trial record
 
 Run `python3 scripts/tune_report.py DIRECTORY REFERENCE --trials-csv metrics.csv`
 to recompute metrics and recheck the original observations. Keep

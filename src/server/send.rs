@@ -18,6 +18,60 @@ use batch::Batch;
 
 const MAX_WRITE: usize = 32;
 
+// Use the startup TCP send-buffer estimate as a byte allowance for
+// one round. Divide it among the ready peers. A lone large frame
+// always gets a chance to make progress, even on a small socket.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(super) struct Gather {
+    frames: usize,
+    bytes: usize,
+    fixed: bool,
+}
+
+impl Gather {
+    pub(super) fn new(exact: Option<usize>, bytes: usize) -> Result<Self> {
+        let frames = exact.unwrap_or(MAX_WRITE);
+        ensure!(
+            (1..=MAX_WRITE).contains(&frames),
+            "frames-per-write must be 1..{MAX_WRITE}"
+        );
+        Ok(Self {
+            frames,
+            bytes,
+            fixed: exact.is_some(),
+        })
+    }
+
+    pub(super) fn share(mut self, peers: usize) -> Self {
+        self.bytes /= peers.max(1);
+        self
+    }
+
+    pub(super) fn count(self, output: &Output) -> usize {
+        let n = output.ready.len().min(self.frames);
+        if n <= 1 || self.fixed {
+            return n;
+        }
+        if output.sent != 0 {
+            return 1;
+        }
+        let mut left = self.bytes;
+        output
+            .ready
+            .iter()
+            .take(n)
+            .take_while(|r| {
+                let Some(rest) = left.checked_sub(r.frame.bytes().len()) else {
+                    return false;
+                };
+                left = rest;
+                true
+            })
+            .count()
+            .max(1)
+    }
+}
+
 impl Frame {
     fn bytes(&self) -> &[u8] {
         match self {
@@ -53,6 +107,7 @@ pub(super) struct Stats {
     pub ring_enters: u64,
     pub ring_groups: u64,
     pub max_send_batch: usize,
+    pub max_frames_per_write: usize,
     pub blocked_writes: u64,
     pub max_blocked_streams: usize,
     pub max_blocked_buffers: usize,
@@ -66,6 +121,7 @@ impl Stats {
         self.ring_enters += other.ring_enters;
         self.ring_groups += other.ring_groups;
         self.max_send_batch = self.max_send_batch.max(other.max_send_batch);
+        self.max_frames_per_write = self.max_frames_per_write.max(other.max_frames_per_write);
         self.blocked_writes += other.blocked_writes;
         // Writers record high-water marks from the global blocked counts.
         self.max_blocked_streams = self.max_blocked_streams.max(other.max_blocked_streams);
@@ -80,6 +136,7 @@ pub(super) struct Writer {
     pub blocked_buffers: usize,
     pub blocked_streams: usize,
     buffers: usize,
+    gather: Gather,
     pub sockets: super::width::Width,
     ring: Option<IoUring>,
     ready: Receiver<Reply>,
@@ -105,6 +162,7 @@ impl Writer {
             blocked_buffers: 0,
             blocked_streams: 0,
             buffers: plan.buffers,
+            gather: plan.gather,
             sockets: super::width::Width::new(plan.write_batch, plan.write_batch, plan.fixed_batch),
             ring: (plan.write_batch > 1)
                 .then(|| IoUring::new(plan.write_batch as u32))
@@ -212,13 +270,19 @@ impl Writer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn write_ready(&mut self, id: usize, shared: &Shared) -> Result<()> {
+        self.send_one(id, shared, self.gather.share(self.active.len() + 1))
+    }
+
+    fn send_one(&mut self, id: usize, shared: &Shared, gather: Gather) -> Result<()> {
         let output = &self.outputs[id];
         debug_assert!(!output.blocked);
         let peer = &output.ready[0].peer;
         if !peer.closed.load(Acquire) {
             let mut slices = [io::IoSlice::new(&[]); MAX_WRITE];
-            let count = output.ready.len().min(MAX_WRITE);
+            let count = gather.count(output);
+            self.stats.max_frames_per_write = self.stats.max_frames_per_write.max(count);
             for (i, reply) in output.ready.iter().take(count).enumerate() {
                 let start = if i == 0 { output.sent } else { 0 };
                 slices[i] = io::IoSlice::new(&reply.frame.bytes()[start..]);
@@ -270,6 +334,7 @@ impl Writer {
     fn write_replies(&mut self, shared: &Shared, batch: &mut Batch) -> Result<()> {
         // Snapshot the round so a partial write cannot starve other peers.
         let mut left = self.active.len().min(BATCH);
+        let gather = self.gather.share(self.active.len());
         self.sockets.observe(left);
         let mut ids = [0; BATCH];
         while left != 0 {
@@ -277,7 +342,7 @@ impl Writer {
             left -= take;
             if take == 1 {
                 let id = self.active.pop_front().unwrap();
-                self.write_ready(id, shared)?;
+                self.send_one(id, shared, gather)?;
                 continue;
             }
             let mut n = 0;
@@ -294,11 +359,12 @@ impl Writer {
                 continue;
             }
             if n == 1 {
-                self.write_ready(ids[0], shared)?;
+                self.send_one(ids[0], shared, gather)?;
                 continue;
             }
             let ring = self.ring.as_mut().expect("multi-socket writer has a ring");
-            let results = batch.send(ring, &ids[..n], &mut self.outputs, &mut self.stats)?;
+            let results =
+                batch.send(ring, &ids[..n], &mut self.outputs, gather, &mut self.stats)?;
             for (&id, &res) in ids[..n].iter().zip(results) {
                 let result = if res < 0 {
                     Err(io::Error::from_raw_os_error(-res))

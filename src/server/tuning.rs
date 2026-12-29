@@ -33,6 +33,8 @@ pub(super) struct Fixed {
     pub depth: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub buffers: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub frames_per_write: Option<usize>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -42,6 +44,7 @@ pub(super) struct Calibration {
     submission: Option<submit::Submission>,
     pub send_ns: Option<u64>,
     pub receive_ns: Option<u64>,
+    pub socket_bytes: Option<usize>,
     pub parallelism: usize,
     pub allowed_cores: Option<usize>,
 }
@@ -54,8 +57,8 @@ impl Calibration {
             .map(usize::from)
             .unwrap_or(1);
         let allowed_cores = topology::physical(end, parallelism);
-        let (send_ns, receive_ns) = socket_cost(frame_bytes, end)
-            .map(|(send, receive)| (Some(send), Some(receive)))
+        let (send_ns, receive_ns, socket_bytes) = socket_cost(frame_bytes, end)
+            .map(|(send, receive, bytes)| (Some(send), Some(receive), Some(bytes)))
             .unwrap_or_default();
         let query_ns = if frame_bytes > crate::wire::HEADER {
             query::measure(frame_bytes, end).ok()
@@ -69,6 +72,7 @@ impl Calibration {
             probe_us: start.elapsed().as_micros() as u64,
             send_ns,
             receive_ns,
+            socket_bytes,
             parallelism,
             allowed_cores,
         }
@@ -102,7 +106,7 @@ impl Calibration {
     }
 }
 
-fn socket_cost(frame_bytes: usize, end: Instant) -> io::Result<(u64, u64)> {
+fn socket_cost(frame_bytes: usize, end: Instant) -> io::Result<(u64, u64, usize)> {
     if Instant::now() >= end {
         return Err(io::ErrorKind::TimedOut.into());
     }
@@ -138,7 +142,11 @@ fn socket_cost(frame_bytes: usize, end: Instant) -> io::Result<(u64, u64)> {
         }
         rx.read_exact(&mut query)
     })?;
-    Ok((send, receive))
+    Ok((
+        send,
+        receive,
+        socket2::SockRef::from(&tx).send_buffer_size()?,
+    ))
 }
 
 const SAMPLES: usize = 5;
@@ -179,6 +187,7 @@ pub(super) struct Plan {
     pub writers: usize,
     pub write_batch: usize,
     pub fixed_batch: bool,
+    pub gather: super::send::Gather,
     pub channel_capacity: usize,
     pub initial_limit: usize,
 }
@@ -288,7 +297,15 @@ impl Plan {
         if cfg.fixed.write_batch.is_none() && calibration.submission.is_none() {
             fallbacks.push("ring costs unavailable, use square root of estimated sends");
         }
+        let gather = super::send::Gather::new(
+            cfg.fixed.frames_per_write,
+            calibration
+                .socket_bytes
+                .unwrap_or(cfg.outbound)
+                .min(cfg.outbound),
+        )?;
         Ok(Self {
+            gather,
             fallbacks,
             calibration,
             frame_bytes,

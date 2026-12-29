@@ -136,7 +136,11 @@ can both watch the same file descriptor.
    stream to its assigned writer and wakes only writers that got work.
 3. Each [writer](src/server/send.rs) collects up to 64 replies per turn.
    It groups them by socket and gives each scheduled stream one send
-   of up to 32 frames per round. It [submits ready sockets](src/server/send/batch.rs)
+   of up to 32 frames per round. The writer divides an estimated send
+   buffer among the ready sockets and combines whole replies up to
+   that share. Always try the first frame, even if larger than the
+   allowance. Finish a partially sent frame alone on the next try.
+   It [submits ready sockets](src/server/send/batch.rs)
    together on its own send ring. The working width tracks demand
    up to the calibrated cap. A singleton uses a direct vectored write. A cap of 1
    disables the socket ring. There is no delay to fill a group.

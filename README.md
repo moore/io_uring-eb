@@ -120,7 +120,8 @@ The final JSON contains aggregate `stats` and a `writers` array.
 those carrying multiple replies for one client. `ring_sends` counts the
 operations submitted through `ring_groups` groups. `ring_enters` counts
 submission and completion waits, including retries. `max_send_batch` is
-the largest number of sockets served together.
+the largest number of sockets served together. `max_frames_per_write`
+is the largest number of replies combined on one socket.
 
 ### Measure backpressure
 

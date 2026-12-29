@@ -200,6 +200,8 @@ fn one_policy_and_valid_limits() {
         &["--writers", "9"],
         &["--write-batch", "0"],
         &["--write-batch", "65"],
+        &["--frames-per-write", "33"],
+        &["--frames-per-write", "0"],
         &["--buffers", "64", "--depth", "65"],
         &["--buffers", "64", "--per-connection", "33"],
         &["--buffers", "2049"],
@@ -1185,5 +1187,74 @@ fn every_bit_in_the_writer_wakeup_mask_can_deliver_replies() -> Result<()> {
     }
     let stats = thread.join().unwrap()?;
     assert_eq!(stats.rx.completed, 16);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn automatic_gather_splits_the_allowance_and_retries_a_partial_frame_alone() -> Result<()> {
+    let (_tmp, mut s) = server(0, &["--writers", "1", "--initial-limit", "16"])?;
+    let _peer = connect(&s)?;
+    s.front.accept()?;
+    for id in 1..=5 {
+        s.admit(0, req(id, 42))?;
+    }
+    s.dispatch()?;
+    let w = &mut s.writers[0];
+    let gather = send::Gather::new(None, 4 * HEADER)?;
+    assert_eq!(gather.share(1).count(&w.outputs[0]), 4);
+    assert_eq!(gather.share(2).count(&w.outputs[0]), 2);
+    assert_eq!(gather.share(500).count(&w.outputs[0]), 1);
+    w.written(0, 2)?;
+    assert_eq!(gather.share(1).count(&w.outputs[0]), 1);
+    w.written(0, HEADER - 2)?;
+    assert_eq!(gather.share(1).count(&w.outputs[0]), 4);
+    s.step_writer()?;
+    drained(&s);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn direct_and_ring_sends_leave_excess_replies_for_the_next_round() -> Result<()> {
+    for width in [1, 2] {
+        for cap in [1, 2] {
+            let (_tmp, mut s) = server(
+                0,
+                &[
+                    "--writers",
+                    "1",
+                    "--initial-limit",
+                    "16",
+                    "--frames-per-write",
+                    &cap.to_string(),
+                ],
+            )?;
+            let mut peers = (0..width)
+                .map(|_| connect(&s))
+                .collect::<Result<Vec<_>>>()?;
+            s.front.accept()?;
+            for id in 0..width {
+                for req_id in 1..=3 {
+                    s.admit(id, req(req_id, 42))?;
+                }
+            }
+            s.dispatch()?;
+            s.step_writer()?;
+            assert_eq!(s.front.stats.completed as usize, cap * width);
+            assert_eq!(s.writers[0].stats.max_frames_per_write, cap);
+            for _ in 1..3usize.div_ceil(cap) {
+                s.step_writer()?;
+            }
+            for stream in &mut peers {
+                for id in 1..=3 {
+                    let mut header = [0; HEADER];
+                    stream.read_exact(&mut header)?;
+                    assert_eq!(header, wire::header(id, Status::Miss, 0));
+                }
+            }
+            drained(&s);
+        }
+    }
     Ok(())
 }

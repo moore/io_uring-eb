@@ -13,25 +13,31 @@ struct Message {
 }
 
 impl Message {
-    fn prepare(&mut self, output: &Output) -> Entry {
+    fn prepare(&mut self, output: &Output, count: usize) -> Entry {
         let first = &output.ready[0];
         let fd = Fd(first.peer.stream.as_raw_fd());
         let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
-        if output.ready.len() == 1 {
+        if count == 1 {
             let bytes = &first.frame.bytes()[output.sent..];
             return opcode::Send::new(fd, bytes.as_ptr(), bytes.len().try_into().unwrap())
                 .flags(flags)
                 .build();
         }
 
-        for (i, (reply, v)) in output.ready.iter().zip(&mut self.vecs).enumerate() {
+        for (i, (reply, v)) in output
+            .ready
+            .iter()
+            .take(count)
+            .zip(&mut self.vecs)
+            .enumerate()
+        {
             let start = if i == 0 { output.sent } else { 0 };
             let bytes = &reply.frame.bytes()[start..];
             v.iov_base = bytes.as_ptr().cast_mut().cast();
             v.iov_len = bytes.len();
         }
         self.hdr.msg_iov = self.vecs.as_mut_ptr();
-        self.hdr.msg_iovlen = output.ready.len().min(MAX_WRITE);
+        self.hdr.msg_iovlen = count;
         opcode::SendMsg::new(fd, &self.hdr)
             .flags(flags as u32)
             .build()
@@ -82,6 +88,7 @@ impl Batch {
         ring: &mut IoUring,
         ids: &[usize],
         outputs: &mut [Output],
+        gather: super::Gather,
         stats: &mut Stats,
     ) -> Result<&[i32]> {
         debug_assert!((2..=self.messages.len()).contains(&ids.len()));
@@ -95,8 +102,10 @@ impl Batch {
             let mut sq = ring.submission();
             for (i, (&id, msg)) in ids.iter().zip(group.messages.iter_mut()).enumerate() {
                 let output = &group.outputs[id];
-                stats.grouped_calls += u64::from(output.ready.len() > 1);
-                let sqe = msg.prepare(output).user_data(i as u64);
+                let count = gather.count(output);
+                stats.max_frames_per_write = stats.max_frames_per_write.max(count);
+                stats.grouped_calls += u64::from(count > 1);
+                let sqe = msg.prepare(output, count).user_data(i as u64);
                 self.results[i] = i32::MIN;
                 // SAFETY: the guard holds exclusive access to the queues
                 // and stable message storage until every send has a CQE.
