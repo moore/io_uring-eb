@@ -1,0 +1,302 @@
+"""Matched loopback trials. Use the SAME release client for all server variants."""
+import argparse
+import csv
+import gzip
+import hashlib
+import json
+import os
+import random
+import re
+import statistics
+import subprocess
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+NOW = time.monotonic_ns
+# Streams, server physical cores, generator threads, value bytes, miss every,
+# mean server target in us, offered rates. Keep validation cases out of training.
+CASES = {
+    "bulk": (8, 4, 4, 4096, 20, 700, [700000]),
+    "fan": (128, 4, 4, 4096, 20, 700, [700000]),
+    "busy": (4000, 5, 6, 4096, 20, 700, [700000]),
+    "light": (128, 4, 4, 4096, 20, 700, [20000]),
+    "tight": (128, 4, 4, 4096, 20, 125, [700000]),
+    "miss": (128, 4, 4, 0, 1, 700, [1000000]),
+    "share": (128, 2, 4, 64, 2, 350, [500000]),
+    "spike": (128, 4, 4, 4096, 20, 700, [20000, 700000, 20000]),
+    "wide": (128, 5, 6, 65536, 0, 700, [100000]),
+    "single": (1, 3, 1, 4096, 0, 700, [300000]),
+    "idle": (8, 4, 4, 4096, 20, 700, [1000]),
+    "storage": (128, 4, 4, 4096, 0, 1400, [250000]),
+    # Validation only.
+    "mixed": (32, 3, 4, 64, 2, 350, [850000]),
+    "many": (1024, 5, 6, 4096, 0, 1400, [800000]),
+    "empty": (128, 4, 4, 0, 0, 350, [900000]),
+    "heavy": (32, 4, 4, 1048576, 20, 1400, [5000]),
+    "overload": (4000, 4, 8, 4096, 20, 700, [100000, 1000000, 100000]),
+    "smt": (1024, 8, 4, 4096, 20, 700, [700000]),
+    "cold": (32, 5, 6, 65536, 2, 1400, [60000]),
+}
+
+
+def topology():
+    groups = {}
+    for i in sorted(os.sched_getaffinity(0)):
+        path = Path(f"/sys/devices/system/cpu/cpu{i}/topology")
+        for key in ("core_cpus_list", "thread_siblings_list"):
+            if (path / key).exists():
+                groups.setdefault((path / key).read_text().strip(), []).append(i)
+                break
+        else:
+            groups[str(i)] = [i]
+    return list(groups.values())
+
+
+def placement(cores, case, rep):
+    _, n, threads, *_ = case
+    if len(cores) < n:
+        raise ValueError(f"need {n} server cores")
+    order = cores[rep % n:n] + cores[:rep % n]
+    available = cores[n:]
+    client = [g[j] for j in range(max(map(len, available))) for g in available if j < len(g)]
+    if not client:
+        # Deliberately exercise shared cores only in the SMT case.
+        if n != 8 or not all(len(g) > 1 for g in cores):
+            raise ValueError("no CPUs left for clients")
+        client = [g[1] for g in cores]
+    return [[g[0] for g in order], client[:threads]]
+
+
+@contextmanager
+def run(cpus, args):
+    with subprocess.Popen(["taskset", "-c", ",".join(map(str, cpus)), *args],
+                          stdout=subprocess.PIPE, text=True) as child:
+        try:
+            yield child
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def tasks(p):
+    return sorted(Path(f"/proc/{p.pid}/task").iterdir(), key=lambda t: int(t.name))
+
+
+def ready(p, count):
+    end = NOW() + 10_000_000_000
+    while p.poll() is None and NOW() < end:
+        ts = tasks(p)
+        if len(ts) == count:
+            return ts
+        time.sleep(.001)
+    raise RuntimeError(f"failed to start {count} threads")
+
+
+def sample(ts, at):
+    time.sleep(max(0, (at - NOW()) / 1e9))
+    return [NOW(), [int((d / "schedstat").read_text().split()[0]) for d in ts]]
+
+
+def check(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def validate(d):
+    c, srv = d["client"], d["server"]
+    a, s, phases = srv["admission"], srv["stats"], d["phases"]
+    n, _, _, size, _, target, rates = d["config"]["case"]
+    check([x["load"] for x in phases] == rates, "phase mismatch")
+    check(c["max_live_total"] is None and c["virtual_clients"] == n == s["max_connections"],
+          "independent client or connection count changed")
+    check(not any(s[k] for k in ("io_errors", "framing_errors", "canceled")), "failed I/O")
+    check(a["clock_reads"] == 2 * a["drains"] + a["count_windows"], "clock count")
+    check(a["target_us"] == target and a["outstanding"] == 0, "admission not drained")
+    check(sum(p["sent"] for p in phases) == s["received"] == sum(c["sent_per_stream"]), "sent")
+    check(s["completed"] == s["admitted"] == a["retired"] ==
+          c["verified_hits"] + c["verified_misses"], "lost reply")
+    check(s["file_reads"] == (c["verified_hits"] if size else 0), "read count")
+    check(s["rejected_full"] + s["expired_on_arrival"] == c["unanswered"] ==
+          sum(p["unanswered"] for p in phases), "unanswered")
+    check(s["received"] == s["completed"] + c["unanswered"], "credits")
+    if "rejected_global" in s:
+        check(s["rejected_full"] == s["rejected_global"] + s["rejected_stream"] +
+              s["rejected_blocked"], "refusal classification")
+    for p in phases:
+        check(p["sent"] == p["hits"] + p["misses"] + p["timeouts"] and
+              p["timeouts"] == p["late"] + p["unanswered"], "client totals")
+    for key in ("output_calls", "ring_sends", "ring_groups", "blocked_writes"):
+        check(s[key] == sum(w[key] for w in srv["writers"]), key)
+
+
+def trial(config, client, binary, fixture):
+    n, _, g, b, miss, target, rates = config["case"]
+    ms = config["ms"]
+    server_cpus, clients = config["cpus"]
+    opts = config["options"]
+    cmd = [binary, "serve", fixture, "--addr", "127.0.0.1:0", "--clients", str(n),
+           "--target-us", str(target), *opts]
+    if config["name"] in ("storage", "cold"):
+        # Request eviction of just this generated data file, never drop system caches.
+        with (fixture / "records.bin").open("rb") as f:
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    start = NOW()
+    with run(server_cpus, cmd) as srv:
+        answer = srv.stdout.readline()
+        check(answer, "server failed to listen")
+        hello = json.loads(answer)
+        startup_us = (NOW() - start) // 1000
+        writers = hello.get("tuning", {}).get("writers", 2)
+        if "--writers" in opts:
+            writers = int(opts[opts.index("--writers") + 1])
+        server_threads = ready(srv, 2 + writers)
+        if len(server_threads) <= len(server_cpus):
+            for task, cpu in zip(server_threads, server_cpus):
+                os.sched_setaffinity(int(task.name), {cpu})
+        bench = [client, "bench", "--addr", hello["listen"], "--connections", str(n),
+                 "--generators", str(g), "--bytes", str(b), "--records", str(config["records"]),
+                 "--rates", ",".join(map(str, rates)), "--miss-every", str(miss),
+                 "--phase-ms", str(ms), "--sample-ms", "100", "--seed", str(config["seed"])]
+        with run(clients, bench) as user:
+            if g > 1:
+                threads = ready(user, 1 + g)
+                if len(clients) == g:
+                    for task, cpu in zip(threads[1:], clients):
+                        os.sched_setaffinity(int(task.name), {cpu})
+            epoch = NOW()
+            # Measure the middle of the test phase. The single-client case
+            # includes its (one socket) setup in this epoch approximation.
+            at = epoch + (len(rates) // 2) * ms * 1_000_000
+            a = sample(server_threads, at + 100_000_000)
+            z = sample(server_threads, at + (ms - 100) * 1_000_000)
+            io = Path(f"/proc/{srv.pid}/io").read_text().splitlines()
+            disk = next(int(v.split()[1]) for v in io if v.startswith("read_bytes:"))
+            raw, _ = user.communicate(timeout=20 + ms * len(rates) / 1000)
+            check(user.returncode == 0, "benchmark failed")
+        final, _ = srv.communicate(timeout=15)
+        check(srv.returncode == 0, "unreconciled server")
+    row, *bins = map(json.loads, raw.splitlines())
+    data = dict(config=config, startup_us=startup_us, hello=hello, disk_bytes=disk, server=json.loads(final),
+                client=row, cpu=[a, z], epoch=epoch,
+                phases=[v for v in bins if v["kind"] == "phase"],
+                samples=[v for v in bins if v["kind"] == "sample"])
+    validate(data)
+    return data
+
+
+def summarize(d):
+    cfg = d["config"]
+    p = d["phases"][len(d["phases"]) // 2]
+    srv = d["server"]
+    a, s = srv["admission"], srv["stats"]
+    (t0, v0), (t1, v1) = d["cpu"]
+    cores = (sum(v1) - sum(v0)) / (t1 - t0)
+    return dict(case=cfg["name"], variant=cfg["variant"], seed=cfg["seed"],
+                timely=p["goodput"], p99_us=p["answer_p99_us"], sent=p["send_rate"],
+                timeout_pct=100 * p["timeouts"] / max(1, p["sent"]),
+                late=p["late"], silent=p["unanswered"], local=p["local_rejected"],
+                payload_s=p["useful_bytes"] * 1000 / p["ms"], cores=cores,
+                cpu_us=cores * 1e6 / max(1, p["goodput"]), startup_ms=d["startup_us"] / 1e3,
+                writers=len(srv["writers"]), peak=s["max_outstanding"], limit=a["limit"],
+                mean_us=a["estimated_total_us"] / max(1, a["retired"]),
+                reads=s["max_reads"], send_group=s["ring_sends"] / max(1, s["ring_groups"]),
+                clocks=a["clock_reads"], completed=s["completed"], disk_bytes=d.get("disk_bytes"))
+
+
+def signature(file):
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+def variants(values):
+    out = {}
+    for text in values:
+        name, spec = text.split("=", 1)
+        binary, *args = spec.split(",")
+        check(re.fullmatch(r"[\w-]+", name) and name not in out, "variant name")
+        options = []
+        for opt in args:
+            key, value = opt.split("=")
+            check(re.fullmatch("[a-z-]+", key) and value.isdigit(), "expected name=number")
+            options.extend(["--" + key, value])
+        exe = Path(binary).resolve()
+        out[name] = (exe, signature(exe), options)
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--client", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--cases", nargs="+", choices=CASES, required=True)
+    p.add_argument("--pairs", type=int, default=8)
+    p.add_argument("--ms", type=int, default=1000)
+    p.add_argument("--seed", type=int, default=61001)
+    p.add_argument("--warm", action="store_true", help="add an identical warmup phase")
+    p.add_argument("--variant", action="append", required=True, help="name=binary[,flag=number]")
+    args = p.parse_args()
+    check(args.ms >= 400 and args.ms % 100 == 0 and args.pairs > 0, "duration or pair count")
+    args.out.mkdir(exist_ok=True, parents=True)
+    client = args.client.resolve()
+    sha = signature(client)
+    cores = topology()
+    servers = variants(args.variant)
+    rows = []
+    for rep in range(args.pairs):
+        rng = random.Random(args.seed + rep // 2)
+        jobs = []
+        for name in args.cases:
+            order = list(servers)
+            rng.shuffle(order)
+            jobs.append((name, order))
+        rng.shuffle(jobs)
+        if rep % 2:
+            jobs = [(name, order[::-1]) for name, order in reversed(jobs)]
+        for name, order in jobs:
+            case = list(CASES[name])
+            if args.warm and len(case[-1]) == 1:
+                case[-1] = case[-1] * 2
+            size = case[3]
+            if name in ("storage", "cold"):
+                records = 256 * 1024**2 // size
+            else:
+                records = min(4096, 64 * 1024**2 // max(1, size))
+            fixture = args.out / f"data-{records}-{size}"
+            if not fixture.exists():
+                subprocess.run([client, "build", fixture, "--records", str(records),
+                                "--bytes", str(size)], check=True)
+            for label in order:
+                exe, digest, opts = servers[label]
+                cfg = dict(variant=label, name=name, server_sha=digest, client_sha=sha,
+                           seed=args.seed + rep, cpus=placement(cores, case, rep), case=case,
+                           options=opts, ms=args.ms, records=records, kernel=os.uname().release)
+                file = args.out / f"{name}-{rep:03d}-{label}.json.gz"
+                if file.exists():
+                    with gzip.open(file, "rt") as f:
+                        d = json.load(f)
+                    check(d["config"] == cfg, f"changed trial {file}")
+                    validate(d)
+                else:
+                    d = trial(cfg, client, exe, fixture)
+                    tmp = file.with_suffix(".tmp")
+                    with gzip.open(tmp, "wt") as f:
+                        json.dump(d, f, separators=(",", ":"))
+                    tmp.replace(file)
+                row = summarize(d)
+                rows.append(row)
+                print(f"{file.stem}  {row['timely']:.0f}/s  p99 {row['p99_us']} us  "
+                      f"timeouts {row['timeout_pct']:.3f}%  cores {row['cores']:.2f}", flush=True)
+    with (args.out / "trials.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    for name in args.cases:
+        for label in servers:
+            sub = [r for r in rows if r["variant"] == label and r["case"] == name]
+            print(name, label, *(round(statistics.median(r[k] for r in sub if r[k] is not None), 3)
+                                 for k in ["timely", "p99_us", "timeout_pct", "cores", "startup_ms"]))
+
+
+if __name__ == "__main__":
+    main()

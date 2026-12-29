@@ -1,0 +1,66 @@
+# Testing automatic server decisions
+
+A successful GET is a verified hit or miss at the caller before its deadline.
+The server only observes local delivery and the return of each receipt. A
+small server residence estimate does not guarantee a timely answer. Always
+check client goodput, accepted p99 (including pacing and late answers),
+late and unanswered fractions and CPU together. A stream that cannot send
+has its own rate allowance. Keep client code, deadline, generator layout
+and offered demand fixed within a pair.
+
+## Reproduce a comparison
+
+On Linux with regular-user io_uring and TCP access, build a release and
+keep the executable you will use as the fixed client. For the initial
+study it was the release from `74e4656`. Run from the repository root.
+
+```sh
+cargo build --release --locked
+mkdir -p target/tuning/bin
+cp target/release/uring-kv target/tuning/bin/reference
+python3 scripts/tune.py --client target/tuning/bin/reference \
+  --out target/tuning/noise --cases bulk fan busy light --warm \
+  --variant a=target/tuning/bin/reference --variant b=target/tuning/bin/reference
+python3 scripts/tune_report.py target/tuning/noise a
+```
+
+First measure the same executable twice under different labels. Then
+change one server choice at a time and use a **new output directory**.
+Each variant is a name, an equals sign and a path to a server executable.
+Append comma-separated numeric options such as `,retire-every=1000`.
+Every comparison uses one client executable. Each trial starts a new
+server, uses separate persistent loopback connections, sends the same
+workload and reconciles server credits with the verified client responses.
+The script resumes completed observations only if configuration and
+both binary hashes still match.
+
+The default is eight matched repetitions. Shuffle a block and reverse its
+order in the following block. Rotate physical server cores per seed.
+Give clients their own cores, using siblings for extra generators as
+needed. The explicit eight-core SMT test on an eight-core machine places
+clients on server siblings. Keep resource-constrained, oversubscribed
+threads within the allowed CPU set. Use `--warm` for an identical warmup
+phase before a single steady phase, and omit it to measure startup and
+convergence. For a spike the comparison uses the middle phase, retaining
+the other phases for recovery analysis.
+
+The case table in [the runner](../scripts/tune.py) defines the load and
+the reserved validation scenarios. The storage cases ask Linux to evict
+only a freshly generated disposable data file. Check observed disk read
+bytes before interpreting results as storage-bound. No machine-wide
+cache clearing or privileged CPU configuration is needed.
+
+The runner writes compressed per-trial JSON, including 100 ms client bins,
+and a compact CSV. The CPU column estimates scheduled server cores from
+per-thread schedstat over the middle of the measured phase, excluding
+100 ms at each edge. CPU includes speculative polling. The single-stream
+case approximates startup with the client launch. Server counters cover
+the entire process including warmup. The report checks pairing and prints
+medians of within-seed changes. A timeout change is in percentage points.
+
+Keep the full distribution and rerun unstable comparisons. Compare each
+candidate with the previous decision and the best fixed result that also
+satisfies latency and resource limits. Treat small differences within
+repeat noise as inconclusive. Check for a throughput plateau during
+overload, recovery, idle CPU cost and starvation. Keep the simpler
+decision when more elaborate adaptation has no reproducible benefit.
