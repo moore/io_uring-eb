@@ -1,9 +1,22 @@
+import tempfile
 import unittest
-from tune import CASES, placement, reached, transitions
+from pathlib import Path
+from tune import CASES, placement, reached, service_threads, transitions
 from tune_report import compare, report
 
 
 class Comparison(unittest.TestCase):
+    def test_pin_only_service_threads_in_role_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for tid, name in enumerate(["uring-kv", "iou-wrk-0", "kv-write2", "kv-query",
+                                        "kv-write", "kv-write3", "kv-probe"], start=1):
+                t = Path(tmp) / str(tid)
+                t.mkdir()
+                (t / "comm").write_text(name + "\n")
+                paths.append(t)
+            self.assertEqual([x.name for x in service_threads(1, paths)], ["1", "4", "5", "3", "6"])
+
     def test_startup_and_recovery_need_two_consecutive_bins(self):
         def bins(phase, *values):
             return [dict(phase=phase, start_ms=400 * phase + 100 * i, goodput=v)

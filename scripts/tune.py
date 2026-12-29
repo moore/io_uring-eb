@@ -93,10 +93,30 @@ def tasks(p):
     return sorted(Path(f"/proc/{p.pid}/task").iterdir(), key=lambda t: int(t.name))
 
 
-def ready(p, count):
+def service_threads(pid, ts):
+    # Linux can create iou-wrk helpers in the task group. Do not pin
+    # those as the receiver, query worker or first socket writer.
+    roles = {}
+    for t in ts:
+        try:
+            comm = (t / "comm").read_text().strip()
+        except FileNotFoundError:
+            continue
+        if t.name == str(pid):
+            roles[0] = t
+        elif comm == "kv-query":
+            roles[1] = t
+        elif m := re.fullmatch(r"kv-write([2-8]?)", comm):
+            roles[1 + int(m[1] or 1)] = t
+    return [roles[i] for i in sorted(roles)]
+
+
+def ready(p, count, server=False):
     end = NOW() + 10_000_000_000
     while p.poll() is None and NOW() < end:
         ts = tasks(p)
+        if server:
+            ts = service_threads(p.pid, ts)
         if len(ts) == count:
             return ts
         time.sleep(.001)
@@ -105,7 +125,11 @@ def ready(p, count):
 
 def sample(ts, at):
     time.sleep(max(0, (at - NOW()) / 1e9))
-    return [NOW(), [int((d / "schedstat").read_text().split()[0]) for d in ts]]
+    stamp = NOW()
+    app_ns = [int((d / "schedstat").read_text().split()[0]) for d in ts]
+    stat = (ts[0].parents[1] / "stat").read_text().rsplit(")", 1)[1].split()
+    process_ns = sum(map(int, stat[11:13])) * 1_000_000_000 // os.sysconf("SC_CLK_TCK")
+    return [stamp, app_ns, process_ns]
 
 
 def check(ok, why):
@@ -176,7 +200,7 @@ def trial(config, client, binary, fixture):
         writers = hello.get("tuning", {}).get("writers", 2)
         if "--writers" in opts:
             writers = int(opts[opts.index("--writers") + 1])
-        server_threads = ready(srv, 2 + writers)
+        server_threads = ready(srv, 2 + writers, server=True)
         if len(server_threads) <= len(server_cpus):
             for task, cpu in zip(server_threads, server_cpus):
                 os.sched_setaffinity(int(task.name), {cpu})
@@ -244,9 +268,10 @@ def summarize(d):
     p = d["phases"][len(d["phases"]) // 2]
     srv = d["server"]
     a, s = srv["admission"], srv["stats"]
-    (t0, v0), (t1, v1) = d["cpu"]
+    (t0, v0, *p0), (t1, v1, *p1) = d["cpu"]
     cpu = [(y - x) / (t1 - t0) for x, y in zip(v0, v1)]
     cores = sum(cpu)
+    process_cores = (p1[0] - p0[0]) / (t1 - t0) if p1 and p0 else None
     completion_rate = (p["sent"] - p["unanswered"]) * 1000 / p["ms"]
     convergence, recovery = transitions(d)
     start = d["hello"].get("tuning", {})
@@ -263,6 +288,9 @@ def summarize(d):
                 reads=s["max_reads"], send_group=s["ring_sends"] / max(1, s["ring_groups"]),
                 clocks=a["clock_reads"], completed=s["completed"], disk_bytes=d.get("disk_bytes"),
                 rss_kib=d.get("rss_kib"), cpu_rx=cpu[0], cpu_query=cpu[1], cpu_tx=sum(cpu[2:]),
+                process_cores=process_cores,
+                process_us_per_completion=(process_cores * 1e6 / max(1, completion_rate)
+                                           if process_cores is not None else None),
                 cpu_us_per_completion=cores * 1e6 / max(1, completion_rate),
                 probe_us=start.get("calibration", {}).get("probe_us", 0),
                 convergence_ms=convergence, recovery_ms=recovery,
