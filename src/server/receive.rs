@@ -263,10 +263,11 @@ impl Front {
         if self.active_streams == 1 {
             return self.conns.len() > 1 && limit > 1 && free <= 1;
         }
-        // A stream can borrow idle capacity. As slots run low, prefer
-        // peers below their share. Exact equality is still demand for
-        // global growth when every active peer has filled its share.
-        free < self.active_streams && used * self.active_streams > limit
+        // Every active peer already holds a credit. Reserving another
+        // full round can split a burst before we see global pressure.
+        // Protect the last slot from streams above their share. At
+        // equality, a full queue still signals eligible demand.
+        free <= 1 && used * self.active_streams > limit
     }
 
     pub(super) fn admit(&mut self, conn: usize, req: Request, shared: &Shared) -> Result<()> {

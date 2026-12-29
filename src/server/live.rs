@@ -1189,6 +1189,40 @@ fn a_stream_can_borrow_idle_capacity_but_leaves_room_for_a_neighbor() -> Result<
 
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
+fn borrowers_can_use_spare_credits_but_the_last_one_favors_a_smaller_peer() -> Result<()> {
+    let (_tmp, mut s) = server(0, &["--initial-limit", "12"])?;
+    let _peers = (0..4).map(|_| connect(&s)).collect::<Result<Vec<_>>>()?;
+    s.front.accept()?;
+    for id in 0..4 {
+        s.admit(id, req(id as u64, 42))?;
+    }
+    // All four streams already have a credit. Leave one opportunity
+    // for a smaller stream as the current burst takes the rest.
+    for id in 4..12 {
+        s.admit(0, req(id, 42))?;
+    }
+    assert_eq!(s.front.conns[0].outstanding, 8);
+    assert_eq!(s.front.admission.outstanding(), 11);
+    assert_eq!(s.front.stats.rejected_stream, 1);
+    assert_eq!(s.front.stats.rejected_global, 0);
+    s.admit(1, req(12, 42))?;
+    assert_eq!(s.front.conns[1].outstanding, 2);
+    assert_eq!(s.front.admission.outstanding(), 12);
+    // Once full, only a request from an eligible stream signals pressure.
+    s.admit(0, req(13, 42))?;
+    s.admit(1, req(14, 42))?;
+    assert_eq!(s.front.stats.rejected_stream, 2);
+    assert_eq!(s.front.stats.rejected_global, 1);
+    s.dispatch()?;
+    for _ in 0..4 {
+        s.step_writer()?;
+    }
+    drained(&s);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
 fn every_bit_in_the_writer_wakeup_mask_can_deliver_replies() -> Result<()> {
     let (_tmp, s) = server(
         0,

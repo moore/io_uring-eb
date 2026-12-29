@@ -247,9 +247,11 @@ run checks all credits and buffers after joining all helper threads.
 The receiver counts streams with outstanding GETs. When a stream
 has all the work and a second socket is connected, leave one slot
 for that neighbor if the limit exceeds one. With several active
-streams and fewer free slots than active streams, refuse additional
-requests from a stream already above its equal share. Otherwise
-allow it to borrow spare slots, subject to the hard per-stream cap.
+streams, a peer above its equal share can borrow spare slots up to
+the hard per-stream cap. Leave the last free credit for a stream
+at or below its share. Each active stream already holds at least
+one credit. Reserving a second round for every active stream broke
+up useful bursts and triggered premature client backoff.
 The check takes constant time and never scans idle connections.
 The first GET on a stream can always compete for global capacity.
 This preference does not guarantee an equal rate to every peer.
