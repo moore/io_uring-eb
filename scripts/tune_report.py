@@ -35,6 +35,7 @@ def compare(control, variant):
         (a, ca), (b, cb) = control[seed], variant[seed]
         for key in ("client_sha", "name", "case", "ms", "records", "cpus", "seed", "kernel"):
             check(ca[key] == cb[key], f"unmatched {key}")
+        check(ca.get("common") == cb.get("common"), "unmatched common settings")
         check(a["timely"] > 0 and a["p99_us"] and b["p99_us"], "no measured answers")
         changes.append(dict(rate=100 * (b["timely"] / a["timely"] - 1),
                             delay=b["p99_us"] - a["p99_us"],

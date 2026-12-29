@@ -137,7 +137,7 @@ def trial(config, client, binary, fixture):
     server_cpus, clients = config["cpus"]
     opts = config["options"]
     cmd = [binary, "serve", fixture, "--addr", "127.0.0.1:0", "--clients", str(n),
-           "--target-us", str(target), *opts]
+           "--target-us", str(target), *config.get("common", []), *opts]
     if config["name"] in ("storage", "cold"):
         # Request eviction of just this generated data file, never drop system caches.
         with (fixture / "records.bin").open("rb") as f:
@@ -173,12 +173,14 @@ def trial(config, client, binary, fixture):
             z = sample(server_threads, at + (ms - 100) * 1_000_000)
             io = Path(f"/proc/{srv.pid}/io").read_text().splitlines()
             disk = next(int(v.split()[1]) for v in io if v.startswith("read_bytes:"))
+            status = Path(f"/proc/{srv.pid}/status").read_text().splitlines()
+            rss = next(int(v.split()[1]) for v in status if v.startswith("VmHWM:"))
             raw, _ = user.communicate(timeout=20 + ms * len(rates) / 1000)
             check(user.returncode == 0, "benchmark failed")
         final, _ = srv.communicate(timeout=15)
         check(srv.returncode == 0, "unreconciled server")
     row, *bins = map(json.loads, raw.splitlines())
-    data = dict(config=config, startup_us=startup_us, hello=hello, disk_bytes=disk, server=json.loads(final),
+    data = dict(config=config, startup_us=startup_us, hello=hello, disk_bytes=disk, rss_kib=rss, server=json.loads(final),
                 client=row, cpu=[a, z], epoch=epoch,
                 phases=[v for v in bins if v["kind"] == "phase"],
                 samples=[v for v in bins if v["kind"] == "sample"])
@@ -202,7 +204,8 @@ def summarize(d):
                 writers=len(srv["writers"]), peak=s["max_outstanding"], limit=a["limit"],
                 mean_us=a["estimated_total_us"] / max(1, a["retired"]),
                 reads=s["max_reads"], send_group=s["ring_sends"] / max(1, s["ring_groups"]),
-                clocks=a["clock_reads"], completed=s["completed"], disk_bytes=d.get("disk_bytes"))
+                clocks=a["clock_reads"], completed=s["completed"], disk_bytes=d.get("disk_bytes"),
+                rss_kib=d.get("rss_kib"))
 
 
 def signature(file):
@@ -271,6 +274,9 @@ def main():
                 cfg = dict(variant=label, name=name, server_sha=digest, client_sha=sha,
                            seed=args.seed + rep, cpus=placement(cores, case, rep), case=case,
                            options=opts, ms=args.ms, records=records, kernel=os.uname().release)
+                if name == "heavy":
+                    # Allow the old server's 64 full frames, including 13-byte headers.
+                    cfg["common"] = ["--outbound", str(64 * (size + 13))]
                 file = args.out / f"{name}-{rep:03d}-{label}.json.gz"
                 if file.exists():
                     with gzip.open(file, "rt") as f:

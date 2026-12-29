@@ -29,6 +29,10 @@ class Comparison(unittest.TestCase):
         result, = report({"fan": {"a": a, "b": b}}, "a")
         self.assertEqual(result["rate_delta_pct"], 100)
         self.assertEqual(result["rate_wins"], 2)
+        b[0][1]["common"] = ["--outbound", "1024"]
+        with self.assertRaisesRegex(ValueError, "common settings"):
+            compare(a, b)
+        del b[0][1]["common"]
         b[0][1]["client_sha"] = "different"
         with self.assertRaises(ValueError):
             compare(a, b)
