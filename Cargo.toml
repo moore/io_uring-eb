@@ -7,7 +7,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 io-uring = { version = "0.7", features = ["io_safety"] }
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "fs"] }
 crossbeam-channel = "0.5"
 socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"

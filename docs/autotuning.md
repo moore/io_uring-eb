@@ -79,7 +79,8 @@ Start with a target interval's worth of work at the estimated aggregate
 send rate, rounded up to a power of two and clipped to both the
 global bound and one dispatch turn that fits the response pool. This leaves no initial backlog
 behind the buffers before the first real observations. If the send measurement is
-unavailable use one read ring's worth. The first live observations can
+unavailable use the square root of the ring capacity, subject to the same
+bounds. The first live observations can
 correct this estimate. A local socket cannot predict a remote TCP path.
 
 For controlled comparisons build a separate executable. The
@@ -160,9 +161,13 @@ Reserve a receiver and a query worker. At least one writer runs even
 when that means sharing a core. Use at most eight, the width of the
 notification mask, and at most one per permitted connection.
 
-Estimate writer demand by dividing the measured local send and drain
-cost by the cost of an epoll readiness check and one 26-byte request
-read, rounding up. Take the smaller of that demand and the available
+Estimate writer demand by dividing the local send and drain cost by
+the slower of two stages and rounding up. The first stage checks epoll
+readiness and receives one 26-byte request. The second looks up a key,
+writes a response header and copies up to 8 KiB from an anonymous
+memory file with a positional read. This estimates warm lookup and
+copy cost without asking a kernel worker to service an isolated read.
+Skip it when all values are empty. Take the smaller of that demand and the available
 writer count. Missing topology or socket timing falls back to one
 writer. These probes do not measure external RTT or remote network
 bandwidth. A connection's writer never changes while the server runs.
@@ -198,9 +203,14 @@ CPU lists, workload, kernel, seed, client and server hashes and overrides.
   late responses and measured pacing. A missing response contributes a
   timeout and has no answer time. `timeout_pct` uses sent GETs as its
   denominator. `payload_s` counts useful bytes per second.
-- `cpu_us` divides sampled server CPU time by timely goodput.
+- `cpu_us` divides sampled application-thread CPU time by timely goodput.
   `cpu_us_per_completion` also includes late verified replies in the
   denominator. These estimates combine mid-phase CPU with phase rates.
+  Runs after the first send-group sweep also report `process_cores`
+  and `process_us_per_completion` from Linux process ticks. Those
+  coarser measurements include kernel helpers charged to the process.
+  The harness identifies the receiver, query worker and writers by
+  role so a kernel helper cannot take a writer's place in the CPU sample.
 - `convergence_ms` is the start of the first two consecutive 100 ms bins
   reaching 95% of the median rate over the measured phase's latter half.
   It starts at the first phase for a repeated load or at the up-step

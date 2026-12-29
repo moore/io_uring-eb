@@ -1,5 +1,6 @@
 //! Machine-local estimates used only at startup. The real client's
 //! round trip remains unknown to the server.
+mod query;
 mod submit;
 mod topology;
 use std::{
@@ -37,6 +38,7 @@ pub(super) struct Fixed {
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Calibration {
     pub probe_us: u64,
+    pub query_ns: Option<u64>,
     submission: Option<submit::Submission>,
     pub send_ns: Option<u64>,
     pub receive_ns: Option<u64>,
@@ -55,9 +57,15 @@ impl Calibration {
         let (send_ns, receive_ns) = socket_cost(frame_bytes, end)
             .map(|(send, receive)| (Some(send), Some(receive)))
             .unwrap_or_default();
+        let query_ns = if frame_bytes > crate::wire::HEADER {
+            query::measure(frame_bytes, end).ok()
+        } else {
+            None
+        };
         let submission = submit::Submission::measure(end).ok();
         Self {
             submission,
+            query_ns,
             probe_us: start.elapsed().as_micros() as u64,
             send_ns,
             receive_ns,
@@ -73,10 +81,11 @@ impl Calibration {
             return 1;
         };
         // Reserve a receiver and query worker. Select the smallest set
-        // that can match the estimated pace of one receiver, within the
+        // that can match the slower pipeline stage, within the
         // process's CPU allocation. Never reassign a live socket.
         let spare = cores.min(self.parallelism).saturating_sub(2).max(1);
-        let demand = send.div_ceil(receive).min(MAX_WRITERS as u64) as usize;
+        let pipeline_ns = self.query_ns.unwrap_or(0).max(receive);
+        let demand = send.div_ceil(pipeline_ns).min(MAX_WRITERS as u64) as usize;
         demand.min(spare).min(connections).max(1)
     }
 
@@ -273,6 +282,9 @@ impl Plan {
         if cfg.fixed.initial_limit.is_none() && calibration.send_ns.is_none() {
             fallbacks.push("TCP estimate unavailable, seed from ring capacity");
         }
+        if frame_bytes > crate::wire::HEADER && calibration.query_ns.is_none() {
+            fallbacks.push("lookup estimate unavailable, use the receive estimate");
+        }
         if cfg.fixed.write_batch.is_none() && calibration.submission.is_none() {
             fallbacks.push("ring costs unavailable, use square root of estimated sends");
         }
@@ -333,6 +345,9 @@ mod tests {
         probe.parallelism = 16;
         probe.allowed_cores = Some(16);
         assert_eq!(probe.writers(4096), 5);
+        probe.query_ns = Some(4500);
+        assert_eq!(probe.writers(4096), 2);
+        probe.query_ns = None;
         probe.receive_ns = Some(500);
         assert_eq!(probe.writers(4096), MAX_WRITERS);
         probe.send_ns = Some(300);
