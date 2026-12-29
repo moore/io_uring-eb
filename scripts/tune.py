@@ -43,7 +43,14 @@ CASES = {
     "smt": (1024, 8, 4, 4096, 20, 700, [700000]),
     "cold": (32, 5, 6, 65536, 2, 1400, [60000]),
     "disk": (128, 4, 4, 4096, 0, 1400, [250000]),
+    # Fresh validation workloads after examining the initial results.
+    "short": (48, 4, 4, 64, 0, 350, [900000]),
+    "medium": (24, 3, 4, 4096, 20, 700, [800000]),
+    "header": (16, 3, 3, 0, 0, 700, [1200000]),
+    "neighbors": (512, 8, 6, 4096, 0, 350, [500000]),
+    "shared": (256, 6, 4, 4096, 0, 1400, [1000000]),
 }
+SMT_CASES = {"smt", "neighbors", "shared"}
 
 # MiB of generated value data. The larger fixture changes only the
 # working set relative to "storage". Never evict an operator's snapshot.
@@ -187,6 +194,18 @@ def scheduling(start, end):
 def check(ok, why):
     if not ok:
         raise ValueError(why)
+
+
+def send_paths(stats):
+    """One operation per socket. Multiple frames can share either kind of send."""
+    calls, ring = stats["output_calls"], stats["ring_sends"]
+    groups = stats["ring_groups"]
+    check(0 <= ring <= calls and 0 <= stats["grouped_calls"] <= calls, "socket sends")
+    check(0 <= groups <= stats["ring_enters"] and
+          2 * groups <= ring <= groups * stats["max_send_batch"], "socket ring groups")
+    return dict(direct_sends=calls-ring, ring_sends=ring,
+                ring_send_pct=100 * ring / calls if calls else None,
+                ring_enters=stats["ring_enters"])
 
 
 def check_limits(plan, srv):
@@ -355,7 +374,10 @@ def validate(d):
     for p in phases:
         check(p["sent"] == p["hits"] + p["misses"] + p["timeouts"] and
               p["timeouts"] == p["late"] + p["unanswered"], "client totals")
-    for key in ("output_calls", "ring_sends", "ring_groups", "blocked_writes"):
+    for writer in srv["writers"]:
+        send_paths(writer)
+    for key in ("output_calls", "grouped_calls", "ring_sends", "ring_groups", "ring_enters",
+                "blocked_writes"):
         check(s[key] == sum(w[key] for w in srv["writers"]), key)
 
 
@@ -480,7 +502,8 @@ def summarize(d):
                 mean_us=a["estimated_total_us"] / max(1, a["retired"]),
                 reads=s["max_reads"], send_group=s["ring_sends"] / max(1, s["ring_groups"]),
                 replies_per_send=s["completed"] / max(1, s["output_calls"]),
-                grouped_calls=s["grouped_calls"], peak_frames=s.get("max_frames_per_write"),
+                **send_paths(s), grouped_calls=s["grouped_calls"],
+                peak_frames=s.get("max_frames_per_write"),
                 peak_events=s.get("max_ready_events"), peak_read_bytes=s.get("max_read_bytes"),
                 ready_groups=s.get("ready_groups"), socket_reads=s.get("socket_reads"),
                 gets_per_read=s["received"] / s["socket_reads"] if s.get("socket_reads") else None,
@@ -591,7 +614,7 @@ def main():
             case = list(CASES[name])
             if args.server_cores is not None:
                 case[1] = args.server_cores
-            cpus = placement(cores, case, rep, share=args.share_cpus, smt=name == "smt")
+            cpus = placement(cores, case, rep, share=args.share_cpus, smt=name in SMT_CASES)
             if args.warm and len(case[-1]) == 1:
                 case[-1] = case[-1] * 2
             size = case[3]

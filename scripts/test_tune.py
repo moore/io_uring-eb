@@ -1,12 +1,25 @@
 import tempfile
 import unittest
 from pathlib import Path
-from tune import (CASES, check_history, check_limits, check_overrides, check_samples, placement,
-                  reached, scheduling, service_threads, transitions)
+from tune import (CASES, SMT_CASES, check_history, check_limits, check_overrides, check_samples,
+                  placement, reached, scheduling, send_paths, service_threads, transitions)
 from tune_report import compare, medians, report
 
 
 class Comparison(unittest.TestCase):
+    def test_send_operations_and_reply_gathering_are_independent(self):
+        stats = dict(output_calls=10, ring_sends=6, ring_groups=2, ring_enters=3,
+                     max_send_batch=4, grouped_calls=9)
+        self.assertEqual(send_paths(stats), dict(direct_sends=4, ring_sends=6,
+                                                 ring_send_pct=60, ring_enters=3))
+        none = dict.fromkeys(stats, 0)
+        self.assertIsNone(send_paths(none)["ring_send_pct"])
+        self.assertEqual(send_paths(dict(none, output_calls=2))["direct_sends"], 2)
+        for change in [dict(ring_sends=3), dict(max_send_batch=2), dict(ring_enters=1),
+                       dict(ring_sends=11), dict(grouped_calls=11)]:
+            with self.assertRaises(ValueError):
+                send_paths(dict(stats, **change))
+
     def test_samples_keep_late_answers_and_timing_gaps_visible(self):
         row = dict(ms=100, start_ms=0, phase=0, load=100, hits=0, misses=0, late=1, sent=1,
                    unanswered=0, goodput=0, useful_bytes=0, answer_p99_us=2100,
@@ -127,6 +140,11 @@ class Comparison(unittest.TestCase):
 
     def test_shared_cores_and_small_machines(self):
         groups = [[x, x+1] for x in range(0, 20, 2)]
+        for tag in SMT_CASES:
+            case = CASES[tag]
+            server, client = placement(groups, case, 1, smt=True)
+            self.assertEqual(len(client), case[2])
+            self.assertTrue(all(cpu - 1 in server for cpu in client))
         for machine in (groups[:8], groups):
             server, client = placement(machine, CASES["smt"], 1, smt=True)
             self.assertEqual(server, [2, 4, 6, 8, 10, 12, 14, 0])
