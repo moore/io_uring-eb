@@ -6,6 +6,9 @@ separate generator CPUs, the automatic server delivered
 the original release. It won all eight blocks and used about one
 more core. Median accepted p99 fell from 1,094 to 70 µs. Two of
 those eight runs still exceeded 2 ms at p99.
+The [latency follow-up](../experiments/p99-0662300/README.md)
+shows how writer count, CPU placement and the choice of summary
+statistic affected that result.
 
 On a normal launch, with both processes free to use the machine,
 the server picked four writers. At 4,000 connections it reached
@@ -956,8 +959,9 @@ records executable hashes, complete arguments, allowed CPUs and
 100 ms client samples. The archive includes separate tables for
 per-trial metrics, medians, paired changes and comparisons with two
 controls. It also includes the [development experiments](tuning-trials.md)
-and the executable-to-commit map. Raw measurements and generated
-snapshots stay outside Git.
+and the executable-to-commit map. The full sweep and generated
+snapshots stay outside Git. The [latency follow-up archive](../experiments/p99-0662300/p99-check.zip)
+includes 64 of these runs and 128 additional measurements.
 
 For the admission sensitivity check use the same source for the
 production and experiment builds at `3fda897`. The extra flags are only available
