@@ -5,8 +5,13 @@ connections. One thread accepts connections and decides admission,
 one looks up keys and submits `io_uring` file reads, and the server
 selects a set of writers at startup. Each connection has one writer
 for its whole lifetime. Writers submit ready sockets together through
-`io_uring`. A lone socket gets a direct vectored write. Idle threads
-sleep in `epoll`.
+`io_uring`. A lone socket gets a direct vectored write.
+
+`epoll` tells the receiver when to accept or read and tells a writer
+when a blocked socket can make progress. The query worker can wait
+on its file ring and its wakeup descriptor together in `epoll`.
+Before sleeping, workers can briefly check for more work. No lock is
+held across those checks.
 
 One admission policy limits GETs across the entire pipeline. The
 receiver estimates mean server time when the last outstanding GET

@@ -171,11 +171,23 @@ A [local counter](src/server/idle.rs) compares checks spent with the
 estimated cost of the wakes they avoided. Each adjustment takes effect
 in the next gap, without timing individual GETs.
 
-An idle thread sleeps in `epoll_wait`. Each thread
-arms its own [eventfd](src/server/wake.rs) and rechecks its queues
-before sleeping. Producers signal once per batch when the consumer
-has armed the wakeup. File completions and socket readiness can also
-wake the appropriate thread. No periodic timer drives admission.
+The empty queue checks take no lock. A processor spin hint between
+checks leaves the thread runnable. Once it runs out of checks, it arms
+its [eventfd](src/server/wake.rs) and rechecks the queues to cover a
+racing arrival. Producers signal once per batch when the consumer has
+armed the wakeup. An idle thread sleeps in `epoll_wait`. No periodic
+timer drives admission.
+
+| Thread | Work it performs | What can wake it from `epoll_wait` |
+| --- | --- | --- |
+| Receiver | Nonblocking accept and read, admission, retirement | Listener, readable sockets, receipt notification |
+| Query worker | Index lookup and `io_uring` file reads | Read ring completion, new jobs, returned buffers or cancellation |
+| Writer | Direct vectored write or a group of `io_uring` socket sends | New replies or a previously blocked socket becoming writable |
+
+The query worker registers the file ring descriptor with its
+[reactor](src/net.rs). Writers reap a submitted send group directly
+from their send ring before returning to the idle path. Shutdown can
+wake all three roles through their event descriptors.
 
 | Resource | Default | Released when |
 | --- | ---: | --- |
