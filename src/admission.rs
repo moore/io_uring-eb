@@ -17,9 +17,6 @@ pub struct Options {
     /// Upper bound on admitted GETs across all connections.
     #[arg(long, default_value_t = 128)]
     pub max_outstanding: usize,
-    /// Starting GET limit (defaults to 32 or the ceiling, whichever is lower).
-    #[arg(long)]
-    pub initial_limit: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,9 +52,8 @@ pub struct Admission {
 }
 
 impl Admission {
-    pub fn new(options: &Options) -> Result<Self> {
+    pub fn new(options: &Options, initial: usize) -> Result<Self> {
         let ceiling = options.max_outstanding;
-        let initial = options.initial_limit.unwrap_or(32.min(ceiling));
         ensure!(
             (1..=4096).contains(&ceiling),
             "max-outstanding must be 1..4096"
@@ -90,6 +86,10 @@ impl Admission {
             last_mean_us: None,
             estimated_total_us: 0,
         })
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     pub fn outstanding(&self) -> usize {
@@ -181,12 +181,14 @@ mod tests {
     use super::*;
 
     fn policy() -> Admission {
-        Admission::new(&Options {
-            target_us: 700,
-            retire_every: 10_000,
-            max_outstanding: 128,
-            initial_limit: None,
-        })
+        Admission::new(
+            &Options {
+                target_us: 700,
+                retire_every: 10_000,
+                max_outstanding: 128,
+            },
+            32,
+        )
         .unwrap()
     }
 
@@ -291,24 +293,21 @@ mod tests {
     }
 
     #[test]
-    fn smaller_ceiling_clips_the_start_and_bounds_admissions() {
+    fn bounds_the_initial_limit_and_global_admissions() {
         let mut opts = Options {
             target_us: 700,
             retire_every: 10_000,
             max_outstanding: 2,
-            initial_limit: None,
         };
-        let mut a = Admission::new(&opts).unwrap();
+        let mut a = Admission::new(&opts, 2).unwrap();
         assert!(a.admit(true) && a.admit(true));
         assert!(!a.admit(true));
         assert_eq!(a.clock_reads, 1);
         a.retire();
         a.retire();
         assert!(a.limit <= 2);
-        opts.initial_limit = Some(3);
-        assert!(Admission::new(&opts).is_err());
+        assert!(Admission::new(&opts, 3).is_err());
         opts.max_outstanding = 0;
-        opts.initial_limit = None;
-        assert!(Admission::new(&opts).is_err());
+        assert!(Admission::new(&opts, 3).is_err());
     }
 }

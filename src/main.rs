@@ -36,7 +36,25 @@ enum Command {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::try_parse().unwrap_or_else(|mut error| {
+        use clap::error::{ContextKind, ContextValue, ErrorKind};
+        if error.kind() == ErrorKind::UnknownArgument
+            && std::env::args_os().nth(1).is_some_and(|s| s == "serve")
+            && let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg)
+            && matches!(arg.as_str(), "--initial-limit")
+        {
+            let tip = format!(
+                "remove {arg} from the command. The server now selects this setting automatically."
+            );
+            error.remove(ContextKind::SuggestedArg);
+            error.insert(
+                ContextKind::Suggested,
+                ContextValue::StyledStrs(vec![tip.into()]),
+            );
+        }
+        error.exit()
+    });
+    match cli.command {
         Command::Get(cfg) => client::get(cfg),
         Command::Bench(cfg) => client::bench(cfg),
         Command::Serve(cfg) => server::serve(cfg),

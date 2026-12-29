@@ -18,3 +18,7 @@ serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
+
+[features]
+# Only used by the paired measurement harness. Normal builds auto-tune.
+tuning-lab = []

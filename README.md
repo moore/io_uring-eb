@@ -91,11 +91,14 @@ after those connections drain.
 of descriptors, the server waits for a connection to close before
 accepting another. Check `ulimit -n` on both ends before a large test.
 
-The default server starts at 32 GETs, allows up to 128 globally and 16
+The server estimates its starting limit at startup, allows up to 128 globally and 16
 per connection, and targets 700 µs of **estimated mean time from admission
-to retirement**. Tune these with `--initial-limit`, `--max-outstanding`,
+to retirement**. Use `--max-outstanding`,
 `--per-connection` and `--target-us`. Refusals are counted in the server's
 final summary under `rejected_full` and `expired_on_arrival`.
+
+Remove `--initial-limit` from old commands. The [tuning study](docs/autotuning.md)
+describes the startup probe and the fixed settings available for tests.
 
 ### Socket writers
 

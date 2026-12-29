@@ -83,7 +83,8 @@ no new measurement. The hard capacity limits still apply.
 
 ## Adjusting the admission limit
 
-The starting limit is 32, clipped to the ceiling. The default ceiling
+A startup probe estimates the initial limit from the target, the writer
+count and the measured send cost. The default ceiling
 is 128 and the target is 700 µs. Pressure means a positive-budget
 arrival encountered the global limit during the interval and otherwise
 had room on its stream.

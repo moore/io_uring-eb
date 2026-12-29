@@ -3,6 +3,7 @@
 //! reports completion or cancellation to the receiver.
 mod receive;
 mod send;
+mod tuning;
 mod wake;
 mod worker;
 
@@ -57,6 +58,9 @@ pub struct Config {
     max_connections: usize,
     #[command(flatten)]
     admission: admission::Options,
+    #[cfg_attr(any(test, feature = "tuning-lab"), command(flatten))]
+    #[cfg_attr(not(any(test, feature = "tuning-lab")), arg(skip))]
+    fixed: tuning::Fixed,
     /// Maximum queued and active requests on each connection.
     #[arg(long, default_value_t = 16)]
     per_connection: usize,
@@ -153,6 +157,7 @@ impl Drop for StopOnExit<'_> {
 }
 
 struct Server {
+    calibration: tuning::Calibration,
     front: Front,
     worker: Worker,
     writers: Vec<Writer>,
@@ -174,7 +179,14 @@ pub fn serve(cfg: Config) -> Result<()> {
     let server = Server::new(cfg)?;
     println!(
         "{}",
-        serde_json::json!({"listen":server.front.listener.local_addr()?})
+        serde_json::json!({
+            "listen":server.front.listener.local_addr()?,
+            "tuning": {
+                "writers": server.writers.len(),
+                "initial_limit": server.front.admission.limit(),
+                "calibration": server.calibration,
+            }
+        })
     );
     io::stdout().flush()?;
     server.run()?;
@@ -183,7 +195,6 @@ pub fn serve(cfg: Config) -> Result<()> {
 
 impl Server {
     fn new(cfg: Config) -> Result<Self> {
-        let admission = Admission::new(&cfg.admission)?;
         ensure!(matches!(cfg.writers, 1 | 2), "writers must be 1 or 2");
         ensure!(
             (1..=BATCH).contains(&cfg.write_batch),
@@ -210,6 +221,16 @@ impl Server {
             "response buffers require --outbound of at least {} bytes",
             size as u64 * cfg.buffers as u64
         );
+        let calibration = tuning::Calibration::measure(size);
+        let initial = cfg.fixed.initial_limit.unwrap_or_else(|| {
+            calibration.initial(
+                cfg.admission.target_us,
+                cfg.writers,
+                cfg.depth,
+                cfg.admission.max_outstanding.min(cfg.buffers),
+            )
+        });
+        let admission = Admission::new(&cfg.admission, initial)?;
         let reads = Reads::new(data, cfg.depth, cfg.buffers, size)?;
         let gets = cfg.admission.max_outstanding;
         let (jobs, work) = bounded(gets);
@@ -245,6 +266,7 @@ impl Server {
             blocked_streams: AtomicUsize::new(0),
         };
         Ok(Self {
+            calibration,
             front,
             worker,
             writers,
@@ -304,6 +326,7 @@ impl Server {
         println!(
             "{}",
             serde_json::json!({
+                "calibration": self.calibration,
                 "kind": "final", "threads": 2 + self.writers.len(),
                 "writers": self.writers.iter().map(|w| &w.stats).collect::<Vec<_>>(),
                 "write_batch": self.front.cfg.write_batch,

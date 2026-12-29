@@ -64,3 +64,33 @@ satisfies latency and resource limits. Treat small differences within
 repeat noise as inconclusive. Check for a throughput plateau during
 overload, recovery, idle CPU cost and starvation. Keep the simpler
 decision when more elaborate adaptation has no reproducible benefit.
+
+## Automatic startup
+
+`serve` makes a disposable TCP connection on IPv4 loopback, measures
+small groups of sends and peer reads with the monotonic clock and closes
+both ends. It uses synthetic frames up to 8 KiB, touches no record data
+and consumes no service connection slots. A blocked exchange, probe
+error or exhausted 250 ms calibration budget discards the hint. The
+startup JSON reports the selected initial limit and the calibration
+cost. Probe time is separate from the serving clock counters.
+
+Start with a target interval's worth of work at the estimated aggregate
+send rate, rounded up to a power of two and clipped to both the
+global bound and one response pool. This leaves no initial backlog
+behind the buffers before the first real observations. If the send measurement is
+unavailable use one read ring's worth. The first live observations can
+correct this estimate. A local socket cannot predict a remote TCP path.
+
+For controlled comparisons build a separate executable. The
+`tuning-lab` feature enables exact overrides for retired server flags.
+Do not install this binary as the service.
+
+```sh
+cargo build --release --locked --features tuning-lab --target-dir target/lab
+python3 scripts/tune.py --client target/tuning/bin/reference \
+  --out target/tuning/start-example --cases bulk fan tight \
+  --variant auto=target/lab/release/uring-kv \
+  --variant fixed=target/lab/release/uring-kv,initial-limit=32
+python3 scripts/tune_report.py target/tuning/start-example fixed
+```
