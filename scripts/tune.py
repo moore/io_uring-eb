@@ -208,6 +208,14 @@ def send_paths(stats):
                 ring_enters=stats["ring_enters"])
 
 
+def stream_counts(sent):
+    """Measure what independent generators sent, including warmup and refusals."""
+    check(sent and min(sent) >= 0, "per-stream counts")
+    squares = sum(n * n for n in sent)
+    return dict(min_sent=min(sent), median_sent=statistics.median(sent),
+                sent_fairness=sum(sent)**2 / (len(sent)*squares) if squares else None)
+
+
 def check_limits(plan, srv):
     """Check each controller against the resources advertised at startup."""
     stats = srv["stats"]
@@ -510,6 +518,7 @@ def summarize(d):
                 peak_receipts=s.get("max_receipts_per_turn"),
                 peak_replies=s.get("max_queued_replies"), peak_ready=s.get("max_ready_streams"),
                 inactive_streams=d["client"]["sent_per_stream"].count(0),
+                **stream_counts(d["client"]["sent_per_stream"]),
                 clocks=a["clock_reads"], completed=s["completed"], disk_bytes=d.get("disk_bytes"),
                 sample_read_bytes=d.get("sample_read_bytes"),
                 rss_kib=d.get("rss_kib"), cpu_rx=cpu[0], cpu_query=cpu[1], cpu_tx=sum(cpu[2:]),

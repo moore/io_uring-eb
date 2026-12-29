@@ -2,11 +2,20 @@ import tempfile
 import unittest
 from pathlib import Path
 from tune import (CASES, SMT_CASES, check_history, check_limits, check_overrides, check_samples,
-                  placement, reached, scheduling, send_paths, service_threads, transitions)
+                  placement, reached, scheduling, send_paths, service_threads, stream_counts,
+                  transitions)
 from tune_report import compare, medians, report
 
 
 class Comparison(unittest.TestCase):
+    def test_generators_with_the_same_total_can_be_uneven(self):
+        self.assertIsNone(stream_counts([0, 0])["sent_fairness"])
+        self.assertEqual(stream_counts([10, 10, 10, 10])["sent_fairness"], 1)
+        self.assertEqual(stream_counts([0, 0, 20, 20]),
+                         dict(min_sent=0, median_sent=10, sent_fairness=0.5))
+        with self.assertRaisesRegex(ValueError, "per-stream"):
+            stream_counts([-1, 1])
+
     def test_send_operations_and_reply_gathering_are_independent(self):
         stats = dict(output_calls=10, ring_sends=6, ring_groups=2, ring_enters=3,
                      max_send_batch=4, grouped_calls=9)
