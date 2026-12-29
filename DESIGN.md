@@ -144,7 +144,9 @@ can both watch the same file descriptor.
    allowance. Finish a partially sent frame alone on the next try.
    It [submits ready sockets](src/server/send/batch.rs)
    together on its own send ring. The working width tracks demand
-   up to the calibrated cap. A singleton uses a direct vectored write. A cap of 1
+   up to the calibrated cap. Each output turn schedules at most that
+   many sockets before releasing receipts and checking for more
+   replies. A singleton uses a direct vectored write. A cap of 1
    disables the socket ring. There is no delay to fill a group.
    Each ring send is nonblocking. It uses `SEND` for one frame and
    `SENDMSG` for a vector. The writer matches completions by slot and
@@ -153,6 +155,12 @@ can both watch the same file descriptor.
    `WouldBlock` parks just that stream until `EPOLLOUT` or disconnect.
    The writer returns completed buffers to the worker and sends a
    receipt to the receiver for each complete or canceled frame.
+
+These are separate upper bounds. The receiver adjusts its accept
+and receipt budgets independently. The worker adjusts job dispatch,
+and each writer separately adjusts reply collection and output
+scheduling. A turn ends as soon as work runs out. A limit that shrinks
+leaves the remaining items queued for the next turn.
 
 All channels are bounded. The job channel, each writer's reply channel
 and the shared receipt channel each fit the global GET ceiling. Even if

@@ -81,6 +81,10 @@ class Comparison(unittest.TestCase):
         srv["receipt_turn"] = dict(limit=65, bound=64)
         with self.assertRaisesRegex(ValueError, "receipt_turn"):
             check_limits(plan, srv)
+        srv["receipt_turn"]["limit"] = 32
+        counts["max_receipts_per_turn"] = 65
+        with self.assertRaisesRegex(ValueError, "retirement turn"):
+            check_limits(plan, srv)
 
     def test_pin_only_service_threads_in_role_order(self):
         with tempfile.TemporaryDirectory() as tmp:

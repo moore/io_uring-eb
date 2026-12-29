@@ -201,6 +201,11 @@ fn one_policy_and_valid_limits() {
         &["--write-batch", "65"],
         &["--frames-per-write", "33"],
         &["--frames-per-write", "0"],
+        &["--accept-burst", "0"],
+        &["--receipt-burst", "513"],
+        &["--query-burst", "65"],
+        &["--collect-burst", "65"],
+        &["--output-burst", "65"],
         &["--event-burst", "65"],
         &["--event-burst", "0"],
         &["--read-bytes", "4097"],
@@ -749,7 +754,17 @@ fn writers_batch_ready_peers_and_skip_excess_gets() -> Result<()> {
         }
         s.dispatch()?;
         assert_eq!(s.front.stats.rejected_full, 18);
-        s.step_writer()?;
+        let peers = clients.len() / writers;
+        for round in 1..=peers.div_ceil(cap) {
+            s.step_writer()?;
+            // Release credits after each group, even when more peers
+            // are immediately runnable on the same writer.
+            let sent = (round * cap).min(peers);
+            assert_eq!(s.front.stats.completed as usize, 2 * sent * writers);
+            for w in &s.writers {
+                assert_eq!(w.active.len(), peers - sent);
+            }
+        }
         for (i, client) in clients.iter_mut().enumerate() {
             let mut header = [0; HEADER];
             client.read_exact(&mut header)?;
@@ -1262,5 +1277,66 @@ fn direct_and_ring_sends_leave_excess_replies_for_the_next_round() -> Result<()>
             drained(&s);
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn recycled_slots_deliver_only_the_new_streams_frames_after_churn() -> Result<()> {
+    let (_tmp, s) = server(
+        64,
+        &[
+            "--clients",
+            "256",
+            "--max-connections",
+            "4",
+            "--target-us",
+            "1000000",
+            "--event-burst",
+            "3",
+            "--read-bytes",
+            "7",
+            "--accept-burst",
+            "2",
+            "--receipt-burst",
+            "1",
+            "--query-burst",
+            "1",
+            "--collect-burst",
+            "1",
+            "--output-burst",
+            "1",
+        ],
+    )?;
+    let addr = s.front.listener.local_addr()?;
+    let worker = thread::spawn(move || s.run());
+    for round in 0..64 {
+        let mut group = Vec::new();
+        for i in 0..4 {
+            let mut peer = connect_addr(addr)?;
+            let id = 4 * round + i;
+            let key = id % 4;
+            let q = wire::query(id, 1, key);
+            peer.write_all(&q[..3])?;
+            peer.write_all(&q[3..])?;
+            // A disconnect can race a read, reply, or retirement.
+            if i != round % 4 {
+                group.push((peer, id, key));
+            }
+        }
+        for (mut peer, id, key) in group.into_iter().rev() {
+            let mut bytes = [0; HEADER + 64];
+            peer.read_exact(&mut bytes)?;
+            assert_eq!(bytes[..HEADER], wire::header(id, Status::Hit, 64));
+            let mut value = [0; 64];
+            fixture::pattern(key, &mut value);
+            assert_eq!(bytes[HEADER..], value);
+        }
+    }
+    let stats = worker.join().unwrap()?;
+    assert!(stats.rx.max_connections <= 4);
+    assert!(stats.rx.completed >= 192);
+    assert_eq!(stats.rx.rejected_full, 0);
+    assert_eq!(stats.rx.received, stats.rx.completed + stats.rx.canceled);
     Ok(())
 }

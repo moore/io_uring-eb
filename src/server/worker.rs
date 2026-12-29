@@ -12,7 +12,7 @@ use crossbeam_channel::{Receiver, Sender};
 use serde::Serialize;
 
 use super::width::Width;
-use super::{BATCH, Frame, Job, Peer, Reply, Shared, deliver};
+use super::{Frame, Job, Peer, Reply, Shared, deliver};
 use crate::{
     fixture::Record,
     net::Reactor,
@@ -37,6 +37,7 @@ pub(super) struct Worker {
     pub idle: super::idle::Idle,
     pub reads: Reads<Arc<Peer>>,
     pub depth: Width,
+    pub turn_size: Width,
     pub index: HashMap<u64, Record>,
     pub jobs: Receiver<Job>,
     pub held: VecDeque<Job>,
@@ -51,19 +52,20 @@ impl Worker {
     pub(super) fn new(
         index: HashMap<u64, Record>,
         reads: Reads<Arc<Peer>>,
-        depth: Width,
         jobs: Receiver<Job>,
         replies: Vec<Sender<Reply>>,
         free: Receiver<Vec<u8>>,
-        idle: super::idle::Idle,
+        cfg: &super::Config,
+        plan: &super::tuning::Plan,
     ) -> Result<Self> {
         let reactor = Reactor::new()?;
         reactor.add(reads.fd(), 0)?;
         Ok(Self {
             reactor,
-            idle,
+            idle: super::idle::Idle::new(plan.query_spins, cfg.fixed.query_spins.is_some()),
             reads,
-            depth,
+            depth: Width::new(plan.depth, plan.ring_depth, cfg.fixed.depth.is_some()),
+            turn_size: plan.query_burst,
             index,
             jobs,
             held: VecDeque::new(),
@@ -133,7 +135,10 @@ impl Worker {
         self.stats.max_queued = self.stats.max_queued.max(waiting);
         let mut active = self.notify != 0;
         let before = self.stats.file_reads;
-        for _ in 0..waiting.min(BATCH) {
+        if waiting != 0 && (self.held.is_empty() || self.reads.can_start(self.depth.limit)) {
+            self.turn_size.observe(waiting);
+        }
+        for _ in 0..waiting.min(self.turn_size.limit) {
             // Preserve GET order when buffers run out, but keep consuming
             // closed peers' jobs so disconnects can return their credits.
             let room = self.reads.can_start(self.depth.limit);

@@ -305,13 +305,42 @@ exercise fragmentation. For a larger client write, give the runner
 `--max-live 64 --batch-size 64`. Both options apply to all variants.
 Each stream still batches only its own GETs.
 
+## Work between waits
+
+Five decisions have independent local histories. Receipts release
+credits, acceptance creates streams, job dispatch begins lookups,
+reply collection groups frames by stream and output rounds give each
+ready stream a send. The last two histories are private to each
+writer. File read depth, sockets per ring submission and frames per
+socket can independently restrict work during those turns.
+
+Start with at most 64 accepts, jobs or replies per turn. For output
+use at most one calibrated group's worth of sockets per turn. This
+lets a writer collect several replies per socket and release receipts
+before doing another group. One receipt queue serves every writer and
+has a turn bound of 512. On a productive turn, a full set
+of accepts or receipts signals that more might be waiting. Other
+stages can see queue lengths directly. Grow by at most a factor of two
+when demand exceeds the limit. After a full bound's worth of productive
+turns, reduce toward the recent peak by at most half. Empty checks have
+no influence. Level-triggered readiness and queue checks before sleep
+ensure work left by a short turn gets another chance.
+
+The final report gives `accept_turn`, `receipt_turn`, `query_turn`,
+`collect_turns` and `output_turns`, each with the last limit, bound
+and change counts. The peaks `max_receipts_per_turn`,
+`max_queued_replies` and `max_ready_streams` distinguish processing
+from waiting.
+
 ## Reading a trial record
 
 Run `python3 scripts/tune_report.py DIRECTORY REFERENCE --trials-csv metrics.csv --medians-csv medians.csv`
 to recheck the original observations. The median table retains the
 number of trials that reached a convergence or recovery threshold. Keep
 `machine.json` with the compressed records. It records the CPU model,
-allowed core groups, page size and kernel. The runner rejects a changed
+allowed core groups, page size and kernel. New runs include the clock
+source and frequency driver and governor of the first allowed CPU
+when visible. The runner rejects a changed
 machine description on resume. All raw records include the selected
 CPU lists, workload, kernel, seed, client and server hashes and overrides.
 

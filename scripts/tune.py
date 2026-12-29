@@ -64,10 +64,20 @@ def topology():
 
 
 def machine(cores):
+    def setting(path):
+        try:
+            return Path("/sys/devices/system", path).read_text().strip()
+        except OSError:
+            return None
+
     fields = Path("/proc/cpuinfo").read_text().splitlines()
     model = next((s.split(":", 1)[1].strip() for s in fields if s.startswith("model name")), None)
+    first = f"cpu/cpu{cores[0][0]}/cpufreq"
+    timing = dict(clocksource=setting("clocksource/clocksource0/current_clocksource"),
+                  governor=setting(f"{first}/scaling_governor"),
+                  driver=setting(f"{first}/scaling_driver"))
     return dict(kernel=os.uname().release, arch=os.uname().machine, processor=model,
-                cpu_groups=cores, page_bytes=os.sysconf("SC_PAGE_SIZE"))
+                cpu_groups=cores, page_bytes=os.sysconf("SC_PAGE_SIZE"), timing=timing)
 
 
 def placement(cores, case, rep, *, share=False, smt=False):
@@ -201,6 +211,10 @@ def check_limits(plan, srv):
     for key in ("query_turn", "event_turn", "read_bytes", "receipt_turn", "accept_turn"):
         if key in srv:
             check(1 <= srv[key]["limit"] <= srv[key]["bound"], key)
+    if "receipt_turn" in srv:
+        check(stats["max_receipts_per_turn"] <= srv["receipt_turn"]["bound"], "retirement turn")
+        check(stats["max_ready_streams"] <= stats["max_connections"], "ready streams")
+        check(stats["max_queued_replies"] <= plan["channel_capacity"], "reply channel")
     for key in ("send_widths", "collect_turns", "output_turns"):
         if key in srv:
             check(len(srv[key]) == len(writers), key)
@@ -325,6 +339,10 @@ def validate(d):
         check(plan["preallocate"] <= s["allocated_buffers"], "lost payload buffers")
         check(s["max_outstanding"] <= a["ceiling"] == plan["channel_capacity"],
               "GET capacity")
+    if "socket_reads" in s:
+        # All benchmark queries carry one eight-byte key.
+        check(s["socket_reads"] <= 26 * s["received"] <= s["socket_reads"] * s["max_read_bytes"],
+              "receive byte accounting")
     if "read_depth" in srv:
         depth = srv["read_depth"]
         plan = d["hello"]["tuning"]
@@ -546,7 +564,10 @@ def main():
     host = args.out / "machine.json"
     info = machine(cores)
     if host.exists():
-        check(json.loads(host.read_text()) == info, "changed machine or CPU set")
+        previous = json.loads(host.read_text())
+        if "timing" not in previous:
+            del info["timing"]  # Resume directories created before timing metadata.
+        check(previous == info, "changed machine or CPU set")
     else:
         host.write_text(json.dumps(info, indent=2) + "\n")
     servers = variants(args.variant)

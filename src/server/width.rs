@@ -4,7 +4,7 @@
 //! to fill a batch.
 use serde::Serialize;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub(super) struct Width {
     pub limit: usize,
     pub bound: usize,
@@ -19,6 +19,21 @@ pub(super) struct Width {
 }
 
 impl Width {
+    pub fn turn(exact: Option<usize>, bound: usize) -> anyhow::Result<Self> {
+        let initial = exact.unwrap_or(bound);
+        anyhow::ensure!(
+            (1..=bound).contains(&initial),
+            "turn size must be 1..{bound}"
+        );
+        Ok(Self::new(initial, bound, exact.is_some()))
+    }
+
+    pub fn completed(&mut self, count: usize) {
+        // An exhausted turn may have left more work waiting. Otherwise
+        // use the actual observed demand, ignoring empty polls.
+        self.observe(count + usize::from(count == self.limit));
+    }
+
     pub fn new(initial: usize, bound: usize, fixed: bool) -> Self {
         assert!((1..=bound).contains(&initial));
         Self {
@@ -94,6 +109,30 @@ mod tests {
                 assert_eq!(width.limit, initial);
             }
         }
+    }
+
+    #[test]
+    fn turn_sizes_change_independently_and_leave_fixed_controls_alone() -> anyhow::Result<()> {
+        assert!(Width::turn(Some(0), 64).is_err());
+        assert!(Width::turn(Some(65), 64).is_err());
+        let mut accept = Width::turn(None, 64)?;
+        let mut receipts = Width::turn(None, 512)?;
+        let mut exact = Width::turn(Some(3), 64)?;
+        for _ in 0..128 {
+            accept.completed(1);
+            receipts.completed(512);
+            exact.completed(3);
+        }
+        assert_eq!(accept.limit, 16);
+        assert_eq!(receipts.limit, 512);
+        assert_eq!(exact.limit, 3);
+        accept.completed(16);
+        assert_eq!(accept.limit, 32);
+        for _ in 0..500 {
+            accept.completed(0);
+        }
+        assert_eq!(accept.limit, 32);
+        Ok(())
     }
 
     #[test]

@@ -58,7 +58,7 @@ pub struct Config {
     admission: admission::Options,
     #[cfg_attr(any(test, feature = "tuning-lab"), command(flatten))]
     #[cfg_attr(not(any(test, feature = "tuning-lab")), arg(skip))]
-    fixed: tuning::Fixed,
+    fixed: Box<tuning::Fixed>,
     /// Memory budget in bytes for the pooled full response frames.
     #[arg(long, default_value_t = 67_108_864)]
     outbound: usize,
@@ -199,9 +199,7 @@ impl Server {
             )?);
         }
 
-        let depth = width::Width::new(plan.depth, plan.ring_depth, cfg.fixed.depth.is_some());
-        let idle = idle::Idle::new(plan.query_spins, cfg.fixed.query_spins.is_some());
-        let worker = Worker::new(index, reads, depth, work, replies, free, idle)?;
+        let worker = Worker::new(index, reads, work, replies, free, &cfg, &plan)?;
         let front = Front::new(cfg, plan, admission, jobs, done)?;
         let shared = Shared {
             useful: AtomicUsize::new(front.admission.limit()),
@@ -285,6 +283,11 @@ impl Server {
                 "read_depth": self.worker.depth,
                 "receiver_idle": self.front.idle,
                 "event_turn": self.front.event_turn,
+                "accept_turn": self.front.accept_turn,
+                "receipt_turn": self.front.receipt_turn,
+                "query_turn": self.worker.turn_size,
+                "collect_turns": self.writers.iter().map(|w| &w.collect_turn).collect::<Vec<_>>(),
+                "output_turns": self.writers.iter().map(|w| &w.output_turn).collect::<Vec<_>>(),
                 "read_bytes": self.front.read_bytes,
                 "query_idle": self.worker.idle,
                 "writer_idle": self.writers.iter().map(|w| &w.idle).collect::<Vec<_>>(),

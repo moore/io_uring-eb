@@ -22,7 +22,6 @@ use crate::{
 };
 
 const LISTENER: usize = usize::MAX;
-const ACCEPT_BURST: usize = 64;
 
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Stats {
@@ -31,6 +30,7 @@ pub(super) struct Stats {
     pub ready_groups: u64,
     pub max_read_bytes: usize,
     pub max_ready_events: usize,
+    pub max_receipts_per_turn: usize,
     pub admitted: u64,
     pub expired_on_arrival: u64,
     pub rejected_full: u64,
@@ -57,6 +57,8 @@ pub(super) struct Connection {
 pub(super) struct Front {
     pub cfg: Config,
     pub plan: super::tuning::Plan,
+    pub accept_turn: super::width::Width,
+    pub receipt_turn: super::width::Width,
     pub event_turn: super::width::Width,
     pub read_bytes: super::width::Width,
     scratch: Box<[u8; READ_CAPACITY]>,
@@ -96,6 +98,8 @@ impl Front {
                 .clamp(1, plan.per_connection)
         };
         Ok(Self {
+            accept_turn: plan.accept_burst,
+            receipt_turn: plan.receipt_burst,
             event_turn: super::width::Width::new(
                 plan.event_burst,
                 plan.event_burst,
@@ -132,7 +136,8 @@ impl Front {
     }
 
     pub(super) fn accept(&mut self) -> Result<()> {
-        for _ in 0..ACCEPT_BURST {
+        let before = self.accepted;
+        for _ in 0..self.accept_turn.limit {
             if !self.accepting() {
                 break;
             }
@@ -176,6 +181,7 @@ impl Front {
             self.accepted += 1;
             self.stats.max_connections = self.stats.max_connections.max(self.conns.len());
         }
+        self.accept_turn.completed(self.accepted - before);
         Ok(())
     }
 
@@ -202,7 +208,8 @@ impl Front {
 
     pub(super) fn retire(&mut self, shared: &Shared) -> Result<()> {
         let previous = self.admission.limit();
-        for _ in 0..BATCH * 4 {
+        let before = self.admission.outstanding();
+        for _ in 0..self.receipt_turn.limit {
             let Ok(Receipt { conn, sent }) = self.receipts.try_recv() else {
                 break;
             };
@@ -233,6 +240,9 @@ impl Front {
                 .useful
                 .store(self.admission.limit(), std::sync::atomic::Ordering::Relaxed);
         }
+        let retired = before - self.admission.outstanding();
+        self.receipt_turn.completed(retired);
+        self.stats.max_receipts_per_turn = self.stats.max_receipts_per_turn.max(retired);
         Ok(())
     }
 

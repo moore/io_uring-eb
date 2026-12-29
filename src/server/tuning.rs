@@ -42,6 +42,17 @@ pub(super) struct Fixed {
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub read_bytes: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub accept_burst: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub receipt_burst: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub query_burst: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub collect_burst: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub output_burst: Option<usize>,
+
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub query_spins: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub writer_spins: Option<usize>,
@@ -201,6 +212,12 @@ pub(super) struct Plan {
     pub receive_polls: usize,
     pub event_burst: usize,
     pub read_bytes: usize,
+    pub accept_burst: super::width::Width,
+    pub receipt_burst: super::width::Width,
+    pub query_burst: super::width::Width,
+    pub collect_burst: super::width::Width,
+    pub output_burst: super::width::Width,
+
     pub query_spins: usize,
     pub writer_spins: usize,
     pub fixed_writer_spin: bool,
@@ -371,7 +388,23 @@ impl Plan {
                 .unwrap_or(cfg.outbound)
                 .min(cfg.outbound),
         )?;
+        use super::width::Width;
         Ok(Self {
+            accept_burst: Width::turn(cfg.fixed.accept_burst, BATCH)?,
+            receipt_burst: Width::turn(cfg.fixed.receipt_burst, BATCH * MAX_WRITERS)?,
+            query_burst: Width::turn(cfg.fixed.query_burst, BATCH)?,
+            collect_burst: Width::turn(cfg.fixed.collect_burst, BATCH)?,
+            // Give newly arrived replies a chance to join a socket's
+            // queue and release receipts after one economical group.
+            // The experiment can still test several groups per turn.
+            output_burst: Width::turn(
+                cfg.fixed.output_burst,
+                if cfg.fixed.output_burst.is_some() {
+                    BATCH
+                } else {
+                    write_batch
+                },
+            )?,
             gather,
             fallbacks,
             calibration,

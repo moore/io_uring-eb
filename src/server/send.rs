@@ -108,6 +108,8 @@ pub(super) struct Stats {
     pub ring_groups: u64,
     pub max_send_batch: usize,
     pub max_frames_per_write: usize,
+    pub max_queued_replies: usize,
+    pub max_ready_streams: usize,
     pub blocked_writes: u64,
     pub max_blocked_streams: usize,
     pub max_blocked_buffers: usize,
@@ -116,6 +118,8 @@ pub(super) struct Stats {
 impl Stats {
     pub(super) fn merge(&mut self, other: &Self) {
         self.output_calls += other.output_calls;
+        self.max_queued_replies = self.max_queued_replies.max(other.max_queued_replies);
+        self.max_ready_streams = self.max_ready_streams.max(other.max_ready_streams);
         self.grouped_calls += other.grouped_calls;
         self.ring_sends += other.ring_sends;
         self.ring_enters += other.ring_enters;
@@ -139,6 +143,8 @@ pub(super) struct Writer {
     buffers: usize,
     gather: Gather,
     pub sockets: super::width::Width,
+    pub collect_turn: super::width::Width,
+    pub output_turn: super::width::Width,
     ring: Option<IoUring>,
     ready: Receiver<Reply>,
     receipts: Sender<Receipt>,
@@ -164,6 +170,8 @@ impl Writer {
             blocked_buffers: 0,
             blocked_streams: 0,
             buffers: plan.buffers,
+            collect_turn: plan.collect_burst,
+            output_turn: plan.output_burst,
             gather: plan.gather,
             sockets: super::width::Width::new(plan.write_batch, plan.write_batch, plan.fixed_batch),
             ring: (plan.write_batch > 1)
@@ -220,7 +228,10 @@ impl Writer {
     }
 
     pub(super) fn collect(&mut self, shared: &Shared) -> Result<bool> {
-        let count = self.ready.len().min(BATCH);
+        let waiting = self.ready.len();
+        self.stats.max_queued_replies = self.stats.max_queued_replies.max(waiting);
+        self.collect_turn.observe(waiting);
+        let count = waiting.min(self.collect_turn.limit);
         for _ in 0..count {
             let Ok(reply) = self.ready.try_recv() else {
                 break;
@@ -335,7 +346,9 @@ impl Writer {
 
     fn write_replies(&mut self, shared: &Shared, batch: &mut Batch) -> Result<()> {
         // Snapshot the round so a partial write cannot starve other peers.
-        let mut left = self.active.len().min(BATCH);
+        self.stats.max_ready_streams = self.stats.max_ready_streams.max(self.active.len());
+        self.output_turn.observe(self.active.len());
+        let mut left = self.active.len().min(self.output_turn.limit);
         let gather = self.gather.share(self.active.len());
         self.sockets.observe(left);
         let mut ids = [0; BATCH];
