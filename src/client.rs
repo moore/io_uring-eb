@@ -180,8 +180,6 @@ struct Peer {
     window: Window,
     latency: Latency,
     outstanding: u64,
-    // Unlike the deadline window, this slot is only freed by an actual reply.
-    owed: u64,
     output: Output,
     writable: bool,
 }
@@ -202,7 +200,6 @@ impl Peer {
             ),
             latency: Latency::default(),
             outstanding: 0,
-            owed: 0,
             output: Output::default(),
             writable: true,
         })
@@ -230,7 +227,6 @@ enum Outcome {
     Late(Status),
     Hit,
     Miss,
-    Rejected,
 }
 
 struct Attempt {
@@ -257,12 +253,9 @@ struct Counts {
     wire_answers: Vec<u64>,
     hits: u64,
     misses: u64,
-    rejected: u64,
     unanswered: u64,
-    late_naks: u64,
     latency: Vec<u64>,
     late_answers: Vec<u64>,
-    nak_latency: Vec<u64>,
 }
 
 fn quantile(sorted: &[u64], thousandths: usize) -> Option<f64> {
@@ -274,23 +267,12 @@ impl Counts {
     fn record(&mut self, a: &Attempt) {
         self.paced_gets += u64::from(a.paced_ns != 0);
         self.paced_ns += a.paced_ns;
-        if matches!(
-            a.outcome,
-            Outcome::Hit | Outcome::Miss | Outcome::Late(Status::Hit | Status::Miss)
-        ) {
+        if matches!(a.outcome, Outcome::Hit | Outcome::Miss | Outcome::Late(_)) {
             self.wire_answers.push(a.latency - a.paced_ns);
         }
         match a.outcome {
             Outcome::Timeout => self.unanswered += 1,
-            Outcome::Late(Status::Rejected) => {
-                self.nak_latency.push(a.latency);
-                self.late_naks += 1;
-            }
             Outcome::Late(_) => self.late_answers.push(a.latency),
-            Outcome::Rejected => {
-                self.nak_latency.push(a.latency);
-                self.rejected += 1;
-            }
             Outcome::Hit | Outcome::Miss => {
                 self.latency.push(a.latency);
                 if a.outcome == Outcome::Hit {
@@ -311,11 +293,10 @@ impl Counts {
         };
         self.latency.sort_unstable();
         self.wire_answers.sort_unstable();
-        self.nak_latency.sort_unstable();
         let good = self.hits + self.misses;
-        let late = self.late_answers.len() as u64 + self.late_naks;
+        let late = self.late_answers.len() as u64;
         let timeouts = late + self.unanswered;
-        let sent = good + self.rejected + timeouts;
+        let sent = good + timeouts;
         let load = cfg.rates[phase];
         let offset = start_ms - phase as u64 * cfg.phase_ms;
         let target = |ms: u64| (ms * load).div_ceil(1000);
@@ -326,18 +307,16 @@ impl Counts {
             "paced_gets": self.paced_gets, "pacing_ns": self.paced_ns,
             "wire_answer_p99_us": quantile(&self.wire_answers,990),
             "sent": sent, "send_rate": sent as f64 * 1000.0 / duration_ms as f64,
-            "hits": self.hits, "misses": self.misses, "rejected": self.rejected,
-            "timeouts": timeouts, "late": late, "late_naks": self.late_naks,
+            "hits": self.hits, "misses": self.misses,
+            "timeouts": timeouts, "late": late,
             "unanswered": self.unanswered,
             "goodput": good as f64 * 1000.0 / duration_ms as f64,
             "useful_bytes": self.hits * cfg.bytes as u64,
             "p50_us": quantile(&self.latency,500), "p99_us": quantile(&self.latency,990),
             "p999_us": quantile(&self.latency,999),
-            "nak_p50_us": quantile(&self.nak_latency,500),
-            "nak_p99_us": quantile(&self.nak_latency,990),
         });
         // The deadline censors timely percentiles. Include every verified
-        // answer, even a late one, in a second p99. NAKs are never answers.
+        // answer, even a late one, in a second p99.
         if !self.late_answers.is_empty() {
             self.latency.extend(self.late_answers);
             self.latency.sort_unstable();
@@ -367,10 +346,9 @@ struct Generator<'a> {
     window_wait_ns: Vec<u64>,
     partial: usize,
     schedule: Schedule,
-    naks: u64,
     pending: usize,
     unanswered: usize,
-    peak_unanswered: usize,
+    peak_pending: usize,
     peak_live_per_stream: u64,
     verified_hits: u64,
     verified_misses: u64,
@@ -393,10 +371,9 @@ impl<'a> Generator<'a> {
             window_wait_ns: Vec::with_capacity(cfg.rates.len()),
             partial: 0,
             schedule: Schedule::new(cfg, 0, shard),
-            naks: 0,
             pending: 0,
             unanswered: 0,
-            peak_unanswered: 0,
+            peak_pending: 0,
             peak_live_per_stream: 0,
             verified_hits: 0,
             verified_misses: 0,
@@ -501,11 +478,10 @@ impl<'a> Generator<'a> {
                 outcome: Outcome::Pending,
             }));
             self.unanswered += started;
-            self.peak_unanswered = self.peak_unanswered.max(self.unanswered);
             p.outstanding += started as u64;
             self.peak_live_per_stream = self.peak_live_per_stream.max(p.outstanding);
-            p.owed += started as u64;
             self.pending += started;
+            self.peak_pending = self.peak_pending.max(self.pending);
             return Ok(());
         }
         Ok(())
@@ -580,10 +556,8 @@ impl<'a> Generator<'a> {
                 .with_context(|| format!("incorrect reply for request {id}"))?;
             self.verified_hits += u64::from(reply.status == Status::Hit);
             self.verified_misses += u64::from(reply.status == Status::Miss);
-            self.naks += u64::from(reply.status == Status::Rejected);
             let released = a.finish(now, self.deadline, reply.status)?;
-            let low_rtt = reply.status != Status::Rejected
-                && peer.latency.answer(now, now - a.start, self.deadline);
+            let low_rtt = peer.latency.answer(now, now - a.start, self.deadline);
             if released {
                 peer.outstanding -= 1;
                 self.pending -= 1;
@@ -591,12 +565,13 @@ impl<'a> Generator<'a> {
                     .observe(id, a, self.schedule.period, self.deadline, low_rtt);
                 self.schedule.wake(conn);
             }
-            peer.owed -= 1;
             self.unanswered -= 1;
         }
         peer.input.drain(..pos);
         self.limit.release(before - self.pending);
-        Ok(peer.owed > 0)
+        // Expired IDs may never get an answer. Level-triggered epoll still
+        // reports any late bytes, even on a stream with no live requests.
+        Ok(peer.outstanding > 0)
     }
 
     fn run(&mut self, ready: &Barrier, epoch: &OnceLock<Instant>) -> Result<()> {
@@ -636,7 +611,7 @@ impl<'a> Generator<'a> {
                 }
             }
             // Use a dedicated generator CPU. While blocked we continue
-            // to consume replies, including NAKs that change the next window.
+            // to consume replies and release slots for completed requests.
             let timeout = rustix::event::Timespec {
                 tv_sec: 0,
                 tv_nsec: if drain_start.is_some() { MS as _ } else { 0 },
@@ -648,7 +623,7 @@ impl<'a> Generator<'a> {
                 if flags.contains(Interest::OUT) {
                     self.finish_write(conn)?;
                 }
-                // Process all available feedback before generating more.
+                // Drain live replies before generating more GETs.
                 if flags.intersects(Interest::IN | Interest::ERR | Interest::HUP) {
                     while self.receive(conn, &mut scratch)? {}
                 }
@@ -709,7 +684,6 @@ impl Attempt {
             match status {
                 Status::Hit => Outcome::Hit,
                 Status::Miss => Outcome::Miss,
-                Status::Rejected => Outcome::Rejected,
             }
         };
         Ok(was_live)
@@ -718,7 +692,6 @@ impl Attempt {
 
 fn verify(cfg: &Bench, key: u64, reply: &Reply<'_>, expected: &mut [u8]) -> Result<()> {
     match reply.status {
-        Status::Rejected => (),
         Status::Miss => ensure!(key >= cfg.records, "false miss"),
         Status::Hit => {
             ensure!(key < cfg.records, "false hit");
@@ -815,7 +788,7 @@ pub fn bench(mut cfg: Bench) -> Result<()> {
         "kind": "client", "cpu_us": crate::net::cpu_us(),
         "elapsed_us": generators[0].now() / 1000,
         "sent_per_generator": generators.iter().map(|c| c.attempts.len()).collect::<Vec<_>>(),
-        "sum_worker_peaks": generators.iter().map(|c| c.peak_unanswered).sum::<usize>(),
+        "sum_worker_peaks": generators.iter().map(|c| c.peak_pending).sum::<usize>(),
         "peak_live_total": limit.peak_after_drain(),
         "virtual_clients": cfg.connections, "max_live_total": cfg.max_live_total,
         "target_gets_per_write": (0..cfg.rates.len()).map(|i| Pacer::width(&cfg, i)).collect::<Vec<_>>(),
@@ -832,14 +805,11 @@ pub fn bench(mut cfg: Bench) -> Result<()> {
         "partial_writes": outputs.iter().map(|o| o.partial).sum::<usize>(),
         "blocked_writes": outputs.iter().map(|o| o.blocked).sum::<usize>(),
         "peak_live_per_stream": generators.iter().map(|c| c.peak_live_per_stream).max(),
-        "naks": generators.iter().map(|c| c.naks).sum::<u64>(),
-        "nak_delays": windows.iter().map(|w| w.nak_delays).sum::<u64>(),
         "timeout_delays": windows.iter().map(|w| w.timeout_delays).sum::<u64>(),
         "probe_recoveries": windows.iter().map(|w| w.probe_recoveries).sum::<u64>(),
         "rtt_recoveries": windows.iter().map(|w| w.rtt_recoveries).sum::<u64>(),
-        "nak_cuts": windows.iter().map(|w| w.nak_cuts).sum::<u64>(),
         "timeout_cuts": windows.iter().map(|w| w.timeout_cuts).sum::<u64>(),
-        "window_cuts": windows.iter().map(|w| w.nak_cuts + w.timeout_cuts).sum::<u64>(),
+        "window_cuts": windows.iter().map(|w| w.timeout_cuts).sum::<u64>(),
         "window_increases": windows.iter().map(|w| w.increases).sum::<u64>(),
         "final_min_window": windows.iter().map(|w| w.limit).min(),
         "verified_hits": generators.iter().map(|c| c.verified_hits).sum::<u64>(),

@@ -102,70 +102,37 @@ fn floor_pacing_slows_a_sender_even_when_the_nominal_period_has_elapsed() {
         ordinal: 0,
         start: MS,
         paced_ns: 300_000,
-        latency: 800_000,
-        outcome: Outcome::Rejected,
+        latency: 0,
+        outcome: Outcome::Timeout,
     };
     w.sent(1);
     w.observe(1, &a, 10_000, 2 * MS, false);
-    assert!(w.earliest > MS + 500_000);
-    assert_eq!(w.nak_delays, 1);
+    assert!(w.earliest > MS + 2 * MS);
+    assert_eq!(w.timeout_delays, 1);
 }
 
 #[test]
 fn only_new_feedback_can_change_the_clients_window() {
     let mut w = Window::new(16, 16, 11);
-    w.sent(70);
-    for id in 1..=64 {
-        w.feedback(
-            id,
-            if id <= 4 {
-                Outcome::Rejected
-            } else {
-                Outcome::Hit
-            },
-            0,
-            MS,
-            2 * MS,
-        );
-    }
-    assert_eq!((w.limit, w.nak_cuts), (12, 1));
-
-    // Replies to the old window can arrive out of order or time out.
-    w.sent(82);
-    for id in (65..=70).rev() {
+    w.sent(16);
+    for id in (1..=16).rev() {
         w.feedback(id, Outcome::Timeout, 0, MS, 2 * MS);
     }
-    assert_eq!((w.limit, w.timeout_cuts), (12, 0));
-    for id in 71..=82 {
-        w.feedback(id, Outcome::Timeout, 0, MS, 2 * MS);
-    }
-    assert_eq!((w.limit, w.timeout_cuts), (6, 1));
-    w.sent(83);
-    w.feedback(83, Outcome::Late(Status::Rejected), 0, MS, 2 * MS);
-    assert_eq!((w.limit, w.timeout_cuts, w.nak_cuts), (3, 2, 1));
+    assert_eq!((w.limit, w.timeout_cuts), (12, 1));
+    w.sent(17);
+    w.feedback(17, Outcome::Late(Status::Hit), 0, MS, 2 * MS);
+    assert_eq!((w.limit, w.timeout_cuts), (9, 2));
 
-    // A few refusals keep the window steady. Four clean samples grow it.
-    for id in 84..148 {
-        w.sent(id);
-        w.feedback(
-            id,
-            if id < 87 {
-                Outcome::Rejected
-            } else {
-                Outcome::Miss
-            },
-            0,
-            MS,
-            2 * MS,
-        );
-    }
-    assert_eq!(w.limit, 3);
-    for id in 148..404 {
+    // Four complete samples of successful replies grow the window.
+    for id in 18..=272 {
         w.sent(id);
         w.feedback(id, Outcome::Hit, 0, MS, 2 * MS);
     }
-    assert_eq!((w.limit, w.increases), (4, 1));
-    for id in 404..4000 {
+    assert_eq!(w.limit, 9);
+    w.sent(273);
+    w.feedback(273, Outcome::Miss, 0, MS, 2 * MS);
+    assert_eq!((w.limit, w.increases), (10, 1));
+    for id in 274..4000 {
         w.sent(id);
         w.feedback(id, Outcome::Hit, 0, MS, 2 * MS);
     }
@@ -173,26 +140,40 @@ fn only_new_feedback_can_change_the_clients_window() {
 }
 
 #[test]
+fn a_quarter_cut_rounds_up_and_only_paces_at_the_floor() {
+    let mut w = Window::new(7, 7, 42);
+    for (i, expected) in [5, 3, 2, 1].into_iter().enumerate() {
+        let id = i as u64 + 1;
+        w.sent(id);
+        w.feedback(id, Outcome::Timeout, 0, MS, 2 * MS);
+        assert_eq!(
+            (w.limit, w.timeout_cuts, w.timeout_delays),
+            (expected, id, 0)
+        );
+    }
+    w.sent(5);
+    w.feedback(5, Outcome::Timeout, 0, MS, 2 * MS);
+    assert_eq!((w.limit, w.timeout_cuts, w.timeout_delays), (1, 4, 1));
+    assert!(w.earliest >= 2 * MS);
+}
+
+#[test]
 fn back_off_below_one_slot_without_delaying_another_client() {
     let mut w = Window::new(16, 1, 7);
     let other = Window::new(16, 1, 8);
     let mut now = 0;
-    for (i, signal) in [Outcome::Rejected, Outcome::Timeout]
-        .into_iter()
-        .enumerate()
-    {
-        let id = i as u64 + 1;
+    for id in 1..=2 {
         w.sent(id);
-        w.feedback(id, signal, now, 4 * MS, 2 * MS);
+        w.feedback(id, Outcome::Timeout, now, 4 * MS, 2 * MS);
         assert!(w.earliest > now + 4 * MS);
         assert_eq!(w.limit, 1);
         assert_eq!(other.earliest, 0);
         let first = w.earliest;
-        w.feedback(id, Outcome::Late(Status::Rejected), now, 4 * MS, 2 * MS);
+        w.feedback(id, Outcome::Late(Status::Miss), now, 4 * MS, 2 * MS);
         assert_eq!(w.earliest, first);
         now = first;
     }
-    assert_eq!((w.nak_delays, w.timeout_delays), (1, 1));
+    assert_eq!(w.timeout_delays, 2);
     for id in 3..80 {
         w.sent(id);
         w.feedback(id, Outcome::Hit, now, 4 * MS, 2 * MS);
@@ -545,7 +526,7 @@ fn no_attempt_or_budget_is_spent_while_the_shared_window_is_full() -> Result<()>
 
 #[test]
 #[ignore = "requires loopback TCP"]
-fn a_fragmented_nak_belongs_only_to_its_own_client() -> Result<()> {
+fn a_fragmented_reply_belongs_only_to_its_own_client() -> Result<()> {
     let cfg = tcp_config(&["--connections", "2", "--max-live", "1"]);
     let limit = LiveLimit::new(8);
     let mut c = Generator::new(&cfg, 0, 7, &limit)?;
@@ -556,15 +537,13 @@ fn a_fragmented_nak_belongs_only_to_its_own_client() -> Result<()> {
     step(&mut c)?;
     assert_eq!(read_get(&mut rx)?.id, 1);
     assert_eq!(read_get(&mut other)?.id, 2);
-    rx.write_all(&wire::header(1, Status::Rejected, 0))?;
+    rx.write_all(&wire::header(1, Status::Miss, 0))?;
     for _ in 0..HEADER {
-        assert_eq!(c.peers[0].window.nak_delays, 0);
+        assert_eq!(c.attempts[0].outcome, Outcome::Pending);
         c.receive(0, &mut [0; 1])?;
     }
-    assert_eq!(c.attempts[0].outcome, Outcome::Rejected);
-    assert_eq!(c.peers[0].window.nak_delays, 1);
-    assert_eq!(c.peers[1].window.nak_delays, 0);
-    assert_eq!(c.peers[0].latency.estimate(c.now(), 0), 0);
+    assert_eq!(c.attempts[0].outcome, Outcome::Miss);
+    assert_eq!((c.peers[0].outstanding, c.peers[1].outstanding), (0, 1));
     // With the first stream writable again, its own next GET is ID 3.
     // ID 2 is still outstanding and cannot be reassigned to stream one.
     step(&mut c)?;
@@ -582,7 +561,35 @@ fn a_fragmented_nak_belongs_only_to_its_own_client() -> Result<()> {
 
 #[test]
 #[ignore = "requires loopback TCP"]
-fn a_late_nak_after_timeout_cannot_release_a_new_slot() -> Result<()> {
+fn a_silent_refusal_does_not_block_the_next_reply_on_the_same_stream() -> Result<()> {
+    let cfg = tcp_config(&["--connections", "1", "--max-live", "1"]);
+    let limit = LiveLimit::new(1);
+    let mut c = Generator::new(&cfg, 0, 2, &limit)?;
+    let (peer, mut rx) = socket_pair(&cfg)?;
+    c.peers.push(peer);
+    step(&mut c)?;
+    assert_eq!(read_get(&mut rx)?.id, 1);
+    step(&mut c)?;
+    assert_eq!(c.attempts.len(), 1);
+    c.start -= Duration::from_nanos(c.deadline);
+    c.expire(c.now());
+    assert_eq!(c.peers[0].window.timeout_delays, 1);
+    let wait = c.peers[0].window.earliest.saturating_sub(c.now());
+    c.start -= Duration::from_nanos(wait);
+    step(&mut c)?;
+    assert_eq!(read_get(&mut rx)?.id, 2);
+    rx.write_all(&wire::header(2, Status::Miss, 0))?;
+    assert!(!c.receive(0, &mut [0; HEADER])?);
+    assert_eq!(c.attempts[0].outcome, Outcome::Timeout);
+    assert_eq!(c.attempts[1].outcome, Outcome::Miss);
+    assert_eq!((c.pending, c.unanswered, c.peak_pending), (0, 1, 1));
+    assert_eq!(limit.peak_after_drain(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires loopback TCP"]
+fn a_late_reply_after_timeout_cannot_release_a_new_slot() -> Result<()> {
     let cfg = tcp_config(&["--connections", "2", "--max-live-total", "1"]);
     let limit = LiveLimit::new(1);
     let mut c = Generator::new(&cfg, 0, 2, &limit)?;
@@ -598,16 +605,12 @@ fn a_late_nak_after_timeout_cannot_release_a_new_slot() -> Result<()> {
     assert_eq!(c.attempts[0].outcome, Outcome::Timeout);
     step(&mut c)?;
     assert_eq!(read_get(&mut other)?.id, 2);
-    rx.write_all(&wire::header(1, Status::Rejected, 0))?;
+    rx.write_all(&wire::header(1, Status::Miss, 0))?;
     c.receive(0, &mut [0; HEADER])?;
-    assert_eq!(c.attempts[0].outcome, Outcome::Late(Status::Rejected));
+    assert_eq!(c.attempts[0].outcome, Outcome::Late(Status::Miss));
     assert_eq!(
-        (
-            c.naks,
-            c.peers[0].window.timeout_delays,
-            c.peers[0].window.nak_delays
-        ),
-        (1, 1, 0)
+        (c.verified_misses, c.peers[0].window.timeout_delays),
+        (1, 1)
     );
     assert!(limit.full());
     other.write_all(&wire::header(2, Status::Miss, 0))?;
@@ -713,7 +716,7 @@ fn a_parked_client_never_lends_its_starts_to_another_client() {
 
 #[test]
 #[ignore = "requires loopback TCP"]
-fn sizing_a_write_respects_the_tcp_payload_hint_and_nak_window() -> Result<()> {
+fn sizing_a_write_respects_the_tcp_payload_hint_and_timeout_window() -> Result<()> {
     let cfg = tcp_config(&[
         "--connections",
         "1",
@@ -729,23 +732,22 @@ fn sizing_a_write_respects_the_tcp_payload_hint_and_nak_window() -> Result<()> {
     assert_eq!(peer.width(16), 16);
     peer.window.sent(64);
     for id in 1..=64 {
-        peer.window.feedback(id, Outcome::Rejected, 0, MS, 2 * MS);
+        peer.window.feedback(id, Outcome::Timeout, 0, MS, 2 * MS);
     }
     assert_eq!(peer.width(64), peer.window.limit as usize);
-    assert!(peer.width(64) < 55);
+    assert_eq!(peer.width(64), 48);
     peer.send_mss = FRAME - 1;
     assert_eq!(peer.width(64), 1);
     Ok(())
 }
 
 #[test]
-fn nak_percentiles_include_late_feedback_without_counting_it_twice() {
+fn late_answers_are_separate_from_silence_and_included_in_wire_latency() {
     let mut counts = Counts::default();
     for (outcome, latency) in [
         (Outcome::Timeout, 0),
-        (Outcome::Rejected, 4_000),
         (Outcome::Hit, 6_000),
-        (Outcome::Late(Status::Rejected), 2_100_000),
+        (Outcome::Late(Status::Miss), 2_100_000),
     ] {
         counts.record(&Attempt {
             ordinal: 0,
@@ -756,13 +758,10 @@ fn nak_percentiles_include_late_feedback_without_counting_it_twice() {
             outcome,
         });
     }
-    assert_eq!(
-        (counts.rejected, counts.late_naks, counts.unanswered),
-        (1, 1, 1)
-    );
+    assert_eq!(counts.unanswered, 1);
     assert_eq!(counts.latency, [6_000]);
-    assert_eq!(quantile(&counts.nak_latency, 500), Some(4.0));
-    assert_eq!(quantile(&counts.nak_latency, 990), Some(2100.0));
+    assert_eq!(counts.late_answers, [2_100_000]);
+    assert_eq!(counts.wire_answers, [6_000, 2_100_000]);
 }
 
 #[test]
@@ -795,7 +794,6 @@ fn reject_an_impossible_submission_before_allocating_an_id_or_writing() -> Resul
     assert!(g.deadlines.is_empty() && g.attempts.is_empty());
     assert_eq!(g.peers[0].output.writes, 0);
     assert_eq!(limit.peak_after_drain(), 0);
-    assert_eq!(g.naks, 0);
     // A stale over-budget estimate cannot prevent future probes.
     g.peers[0].latency.answer(now, 50 * SEC, g.deadline);
     g.start -= Duration::from_secs(41);
@@ -877,9 +875,9 @@ fn paced_submission_spends_its_original_budget_and_can_expire_first() -> Result<
     assert_eq!(g.pending, 1);
     assert_eq!(g.peers[0].window.timeout_delays, 1);
     assert_eq!(g.peers[1].window.timeout_delays, 0);
-    a.write_all(&wire::header(2, Status::Rejected, 0))?;
+    a.write_all(&wire::header(2, Status::Miss, 0))?;
     g.receive(0, &mut [0; HEADER])?;
-    assert_eq!(g.peers[0].window.nak_delays, 0);
+    assert_eq!(g.peers[0].window.timeout_delays, 1);
     assert_eq!(g.pending, 1);
     g.expire(g.attempts[0].start + g.deadline);
     assert_eq!(limit.peak_after_drain(), 2);

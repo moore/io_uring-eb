@@ -11,7 +11,7 @@ use anyhow::{Result, ensure};
 use crossbeam_channel::{Receiver, Sender};
 use serde::Serialize;
 
-use super::{BATCH, Frame, Job, Kind, Peer, Reply, Shared, deliver};
+use super::{BATCH, Frame, Job, Peer, Reply, Shared, deliver};
 use crate::{
     fixture::Record,
     net::Reactor,
@@ -121,8 +121,8 @@ impl Worker {
         self.stats.max_queued = self.stats.max_queued.max(waiting);
         let mut active = self.notify != 0;
         for _ in 0..waiting.min(BATCH) {
-            // Keep GET order when the ring or buffer pool is full. Consume
-            // refusals from the same FIFO even when every buffer is blocked.
+            // Preserve GET order when buffers run out, but keep consuming
+            // closed peers' jobs so disconnects can return their credits.
             let next = if self.reads.can_start() {
                 self.held.pop_front().or_else(|| self.jobs.try_recv().ok())
             } else {
@@ -131,30 +131,27 @@ impl Worker {
             let Some(job) = next else { break };
             active = true;
             let id = job.id;
-            let frame = match job.kind {
-                Kind::Reject => Frame::Rejected(wire::header(id, Status::Rejected, 0)),
-                Kind::Get(_) if job.peer.closed.load(Acquire) => Frame::Canceled,
-                Kind::Get(_) if !self.reads.can_start() => {
-                    self.held.push_back(job);
+            let frame = if job.peer.closed.load(Acquire) {
+                Frame::Canceled
+            } else if !self.reads.can_start() {
+                self.held.push_back(job);
+                continue;
+            } else {
+                let record = job.key.and_then(|k| self.index.get(&k).copied());
+                if let Some(record) = record
+                    && record.len != 0
+                {
+                    self.reads.start(job.peer, id, record)?;
+                    self.stats.file_reads += 1;
+                    self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
                     continue;
                 }
-                Kind::Get(key) => {
-                    let record = key.and_then(|k| self.index.get(&k).copied());
-                    if let Some(record) = record
-                        && record.len != 0
-                    {
-                        self.reads.start(job.peer, id, record)?;
-                        self.stats.file_reads += 1;
-                        self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
-                        continue;
-                    }
-                    let status = if record.is_some() {
-                        Status::Hit
-                    } else {
-                        Status::Miss
-                    };
-                    Frame::Empty(wire::header(id, status, 0))
-                }
+                let status = if record.is_some() {
+                    Status::Hit
+                } else {
+                    Status::Miss
+                };
+                Frame::Empty(wire::header(id, status, 0))
             };
             self.publish(Reply {
                 peer: job.peer,

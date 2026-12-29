@@ -1,10 +1,10 @@
 //! Real loopback and io_uring checks. Run with cargo test -- --include-ignored.
-use super::receive::{Connection, EVENT_BURST};
+use super::receive::EVENT_BURST;
 use super::*;
 use crate::{Cli, Command, fixture};
 use crate::{
     net::{Interest, Reactor},
-    wire::{Request, Status},
+    wire::{self, Request, Status},
 };
 use clap::Parser;
 use rustix::event::Timespec;
@@ -146,15 +146,10 @@ fn drained(s: &Server) {
     let stats = &s.front.stats;
     assert_eq!(stats.admitted, stats.completed + stats.canceled);
     assert_eq!(
-        stats.rejected_full + stats.expired_on_arrival,
-        stats.naks_sent + stats.naks_canceled
+        stats.received,
+        stats.admitted + stats.rejected_full + stats.expired_on_arrival
     );
-    assert!(
-        s.front
-            .conns
-            .iter()
-            .all(|(_, c)| c.outstanding == 0 && c.pending_naks == 0)
-    );
+    assert!(s.front.conns.iter().all(|(_, c)| c.outstanding == 0));
     for w in &s.writers {
         w.finish().unwrap();
     }
@@ -234,20 +229,15 @@ fn admission_is_final_and_a_rejection_is_never_a_retirement() -> Result<()> {
             s.front.stats.admitted,
             s.front.stats.expired_on_arrival,
             s.front.stats.rejected_full,
-            s.front.conns[0].pending_naks
+            s.front.conns[0].outstanding
         ),
-        (1, 1, 2, 3)
+        (1, 1, 2, 1)
     );
     s.dispatch()?;
-    assert!((s.worker.jobs.is_empty() && s.worker.held.is_empty()));
+    assert!(s.worker.jobs.is_empty() && s.worker.held.is_empty());
     assert_eq!(s.worker.reads.pending(), 1);
-    s.write_ready(0)?;
+    assert!(s.writers[0].active.is_empty());
     let mut header = [0; HEADER];
-    for id in [0, 2, 3] {
-        client.read_exact(&mut header)?;
-        assert_eq!(header, wire::header(id, Status::Rejected, 0));
-    }
-    assert_eq!(s.front.stats.naks_sent, 3);
     assert_eq!(timing(&s), (1, 0, 0));
     reap_all(&mut s)?;
     assert_eq!(timing(&s), (1, 0, 0));
@@ -281,7 +271,7 @@ fn busy_window_spans_many_empty_fifos_until_the_final_socket_write() -> Result<(
             s.admit(1, req(group * 10 + i, 100))?;
         }
         s.dispatch()?;
-        assert!((s.worker.jobs.is_empty() && s.worker.held.is_empty()));
+        assert!(s.worker.jobs.is_empty() && s.worker.held.is_empty());
         s.write_ready(1)?;
         let mut replies = [0; 10 * HEADER];
         fast.read_exact(&mut replies)?;
@@ -483,114 +473,109 @@ fn single_busy_stream_is_bounded_and_does_not_starve_its_neighbor() -> Result<()
     s.writers[0].unblock(0, &s.shared)?;
     s.step_writer()?;
     assert_eq!((s.front.stats.completed, s.front.stats.canceled), (1, 2));
-    assert_eq!(s.front.stats.naks_canceled, 8);
+    assert_eq!(s.front.stats.rejected_full, 8);
     drained(&s);
     Ok(())
 }
 
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
-fn a_full_nak_queue_backpressures_only_its_own_stream() -> Result<()> {
-    fn receive_until(s: &mut Server, ready: impl Fn(&Connection) -> bool) -> Result<()> {
-        // TCP can split either of the writes below across several reads.
-        while !ready(&s.front.conns[0]) {
-            let c = &s.front.conns[0];
-            readable(&c.peer.stream)?;
-            s.front.receive(0, &s.shared)?;
-        }
-        Ok(())
-    }
+fn a_stream_of_only_expired_gets_closes_without_any_reply() -> Result<()> {
+    let (_tmp, s) = server(64, &["--clients", "1"])?;
+    let mut peer = connect(&s)?;
+    let worker = std::thread::spawn(move || s.run());
+    let burst: Vec<_> = (1..=500).flat_map(|id| wire::query(id, 0, 0)).collect();
+    peer.write_all(&burst)?;
+    peer.shutdown(Shutdown::Write)?;
+    let mut response = Vec::new();
+    peer.read_to_end(&mut response)?;
+    let stats = worker.join().unwrap()?;
+    assert!(response.is_empty());
+    assert_eq!(stats.rx.received, 500);
+    assert_eq!(stats.rx.expired_on_arrival, 500);
+    assert_eq!(
+        (
+            stats.rx.admitted,
+            stats.query.file_reads,
+            stats.tx.output_calls
+        ),
+        (0, 0, 0)
+    );
+    Ok(())
+}
 
-    let (_tmp, mut s) = server(0, &["--per-connection", "1"])?;
-    let mut slow = connect(&s)?;
-    let mut fast = connect(&s)?;
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn a_fragmented_get_follows_a_long_burst_of_silent_drops() -> Result<()> {
+    let (_tmp, mut s) = server(0, &["--max-outstanding", "1"])?;
+    let mut peer = connect(&s)?;
     s.front.accept()?;
-    // Split a GET at the worst possible byte boundary, then fill every
-    // refusal slot with minimum-length frames.
-    let mut batch = Vec::new();
-    for id in 1..=NAK_SLOTS as u64 + 1 {
-        let mut frame = wire::query(id, 0, 0);
-        frame[16..18].copy_from_slice(&1u16.to_be_bytes());
-        batch.extend_from_slice(&frame[..MIN_REQUEST]);
+    let burst: Vec<_> = (1..=500).flat_map(|id| wire::query(id, 0, 0)).collect();
+    let valid = wire::query(501, 1, 99);
+    peer.write_all(&burst)?;
+    peer.write_all(&valid[..7])?;
+    while s.front.stats.received < 500 || s.front.conns[0].input.len() < 7 {
+        readable(&s.front.conns[0].peer.stream)?;
+        s.front.receive(0, &s.shared)?;
     }
-    slow.write_all(&batch[..MIN_REQUEST - 1])?;
-    receive_until(&mut s, |c| c.input.len() == MIN_REQUEST - 1)?;
-    slow.write_all(&batch[MIN_REQUEST - 1..])?;
-    receive_until(&mut s, |c| c.pending_naks == NAK_SLOTS)?;
+    assert!(s.worker.jobs.is_empty());
+    assert_eq!(s.front.stats.expired_on_arrival, 500);
+    assert_eq!(timing(&s), (0, 0, 0));
+    peer.write_all(&valid[7..])?;
+    while s.front.stats.received < 501 {
+        readable(&s.front.conns[0].peer.stream)?;
+        s.front.receive(0, &s.shared)?;
+    }
     s.dispatch()?;
-    s.block_writer(0)?;
-    assert_eq!(s.front.conns[0].read_size(), 0);
-    assert_eq!(s.front.stats.admitted, 0);
-
-    s.admit(1, req(123, 0))?;
-    s.dispatch()?;
-    s.write_ready(1)?;
+    s.step_writer()?;
     let mut header = [0; HEADER];
-    fast.read_exact(&mut header)?;
-    assert_eq!(header, wire::header(123, Status::Hit, 0));
-    assert_eq!(timing(&s), (2, 1, 0));
-    s.writers[0].unblock(0, &s.shared)?;
-
-    // A short write inside a NAK cannot release a slot or corrupt the
-    // following reply. Completing one header permits exactly one more GET.
-    s.writers[0].written(0, HEADER - 1)?;
-    s.settle()?;
-    assert_eq!(s.front.conns[0].read_size(), 0);
-    assert_eq!(s.front.stats.naks_sent, 0);
-    s.writers[0].written(0, 1)?;
-    s.settle()?;
-    assert_eq!(s.front.conns[0].read_size(), MIN_REQUEST);
-    receive_until(&mut s, |c| c.pending_naks == NAK_SLOTS)?;
-    assert_eq!(s.front.conns[0].outstanding, 0);
-    s.dispatch()?;
-    while !s.writers[0].outputs[0].ready.is_empty() {
-        s.write_ready(0)?;
-        ensure!(
-            !s.writers[0].outputs[0].blocked,
-            "small response unexpectedly blocked"
-        );
-    }
-    for id in 2..=NAK_SLOTS as u64 + 1 {
-        slow.read_exact(&mut header)?;
-        assert_eq!(header, wire::header(id, Status::Rejected, 0));
-    }
-    assert_eq!(s.front.stats.naks_sent, NAK_SLOTS as u64 + 1);
-    assert_eq!(s.front.stats.max_pending_naks, NAK_SLOTS);
-    assert_eq!(timing(&s), (2, 1, 0));
+    peer.read_exact(&mut header)?;
+    assert_eq!(header, wire::header(501, Status::Miss, 0));
+    assert_eq!(s.writers[0].stats.output_calls, 1);
     drained(&s);
     Ok(())
 }
 
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
-fn already_completed_hit_shares_a_write_with_a_nak_and_miss() -> Result<()> {
+fn a_hit_and_a_miss_share_one_write_across_a_silent_drop() -> Result<()> {
     let (_tmp, mut s) = server(64, &["--initial-limit", "2"])?;
     let mut peer = connect(&s)?;
     s.front.accept()?;
-    s.admit(0, req(1, 1))?;
-    s.admit(0, req(2, 99))?;
-    s.admit(0, req(3, 2))?;
+    peer.write_all(
+        &[
+            wire::query(1, 100, 1),
+            wire::query(2, 0, 3),
+            wire::query(3, 100, 99),
+            wire::query(4, 100, 2),
+        ]
+        .concat(),
+    )?;
+    while s.front.stats.received < 4 {
+        readable(&s.front.conns[0].peer.stream)?;
+        s.front.receive(0, &s.shared)?;
+    }
+    assert_eq!(s.worker.jobs.len(), 2);
+    assert_eq!(s.front.stats.expired_on_arrival, 1);
     s.dispatch()?;
     // Make the hit available deterministically. Only the test waits.
     readable(s.worker.reads.fd())?;
-    assert_eq!(s.writers[0].outputs[0].ready.len(), 2);
+    assert_eq!(s.writers[0].outputs[0].ready.len(), 1);
     s.dispatch()?;
     s.step_writer()?;
 
     let mut body = [0; 64];
     fixture::pattern(1, &mut body);
-    let mut bytes = [0; 3 * HEADER + 64];
+    let mut bytes = [0; 2 * HEADER + 64];
     peer.read_exact(&mut bytes)?;
-    assert_eq!(bytes[..HEADER], wire::header(2, Status::Miss, 0));
+    assert_eq!(bytes[..HEADER], wire::header(3, Status::Miss, 0));
+    assert_eq!(bytes[HEADER..2 * HEADER], wire::header(1, Status::Hit, 64));
+    assert_eq!(bytes[2 * HEADER..], body);
+    peer.set_nonblocking(true)?;
     assert_eq!(
-        bytes[HEADER..2 * HEADER],
-        wire::header(3, Status::Rejected, 0)
+        peer.peek(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
     );
-    assert_eq!(
-        bytes[2 * HEADER..3 * HEADER],
-        wire::header(1, Status::Hit, 64)
-    );
-    assert_eq!(bytes[3 * HEADER..], body);
     assert_eq!(
         (
             s.writers[0].stats.output_calls,
@@ -598,7 +583,10 @@ fn already_completed_hit_shares_a_write_with_a_nak_and_miss() -> Result<()> {
         ),
         (1, 1)
     );
-    assert_eq!((s.front.stats.completed, s.front.stats.naks_sent), (2, 1));
+    assert_eq!(
+        (s.front.stats.completed, s.front.stats.rejected_full),
+        (2, 1)
+    );
     drained(&s);
     Ok(())
 }
@@ -629,7 +617,17 @@ fn short_read_seen_before_output_resubmits_without_another_arrival() -> Result<(
 #[ignore = "requires io_uring and loopback TCP"]
 fn bounded_reactor_serves_more_than_one_event_batch_and_resumes_reads() -> Result<()> {
     let clients = (EVENT_BURST + 5).max(261);
-    let (_tmp, s) = server(0, &["--clients", &clients.to_string()])?;
+    let (_tmp, s) = server(
+        0,
+        &[
+            "--clients",
+            &clients.to_string(),
+            "--max-outstanding",
+            "512",
+            "--initial-limit",
+            "512",
+        ],
+    )?;
     let addr = s.front.listener.local_addr()?;
     let worker = std::thread::spawn(move || s.run());
     let mut sockets = (0..clients)
@@ -637,16 +635,12 @@ fn bounded_reactor_serves_more_than_one_event_batch_and_resumes_reads() -> Resul
         .collect::<Result<Vec<_>>>()?;
 
     // Leave all but the last stream idle. A single send spans several
-    // read turns, fills the bounded rejection queue and splits a GET.
-    let n = NAK_SLOTS * 5;
+    // read turns and ends partway through a TCP read buffer.
+    let n = 300;
     let burst: Vec<u8> = (0..n).flat_map(|id| wire::query(id as u64, 0, 3)).collect();
     let last = sockets.last_mut().unwrap();
     last.write_all(&burst)?;
     let mut header = [0; HEADER];
-    for id in 0..n {
-        last.read_exact(&mut header)?;
-        assert_eq!(header, wire::header(id as u64, Status::Rejected, 0));
-    }
     for (id, peer) in sockets.iter_mut().enumerate() {
         peer.write_all(&wire::query((id + n) as u64, 1, 3))?;
     }
@@ -654,15 +648,15 @@ fn bounded_reactor_serves_more_than_one_event_batch_and_resumes_reads() -> Resul
         peer.read_exact(&mut header)?;
         let reply = wire::reply(&header)?.unwrap();
         assert_eq!(reply.id, (id + n) as u64);
-        assert!(matches!(reply.status, Status::Hit | Status::Rejected));
+        assert_eq!(reply.status, Status::Hit);
     }
     drop(sockets);
     let stats = worker.join().unwrap()?;
     assert_eq!(stats.rx.max_connections, clients);
     assert_eq!(stats.rx.received, (n + clients) as u64);
     assert_eq!(stats.rx.expired_on_arrival, n as u64);
-    assert_eq!(stats.rx.completed + stats.rx.naks_sent, stats.rx.received);
-    assert!(stats.rx.max_pending_naks <= NAK_SLOTS);
+    assert_eq!(stats.rx.completed, clients as u64);
+    assert_eq!(stats.tx.output_calls, clients as u64);
     assert_eq!((stats.rx.framing_errors, stats.io_errors), (0, 0));
     Ok(())
 }
@@ -702,7 +696,7 @@ fn listener_resumes_after_a_slot_is_reclaimed() -> Result<()> {
 
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
-fn writers_batch_ready_peers_and_keep_gets_and_naks_together() -> Result<()> {
+fn writers_batch_ready_peers_and_skip_excess_gets() -> Result<()> {
     // With nine sockets per writer the final singleton must go direct.
     for (writers, cap, ring_sends, groups) in [
         (2, 8, 16, 2),
@@ -719,7 +713,9 @@ fn writers_batch_ready_peers_and_keep_gets_and_naks_together() -> Result<()> {
                 "--write-batch",
                 &cap.to_string(),
                 "--per-connection",
-                "1",
+                "2",
+                "--initial-limit",
+                "64",
             ],
         )?;
         let mut clients = (0..18).map(|_| connect(&s)).collect::<Result<Vec<_>>>()?;
@@ -728,16 +724,17 @@ fn writers_batch_ready_peers_and_keep_gets_and_naks_together() -> Result<()> {
             assert_eq!(s.front.conns[id].peer.writer, id % writers);
             s.admit(id, req(2 * id as u64, 99))?;
             s.admit(id, req(2 * id as u64 + 1, 99))?;
+            s.admit(id, req(1000 + id as u64, 99))?;
         }
         s.dispatch()?;
-        assert_eq!(s.shared.picked_up.load(Acquire), 18);
+        assert_eq!(s.front.stats.rejected_full, 18);
         s.step_writer()?;
         for (i, client) in clients.iter_mut().enumerate() {
             let mut header = [0; HEADER];
             client.read_exact(&mut header)?;
             assert_eq!(header, wire::header(2 * i as u64, Status::Miss, 0));
             client.read_exact(&mut header)?;
-            assert_eq!(header, wire::header(2 * i as u64 + 1, Status::Rejected, 0));
+            assert_eq!(header, wire::header(2 * i as u64 + 1, Status::Miss, 0));
         }
         let mut total = send::Stats::default();
         for w in &s.writers {
@@ -748,7 +745,7 @@ fn writers_batch_ready_peers_and_keep_gets_and_naks_together() -> Result<()> {
         assert_eq!((total.ring_sends, total.ring_groups), (ring_sends, groups));
         assert!(total.ring_enters >= groups);
         assert_eq!(total.max_send_batch, cap);
-        assert_eq!((s.front.stats.completed, s.front.stats.naks_sent), (18, 18));
+        assert_eq!(s.front.stats.completed, 36);
         drained(&s);
     }
     Ok(())
@@ -851,7 +848,7 @@ fn check_slow_reader(writers: usize) -> Result<()> {
 
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
-fn a_refusal_uses_the_query_fifo_but_needs_no_read_or_completion() -> Result<()> {
+fn refused_frames_use_no_job_receipt_or_writer_send() -> Result<()> {
     let (_tmp, mut s) = server(64, &["--initial-limit", "1"])?;
     let mut peer = connect(&s)?;
     s.front.accept()?;
@@ -868,30 +865,25 @@ fn a_refusal_uses_the_query_fifo_but_needs_no_read_or_completion() -> Result<()>
         s.front.receive(0, &s.shared)?;
     }
 
-    // All three jobs travel together. The worker does a single lookup
-    // and can return both NAKs without waiting for the hit's completion.
-    assert_eq!(s.worker.jobs.len(), 3);
-    assert_eq!(s.writers[0].stats.output_calls, 0);
+    assert_eq!(s.worker.jobs.len(), 1);
     s.dispatch()?;
     assert_eq!(s.worker.reads.pending(), 1);
     assert_eq!(s.worker.stats.file_reads, 1);
     s.step_writer()?;
-    assert_eq!(s.front.stats.naks_sent, 2);
+    assert_eq!(s.writers[0].stats.output_calls, 0);
     assert_eq!(s.front.stats.rejected_full, 1);
     assert_eq!(s.front.stats.expired_on_arrival, 1);
     assert_eq!(s.front.admission.outstanding(), 1);
     assert_eq!(timing(&s), (1, 0, 0));
-    let mut header = [0; HEADER];
-    for id in [2, 3] {
-        peer.read_exact(&mut header)?;
-        assert_eq!(header, wire::header(id, Status::Rejected, 0));
-    }
     reap_all(&mut s)?;
     s.step_writer()?;
     let mut body = [0; HEADER + 64];
     peer.read_exact(&mut body)?;
     assert_eq!(body[..HEADER], wire::header(1, Status::Hit, 64));
-    assert_eq!((s.front.stats.completed, s.front.stats.naks_sent), (1, 2));
+    assert_eq!(
+        (s.front.stats.completed, s.writers[0].stats.output_calls),
+        (1, 1)
+    );
     drained(&s);
     Ok(())
 }
@@ -914,29 +906,26 @@ fn a_blocked_writer_refuses_new_gets_and_preserves_the_partial_frame() -> Result
         readable(&s.front.conns[0].peer.stream)?;
         s.front.receive(0, &s.shared)?;
     }
-    assert_eq!(s.worker.jobs.len(), 1);
-    s.dispatch()?;
+    assert!(s.worker.jobs.is_empty());
     assert_eq!(s.front.stats.admitted, 1);
     assert_eq!(s.front.stats.rejected_blocked, 1);
-    assert_eq!(s.front.stats.naks_sent, 0);
-    assert_eq!(s.front.conns[0].pending_naks, 1);
+    assert_eq!(s.writers[0].outputs[0].ready.len(), 1);
     assert_eq!(s.front.admission.outstanding(), 1);
     s.writers[0].unblock(0, &s.shared)?;
     s.step_writer()?;
-    let mut tail = [0; 64 - 3 + HEADER];
+    let mut tail = [0; 64 - 3];
     peer.read_exact(&mut tail)?;
     let mut expected = [0; 64];
     fixture::pattern(2, &mut expected);
-    assert_eq!(tail[..61], expected[3..]);
-    assert_eq!(tail[61..], wire::header(2, Status::Rejected, 0));
-    assert_eq!((s.front.stats.completed, s.front.stats.naks_sent), (1, 1));
+    assert_eq!(tail, expected[3..]);
+    assert_eq!(s.front.stats.completed, 1);
     drained(&s);
     Ok(())
 }
 
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
-fn naks_progress_when_all_buffers_are_blocked_and_a_get_is_waiting() -> Result<()> {
+fn a_blocked_pool_discards_new_gets_and_returns_canceled_credits() -> Result<()> {
     let (_tmp, mut s) = server(
         128,
         &[
@@ -959,7 +948,7 @@ fn naks_progress_when_all_buffers_are_blocked_and_a_get_is_waiting() -> Result<(
     s.admit(1, req(2, 1))?;
     s.dispatch()?;
     // A third GET is admitted before either write blocks. It will wait
-    // for a buffer, while the subsequent NAK bypasses the held GET.
+    // for a buffer until the peer disconnects.
     s.admit(3, req(99, 2))?;
     reap_all(&mut s)?;
     s.block_writer(0)?;
@@ -970,17 +959,15 @@ fn naks_progress_when_all_buffers_are_blocked_and_a_get_is_waiting() -> Result<(
     assert_eq!(s.front.admission.outstanding(), 3);
 
     other.write_all(&wire::query(3, 100, 2))?;
-    while s.front.conns[2].pending_naks == 0 {
+    while s.front.stats.received < 4 {
         readable(&s.front.conns[2].peer.stream)?;
         s.front.receive(2, &s.shared)?;
     }
     s.dispatch()?;
     s.step_writer()?;
-    let mut header = [0; HEADER];
-    other.read_exact(&mut header)?;
-    assert_eq!(header, wire::header(3, Status::Rejected, 0));
     assert_eq!(s.front.stats.rejected_blocked, 1);
-    assert_eq!(s.front.stats.naks_sent, 1);
+    assert_eq!(s.front.conns[2].outstanding, 0);
+    assert_eq!(s.writers[0].stats.output_calls, 0);
     assert_eq!(s.front.admission.outstanding(), 3);
     assert_eq!(s.worker.held.len(), 1);
     s.front.disconnect(3, &s.shared)?;
@@ -1014,61 +1001,30 @@ fn naks_progress_when_all_buffers_are_blocked_and_a_get_is_waiting() -> Result<(
 
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
-fn global_refusal_credits_return_at_pickup_while_stream_credits_wait_for_output() -> Result<()> {
-    let (_tmp, mut s) = server(0, &[])?;
-    let full = NAK_WINDOW / NAK_SLOTS;
-    let mut peers = (0..=full)
-        .map(|_| connect(&s))
-        .collect::<Result<Vec<_>>>()?;
+fn a_full_get_queue_does_not_block_reads_or_reserve_extra_credit() -> Result<()> {
+    let (_tmp, mut s) = server(0, &["--max-outstanding", "1"])?;
+    let mut first = connect(&s)?;
+    let mut next = connect(&s)?;
     s.front.accept()?;
-
-    for conn in 0..full {
-        for id in 0..NAK_SLOTS as u64 {
-            s.admit(
-                conn,
-                Request {
-                    budget: 0,
-                    ..req(id, 0)
-                },
-            )?;
-        }
+    s.admit(0, req(1, 99))?;
+    for id in 2..=1001 {
+        s.admit(1, req(id, 99))?;
     }
-    peers[full].write_all(&wire::query(99, 0, 1))?;
-    readable(&s.front.conns[full].peer.stream)?;
-    s.worker.turn(&s.shared)?;
-    s.front.receive(full, &s.shared)?;
-    assert_eq!(s.front.stats.nak_window_stalls, 1);
-    assert_eq!(s.front.conns[full].pending_naks, 0);
-    assert_eq!(s.front.stats.naks_sent, 0);
-
-    for w in &mut s.writers {
-        w.collect(&s.shared)?;
-    }
-    assert_eq!(s.shared.picked_up.load(Acquire), BATCH as u64);
-    while s.front.conns[full].pending_naks == 0 {
-        readable(&s.front.conns[full].peer.stream)?;
-        s.front.receive(full, &s.shared)?;
-    }
-    assert_eq!(s.front.conns[0].pending_naks, NAK_SLOTS);
-    assert_eq!(s.front.stats.naks_sent, 0);
-    assert!(s.front.stats.max_naks_to_writer <= NAK_WINDOW);
-    while !s.worker.jobs.is_empty() || s.writers.iter().any(|w| !w.active.is_empty()) {
-        s.dispatch()?;
-        s.step_writer()?;
-    }
-    for (i, peer) in peers.iter_mut().enumerate() {
-        let mut reply = [0; HEADER];
-        if i == full {
-            peer.read_exact(&mut reply)?;
-            assert_eq!(reply, wire::header(99, Status::Rejected, 0));
-        } else {
-            for id in 0..NAK_SLOTS as u64 {
-                peer.read_exact(&mut reply)?;
-                assert_eq!(reply, wire::header(id, Status::Rejected, 0));
-            }
-        }
-    }
-    assert_eq!(timing(&s), (0, 0, 0));
+    assert_eq!(s.worker.jobs.capacity(), Some(1));
+    assert_eq!(s.worker.jobs.len(), 1);
+    assert_eq!(s.front.stats.rejected_full, 1000);
+    assert_eq!(s.front.conns[1].outstanding, 0);
+    s.dispatch()?;
+    s.step_writer()?;
+    let mut reply = [0; HEADER];
+    first.read_exact(&mut reply)?;
+    assert_eq!(reply, wire::header(1, Status::Miss, 0));
+    s.admit(1, req(1002, 99))?;
+    s.dispatch()?;
+    s.step_writer()?;
+    next.read_exact(&mut reply)?;
+    assert_eq!(reply, wire::header(1002, Status::Miss, 0));
+    assert_eq!(s.front.stats.completed, 2);
     drained(&s);
     Ok(())
 }

@@ -9,9 +9,8 @@ pub const QUERY: usize = REQUEST + 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Status {
-    Hit,
-    Miss,
-    Rejected,
+    Hit = 0,
+    Miss = 1,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -73,7 +72,6 @@ pub fn reply(bytes: &[u8]) -> Result<Option<Reply<'_>>> {
     let status = match bytes[8] {
         0 => Status::Hit,
         1 => Status::Miss,
-        2 => Status::Rejected,
         code => anyhow::bail!("bad status {code}"),
     };
     let len = u32::from_be_bytes(bytes[9..13].try_into()?);
@@ -113,10 +111,17 @@ mod tests {
         }
         assert_eq!(reply(&data)?.unwrap().body, &[1, 2, 3]);
         assert_eq!(reply(&data[HEADER + 3..])?.unwrap().id, 7);
-        for status in [Status::Hit, Status::Miss, Status::Rejected] {
+        for status in [Status::Hit, Status::Miss] {
             assert_eq!(reply(&header(9, status, 0))?.unwrap().status, status);
         }
         Ok(())
+    }
+
+    #[test]
+    fn reject_unknown_status_even_when_body_is_empty() {
+        let mut frame = header(1, Status::Miss, 0);
+        frame[8] = 2;
+        assert!(reply(&frame).is_err());
     }
 
     #[test]

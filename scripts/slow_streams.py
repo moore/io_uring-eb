@@ -6,6 +6,7 @@ from heapq import merge
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import subprocess
@@ -69,7 +70,18 @@ def exercise(args, snapshot, server, addr):
                 raise RuntimeError("incomplete accept backlog, check the open-file limit")
             time.sleep(.01)
 
-        statuses = [None] * count
+        # Each stream carries one GET. A refused GET will never become
+        # readable, so no single quiet socket may hold up the schedule.
+        hits = set()
+        quiet = {}
+        late = select.poll()
+
+        def check_header(i):
+            ident, status, length = HEADER.unpack(read_exact(peers[i], HEADER.size))
+            if (ident, status, length) != (i + 1, 0, len(expected)):
+                raise RuntimeError("incorrect slow response")
+            hits.add(i)
+
         start_cpu = cpu_seconds(server.pid)
         if args.busy:
             cmd = [args.binary, "bench", "--addr", addr, "--connections", "8",
@@ -86,28 +98,45 @@ def exercise(args, snapshot, server, addr):
                 bounds = (3, 17, 25, 26)
                 s.sendall(queries[i][bounds[step]:bounds[step+1]])
             elif step == 3:
-                ident, status, length = HEADER.unpack(read_exact(s, HEADER.size))
-                if ident != i+1 or (status, length) not in ((0, 4096), (2, 0)):
-                    raise RuntimeError("incorrect slow response")
-                statuses[i] = status
-            elif statuses[i] == 0:
+                ready = select.poll()
+                ready.register(s, select.POLLIN)
+                if ready.poll(0):
+                    check_header(i)
+                else:
+                    quiet[s.fileno()] = i
+                    late.register(s, select.POLLIN)
+            elif i in hits:
                 part = expected[:1024] if step == 4 else expected[1024:]
                 if read_exact(s, len(part)) != part:
                     raise RuntimeError("incorrect slow payload")
         time.sleep(max(0, start + args.ms / 1000 - time.monotonic()))
         elapsed = time.monotonic() - start
         cpu = cpu_seconds(server.pid) - start_cpu
-        report = {"slow": count, "ms": round(elapsed * 1000), "server_core_pct": 100 * cpu / elapsed,
-                  "slow_hits": statuses.count(0), "slow_naks": statuses.count(2)}
+        report = {"slow": count, "ms": round(elapsed * 1000), "server_core_pct": 100 * cpu / elapsed}
         if args.busy:
             stdout, _ = bench.communicate(timeout=15)
             if bench.returncode:
                 raise RuntimeError("background benchmark failed")
             client, *_, phase = map(json.loads, stdout.splitlines())
-            if client["unanswered"] or min(client["sent_per_stream"]) == 0:
+            verified = client["verified_hits"] + client["verified_misses"]
+            if (min(client["sent_per_stream"]) == 0 or not phase["goodput"]
+                    or phase["sent"] != verified + client["unanswered"]):
                 raise RuntimeError("incomplete background traffic")
-            report.update(fast_sent=phase["sent"], fast_naks=client["naks"],
+            report.update(fast_sent=phase["sent"], fast_unanswered=client["unanswered"],
                           fast_goodput=phase["goodput"], fast_p99_us=phase["answer_p99_us"])
+        # Give late frames one shared grace period, outside the timed run.
+        until = time.monotonic() + .05
+        while quiet:
+            ready = late.poll(max(0, int((until - time.monotonic()) * 1000)))
+            if not ready:
+                break
+            for fd, _ in ready:
+                late.unregister(fd)
+                i = quiet.pop(fd)
+                check_header(i)
+                if read_exact(peers[i], len(expected)) != expected:
+                    raise RuntimeError("incorrect late payload")
+        report.update(slow_hits=len(hits), slow_unanswered=len(quiet))
         return report
 
 
@@ -136,8 +165,9 @@ def main():
                 stats = json.loads(stdout)["stats"]
                 if (stats["max_connections"] != args.connections
                         or stats["received"] != result["slow"] + result.get("fast_sent", 0)
-                        or stats["naks_sent"] != result["slow_naks"] + result.get("fast_naks", 0)
-                        or stats["received"] != stats["completed"] + stats["naks_sent"]
+                        or stats["rejected_full"] != result["slow_unanswered"] + result.get("fast_unanswered", 0)
+                        or stats["received"] != stats["completed"] + stats["rejected_full"]
+                        or stats["expired_on_arrival"] or stats["canceled"]
                         or stats["io_errors"] or stats["framing_errors"]):
                     raise RuntimeError("client and server results did not reconcile")
                 print(json.dumps(result, indent=2))

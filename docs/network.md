@@ -4,7 +4,7 @@ A connection can spend seconds waiting for the rest of a request.
 It needs a socket and enough space for an incomplete frame. It takes
 **no admission credit or file buffer** during that wait. A complete GET
 is different. The server immediately decides whether to enqueue it or
-send a 13-byte refusal. A large value whose write has stalled can keep
+discard it silently. A large value whose write has stalled can keep
 both a credit and a buffer.
 
 The [current server](../src/server.rs) splits TCP reception, query
@@ -16,6 +16,141 @@ for a lone socket. Use `--writers 1` for one writer and `--write-batch 1`
 to select only direct socket writes.
 The [design](../DESIGN.md#bounded-resources) describes the handoffs
 and resource limits.
+
+## Silent refusals
+
+The receiver drops refused GETs before enqueue. A refused ID creates
+no work for the writer. The benchmark waits until the original deadline
+and treats a missing answer as an unknown outcome. See the
+[wire protocol](../SPEC.md#timing-and-failure) and
+[timeout rules](../DESIGN.md#how-a-timeout-changes-the-window).
+
+### Direct comparison with the previous release
+
+Each row goes from `3eab77c` with explicit NAKs to silent refusals
+and a window cut of one quarter. Both builds use their matching client.
+Each client owns one persistent connection. Throughput counts verified
+hits and misses within 2 ms. Accepted p99 includes pacing and late
+verified answers.
+A refusal is excluded from answer latency. With silence, a refused
+request always counts as a timeout. The previous client tracked a
+timely NAK separately. The last column counts matched runs where the
+new client saw a lower accepted p99.
+
+| Clients | Writers | Offer/s | Timely GETs/s | Accepted p99 µs | Timeouts | Sends per 1k timely GETs | Lower p99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,000 | 2 | 700k | 243,362 → 254,246 | 558 → 636 | 1.37% → 0.84% | 1,040.6 → 1,000.0 | 3/4 |
+| 4,000 | 1 | 700k | 115,899 → 132,299 | 2,444 → 2,034 | 3.79% → 6.43% | 1,184.9 → 1,012.3 | 4/4 |
+| 4,000 | 2 | 1,500k | 238,185 → 257,719 | 1,526 → 417 | 2.25% → 0.25% | 1,070.4 → 1,000.0 | 4/4 |
+| 4,000 | 2 | 250k | 238,056 → 243,944 | 549 → 736 | 0.46% → 0.43% | 1,023.3 → 1,000.1 | 2/4 |
+| 4,000 | 2 | 100k | 99,565 → 99,664 | 52 → 51 | 0.02% → 0.06% | 1,004.4 → 1,000.1 | 2/4 |
+| 1,024 | 2 | 700k | 269,569 → 274,879 | 913 → 1,156 | 0.18% → 0.76% | 1,020.9 → 1,001.7 | 2/4 |
+| 128 | 2 | 700k | 294,832 → 298,833 | 764 → 641 | 0.05% → 0.35% | 1,012.5 → 992.0 | 3/4 |
+| 32 | 2 | 700k | 680,903 → 670,346 | 156 → 150 | 0.02% → 0.36% | 173.0 → 168.6 | 3/4 |
+| 8 | 2 | 700k | 670,546 → 689,676 | 138 → 132 | 0.01% → 0.02% | 146.4 → 145.9 | 3/4 |
+| 8 | 2 | 1,500k | 984,980 → 976,214 | 119 → 109 | 0.00% → 0.20% | 181.6 → 170.0 | 4/4 |
+| 32 | 2 | 1,500k | 821,256 → 882,959 | 188 → 163 | 0.00% → 0.65% | 292.7 → 260.1 | 4/4 |
+
+The final build used fewer sends per timely answer in 41 of 44 pairs.
+At 4,000 clients, two writers and 700k/s offered, it delivered 4.5%
+more timely answers per second. Over six seconds the server issued
+1.52M sends versus 1.48M previously, while timely answers rose from
+1.42M to 1.52M. At 1.5M/s offered, throughput rose 8.2% and accepted
+p99 fell in all four pairs. With one writer, median p99 still exceeded
+2 ms and the timeout rate rose.
+
+Tail latency was variable. At 4,000 clients and two writers at 700k/s,
+median p99 rose despite improving in three of four pairs. The original
+run values in seed order were 3,113, 345, 658 and 459 µs. The new
+values were 922, 332, 361 and 911 µs. At 1,024 clients, each build won
+two pairs. The smaller client counts also show tradeoffs. At 1.5M/s
+offered the eight-client case delivered 0.9% fewer timely answers,
+while the 32-client case gained 7.5%.
+
+Each performance metric is the median of four runs. Each pair shared a seed
+(44001–44004). Each build ran first twice. We warmed up for three
+seconds then measured three seconds at the same offered rate.
+`output_calls` counts socket send operations across both phases.
+We divide by all timely GETs in those six seconds. Writers can send
+several frames to one socket per operation. A single ring submission
+can include several operations, each with its own submission queue
+entry and destination socket. These counts do not measure TCP packets.
+
+The host was a Ryzen 9 5900HX on Linux loopback. The server used CPUs
+0, 2, 4 and 6. Four generator threads used 8, 10, 12 and 14. The
+fixture contained 4,096 warm 4 KiB values with a configured 5% miss
+rate. Each connection had a ceiling of 16 live GETs and at most 16 GETs
+per write. There was no shared client limit. To repeat the 4,000-client
+case, build each version with `cargo build --locked --release`, create
+the same fixture and start a fresh matching server for each run.
+
+```sh
+taskset -c 0,2,4,6 target/release/uring-kv serve target/example --clients 4000 --writers 2
+```
+
+From a second terminal, run the generator.
+
+```sh
+taskset -c 8,10,12,14 target/release/uring-kv bench --connections 4000 \
+  --generators 4 --rates 700000,700000 --phase-ms 3000 --seed 44001
+```
+
+Use the second `phase` row for `goodput` and `answer_p99_us`.
+Use both phases when normalizing final server counters. On this
+host every unanswered ID in the silent runs was accounted for by
+a server refusal after the final drain. A client cannot distinguish
+a refusal from a slow GET at the time it expires.
+
+### Isolating the client change
+
+We first removed explicit NAKs and kept the original window halving.
+With 4,000 clients and two writers at 700k/s, throughput rose from
+224,508 to 251,954 timely GETs/s, but sends per answer increased at
+eight and 32 clients. We then used a fixed silent server to compare
+halving with removing one quarter of the slots on timeout. Both clients
+doubled the pacing interval at one slot.
+
+At 700k/s, cutting a quarter kept batches larger at eight and 32
+clients and saved sends in every pair. Throughput was within 1% of
+halving at those two client counts. At 1.5M/s, the smaller cut improved
+throughput in seven of eight pairs and reduced sends per answer in
+all eight. At 32 clients, timely throughput rose from 821k to 873k/s,
+accepted p99 moved from 165 to 163 µs and timeouts rose from 0.36% to
+0.64%. We chose the smaller cut for throughput and send efficiency.
+
+With 4,000 clients even 1.5M/s offers just 375 GETs/s per client. The
+2.67 ms period exceeds the 2 ms deadline. These clients start at one
+slot and stay there, so changing the larger-window cut has no direct
+effect. Variation between runs at this fanout can be substantial.
+
+### One-slot backoff and pacing hints
+
+We tested the alternatives in separate matched experiments with a
+three-second warmup, three seconds of measurement at the same load
+and a drop to 100,000 GETs/s for three seconds. These measurements
+use the middle phase. Rates are medians across four seeds, timeout
+percentages pool sent requests and p99 pools verified answer histograms.
+
+- With 4,000 clients and two writers at 700,000 GETs/s offered, keeping
+  75% of the window or nominal pacing rate after loss gave 246.0k timely
+  GETs/s versus 245.7k for halving. With one writer, gentler backoff
+  raised timeouts from 6.38% to 16.52%. It helped the first 500 ms of
+  recovery, from 57.2k to 74.4k timely GETs/s. Steady load took priority.
+- In runs with gentle backoff, we piggybacked a pacing hint on regular
+  replies. Dividing the admission limit by the target latency and
+  sharing it across recent senders gave only 65.2k timely GETs/s at
+  4,000 clients and two writers. Basing the hint on measured retirement
+  rate reduced timeouts from 1.45% to 0.41%, but throughput fell from
+  246.1k to 236.7k and p99 rose from 854 to 1,084 µs. Neither hint
+  shipped. Results depend on the tested estimator and workload.
+
+## Historical measurements
+
+The following results predate silent refusals. The measured servers
+sent explicit negative acknowledgments (NAKs) for overload. Those
+latencies and client reactions describe the older protocol. The
+[current receiver](../DESIGN.md#refusing-a-get) counts refusals locally
+and continues parsing without creating a reply.
 
 ## Independent clients
 
@@ -127,7 +262,7 @@ The third rule also required the average to have just fallen.
 | Low average | 102,278 | 6.79% | 84,533 | 93,834 |
 | Low and falling average | 98,678 | 7.42% | 82,831 | 94,001 |
 
-We kept the [low average rule](../DESIGN.md#how-a-nak-or-timeout-changes-the-window).
+We kept the [low average rule](../DESIGN.md#how-a-timeout-changes-the-window).
 It improved the first second of recovery in all five pairs, by 9%
 when comparing medians. Over the full three seconds of recovery, it
 won three pairs. The two rules using a low average finished within
@@ -374,8 +509,9 @@ subset of timeouts.
 | 512 | 361,964 | 1,548 µs | 0 | 0 |
 | 1,024 | 21,752 | 32,185 µs | 540,248 | 193 |
 
-This is why `bench` now defaults to 64 shared live GETs. Use
-`--max-live-total 256` to repeat the previous default. The window
+These results led to an earlier default of 64 shared live GETs.
+Use `--max-live-total 64` to reproduce that limit. Current clients
+operate independently unless a shared limit is requested. The window
 bounds unexpired requests. Client expiry releases capacity even when
 the old request is still in TCP or on the server. At high load that
 can delay feedback well beyond the 2 ms deadline. These measurements

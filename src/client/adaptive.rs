@@ -18,15 +18,12 @@ pub(super) struct Window {
     sent_through: u64,
     ignore_through: u64,
     replies: u64,
-    refusals: u64,
     healthy: u64,
-    pub(super) nak_cuts: u64,
     pub(super) timeout_cuts: u64,
     pub(super) increases: u64,
     gap: u64,
     pub(super) earliest: u64,
     random: u64,
-    pub(super) nak_delays: u64,
     pub(super) timeout_delays: u64,
     pub(super) probe_recoveries: u64,
     pub(super) rtt_recoveries: u64,
@@ -40,15 +37,12 @@ impl Window {
             sent_through: 0,
             ignore_through: 0,
             replies: 0,
-            refusals: 0,
             healthy: 0,
-            nak_cuts: 0,
             timeout_cuts: 0,
             increases: 0,
             gap: 0,
             earliest: 0,
             random: seed,
-            nak_delays: 0,
             timeout_delays: 0,
             probe_recoveries: 0,
             rtt_recoveries: 0,
@@ -63,7 +57,6 @@ impl Window {
     fn adjust(&mut self, limit: u64) {
         self.limit = limit;
         self.replies = 0;
-        self.refusals = 0;
         self.healthy = 0;
         // IDs increase on each stream. All GETs already on the wire saw
         // the old window, even when their replies arrive out of order.
@@ -74,14 +67,13 @@ impl Window {
     // its next send. Return true while backoff prevents window growth.
     fn pace_one(&mut self, a: &Attempt, period: u64, deadline: u64, low_rtt: bool) -> bool {
         let outcome = a.outcome;
-        // At the floor the actual cycle includes the wait for feedback.
-        // Backing off from a shorter nominal period would have no effect
-        // if the next send was already due before the refusal arrived.
-        let cycle = period.max(match outcome {
-            Outcome::Rejected => a.latency - a.paced_ns,
-            Outcome::Timeout | Outcome::Late(_) => deadline,
-            _ => 0,
-        });
+        // Include the whole submission budget, even when some was
+        // spent pacing before the GET took its slot.
+        let cycle = if matches!(outcome, Outcome::Timeout | Outcome::Late(_)) {
+            period.max(deadline)
+        } else {
+            period
+        };
         let previous = self.gap.max(cycle);
         // Keep probing under sustained loss. A slow client's cap must
         // still leave room for a real decrease from its normal rate.
@@ -90,10 +82,6 @@ impl Window {
             Outcome::Timeout | Outcome::Late(_) => {
                 self.gap = (previous * 2).min(max_gap);
                 self.timeout_delays += 1;
-            }
-            Outcome::Rejected => {
-                self.gap = (previous * 4).div_ceil(3).min(max_gap);
-                self.nak_delays += 1;
             }
             Outcome::Hit | Outcome::Miss if self.gap != 0 => {
                 // Long pauses leave few opportunities to learn that the
@@ -150,12 +138,13 @@ impl Window {
         }
         match outcome {
             Outcome::Timeout | Outcome::Late(_) => {
-                let next = (self.limit / 2).max(1);
+                // Preserve more room for same-stream batches. Round the
+                // cut up so a small window still backs off on every loss.
+                let next = (self.limit - self.limit.div_ceil(4)).max(1);
                 self.timeout_cuts += u64::from(next < self.limit);
                 self.adjust(next);
                 return;
             }
-            Outcome::Rejected => self.refusals += 1,
             Outcome::Hit | Outcome::Miss => (),
             Outcome::Pending => unreachable!("a pending GET still owns a slot"),
         }
@@ -165,19 +154,8 @@ impl Window {
             return;
         }
 
-        // At least 5% timely NAKs signal sustained pressure. Below 1%,
-        // four healthy samples earn one more GET. Hold in between.
-        if 20 * self.refusals >= self.replies {
-            let next = (self.limit - self.limit.div_ceil(4)).max(1);
-            self.nak_cuts += u64::from(next < self.limit);
-            self.adjust(next);
-            return;
-        }
-        if self.refusals * 100 < self.replies {
-            self.healthy += 1;
-        } else {
-            self.healthy = 0;
-        }
+        // Each loss resets the successful sample count.
+        self.healthy += 1;
         // If the next GET is not even due within the deadline, a
         // larger concurrency window could never increase useful demand.
         if self.healthy >= 4 && self.limit < self.ceiling && period < deadline {
@@ -185,7 +163,6 @@ impl Window {
             self.adjust(self.limit + 1);
         } else {
             self.replies = 0;
-            self.refusals = 0;
         }
     }
 }
@@ -200,7 +177,6 @@ pub(super) struct Latency {
 
 impl Latency {
     // Only verified hits or misses provide a service-time observation.
-    // Fast refusals would systematically bias this estimate down.
     pub(super) fn answer(&mut self, now: u64, elapsed: u64, budget: u64) -> bool {
         let fresh = now < self.valid_until;
         self.mean = if fresh {

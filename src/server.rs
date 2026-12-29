@@ -1,6 +1,6 @@
 //! One receiver, one query worker and one or two socket writers.
-//! Only the receiver allocates or retires credits. A refusal follows the same
-//! path as a GET, with its own bounded credits and no lookup.
+//! Only admitted GETs occupy queue slots. Each stays live until a writer
+//! reports completion or cancellation to the receiver.
 mod receive;
 mod send;
 mod wake;
@@ -13,7 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{
-            AtomicBool, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicUsize,
             Ordering::{AcqRel, Acquire},
         },
     },
@@ -30,7 +30,7 @@ use crate::{
     fixture::Snapshot,
     net::MAX_CONNECTIONS,
     transfer::Reads,
-    wire::{self, HEADER},
+    wire::HEADER,
 };
 use receive::Front;
 use send::Writer;
@@ -43,11 +43,6 @@ const BATCH: usize = 64;
 const CHANNEL_SPINS: usize = 1024;
 const RECEIVE_POLLS: usize = 32;
 const READ_BYTES: usize = 1024;
-const MIN_REQUEST: usize = wire::REQUEST + 1;
-const NAK_SLOTS: usize = READ_BYTES.div_ceil(MIN_REQUEST);
-// Global refusals between admission and writer pickup. Each stream also
-// has NAK_SLOTS until the last byte is written or the frame is canceled.
-const NAK_WINDOW: usize = 256;
 
 #[derive(Args, Debug)]
 pub struct Config {
@@ -102,12 +97,7 @@ impl Peer {
 struct Job {
     peer: Arc<Peer>,
     id: u64,
-    kind: Kind,
-}
-
-enum Kind {
-    Get(Option<u64>),
-    Reject,
+    key: Option<u64>,
 }
 
 struct Reply {
@@ -118,13 +108,11 @@ struct Reply {
 enum Frame {
     Value(Vec<u8>),
     Empty([u8; HEADER]),
-    Rejected([u8; HEADER]),
     Canceled,
 }
 
 struct Receipt {
     conn: usize,
-    nak: bool,
     sent: bool,
 }
 
@@ -147,7 +135,6 @@ struct Shared {
     cancel_pending: AtomicBool,
     blocked_buffers: AtomicUsize,
     blocked_streams: AtomicUsize,
-    picked_up: AtomicU64,
 }
 
 // A fatal error or panic must not leave a sibling parked in epoll_wait.
@@ -225,15 +212,15 @@ impl Server {
         );
         let reads = Reads::new(data, cfg.depth, cfg.buffers, size)?;
         let gets = cfg.admission.max_outstanding;
-        let (jobs, work) = bounded(gets + NAK_WINDOW);
-        let (receipts, done) = bounded(gets + cfg.max_connections * NAK_SLOTS);
+        let (jobs, work) = bounded(gets);
+        let (receipts, done) = bounded(gets);
         let (recycle, free) = bounded(cfg.buffers);
 
         let mut writers = Vec::with_capacity(cfg.writers);
         let mut replies = Vec::with_capacity(cfg.writers);
         for _ in 0..cfg.writers {
-            // All outstanding GETs and NAKs could belong to one writer.
-            let (tx, ready) = bounded(gets + NAK_WINDOW);
+            // All outstanding GETs could belong to one writer.
+            let (tx, ready) = bounded(gets);
             replies.push(tx);
             writers.push(Writer::new(
                 cfg.buffers,
@@ -256,7 +243,6 @@ impl Server {
             cancel_pending: AtomicBool::new(false),
             blocked_buffers: AtomicUsize::new(0),
             blocked_streams: AtomicUsize::new(0),
-            picked_up: AtomicU64::new(0),
         };
         Ok(Self {
             front,
@@ -308,7 +294,7 @@ impl Server {
             shared.blocked_buffers.load(Acquire) == 0 && shared.blocked_streams.load(Acquire) == 0,
             "blocked socket credits left at shutdown"
         );
-        self.front.finish(shared.picked_up.load(Acquire))?;
+        self.front.finish()?;
         let stats = Stats {
             rx: self.front.stats,
             query: self.worker.stats,

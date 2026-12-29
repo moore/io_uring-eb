@@ -108,12 +108,12 @@ can both watch the same file descriptor.
    64 connections per listener event. Each readable stream gets one
    read of up to 1,024 bytes. Partial GETs stay on the connection
    without taking a slot. The receiver decides each complete GET
-   immediately and enqueues a GET or a refusal in the same FIFO.
+   immediately and enqueues only admitted GETs.
 2. The [query worker](src/server/worker.rs) owns the index and the
    [file ring](src/transfer.rs). It reaps completions, processes up to
    64 jobs and submits independent positional reads together. A hit
-   with a nonempty value uses one read buffer. Misses, empty values
-   and NAKs need only a header. The worker passes all replies for a
+   with a nonempty value uses one read buffer. Misses and empty
+   values need only a header. The worker passes all replies for a
    stream to its assigned writer and wakes only writers that got work.
 3. Each [writer](src/server/send.rs) collects up to 64 replies per turn.
    It groups them by socket and gives each scheduled stream one send
@@ -129,13 +129,16 @@ can both watch the same file descriptor.
    The writer returns completed buffers to the worker and sends a
    receipt to the receiver for each complete or canceled frame.
 
-All channels are bounded. The job channel and each writer's reply
-channel fit the GET ceiling plus 256 refusals. All jobs could be
-destined for one writer. Writers share the same 256 refusal credits,
-buffer pool and blocked-buffer count. The receipt channel fits the GET ceiling
-plus 54 refusals per connection. The buffer return channel fits the
-whole pool. Each send already owns the credit for its destination.
-No thread waits for another to create space in a full channel.
+All channels are bounded. The job channel, each writer's reply channel
+and the shared receipt channel each fit the global GET ceiling. Even if
+all requests go to one writer, each admitted GET already has room for
+its next handoff. The return channel fits the entire file buffer pool.
+No thread needs to wait for space in a full channel.
+
+At the default 4,096-connection limit the receipt queue now reserves
+128 entries. The earlier protocol reserved 128 GET receipts plus 54
+refusal receipts per stream, or 221,312 entries. The job queue and
+each reply queue also shrink from 384 entries to 128.
 
 After a brief spin, an idle thread sleeps in `epoll_wait`. Each thread
 arms its own [eventfd](src/server/wake.rs) and rechecks its queues
@@ -148,8 +151,6 @@ wake the appropriate thread. No periodic timer drives admission.
 | Accepted connections | 4,096 | The peer disconnects and all receipts return. |
 | Admitted GETs | 32 initially, up to 128 | The receiver processes each GET receipt. |
 | GETs per connection | 16 | The same receipt returns the stream slot. |
-| NAKs awaiting writer pickup | 256 | The writer takes a refusal from the reply channel. |
-| Pending NAKs per connection | 54 | The receiver processes the NAK receipt. |
 | File reads in flight | 32 | A complete read or error is reaped. |
 | Read buffers | 64 | A finished or canceled value returns to the pool after the kernel releases it. |
 | Response buffer budget | 64 MiB | The fixed pool lasts for the server lifetime. |
@@ -166,7 +167,7 @@ At startup the server checks that `--buffers × (largest value + 13)`
 fits `--outbound` bytes. The defaults fit values up to **1,048,563 bytes**.
 For larger values, increase the budget or reduce the pool. File read
 depth must fit the pool and a single connection may hold at most half
-the buffers. Empty hits, misses and rejection replies use inline headers.
+the buffers. Empty hits and misses use inline headers.
 
 Short or interrupted file reads are resubmitted before the worker
 can sleep. On disconnect the receiver stops reading, the worker cancels
@@ -183,40 +184,33 @@ even with spare admission credits. The server refuses new arrivals
 until a buffer can make progress. It uses counters updated on writes and
 completions, without looking up a key or reading the clock.
 
-A refusal goes through the same FIFO as a GET. The worker skips lookup
-and file I/O and sends the writer a 13-byte `Rejected` header with the
-original ID. If no read buffer or ring slot is available, the worker
-holds admitted GETs in order and keeps forwarding NAKs. The held GETs
-still count against admission. A NAK cannot bypass a partial frame or
-bytes already in TCP. Its receipt never retires a GET or reads the clock.
+The receiver **consumes the frame and sends nothing**. It keeps
+parsing later requests, including any remaining in the same read.
+A refusal creates no job, lookup, writer wakeup, reply or receipt.
+This leaves send capacity for answers. A refused GET has no retirement
+and never triggers a policy clock read. If the global limit is reached,
+the admission controller can still record pressure for its next update.
 
-The smallest valid request is 19 bytes. If the first byte of a read
-finishes a partial request, the remaining 1,023 bytes can contain at
-most 53 more. The server therefore reserves 54 header slots separately
-from GET capacity. With fewer slots free, it reads at most 19 bytes per
-free slot. With none free it stops reading that stream until a header
-finishes and its receipt arrives. Other clients can continue.
+If the ring or file buffers are temporarily full, the worker holds
+already admitted GETs in order. They retain their admission slots.
+The worker can still cancel work from disconnected streams.
 
-There is also a global limit of 256 refusals awaiting writer pickup.
-Before reading a stream the receiver checks that 54 credits remain.
-If fewer are available, it leaves the bytes in TCP and tries again
-after the writer makes progress. Once the writer picks up a NAK, a
-slow peer can hold only its own stream slots.
-
-The final counters distinguish capacity refusals (`rejected_full`) from
-zero budgets (`expired_on_arrival`). `rejected_blocked` counts the subset
-of capacity refusals caused by either output check. `max_queued` samples
-the shared job FIFO plus held GETs, including refusals in the FIFO.
-`max_outstanding` counts admitted GETs alone. `max_naks_to_writer`
-records the largest estimated number of refusals awaiting pickup and
-`nak_window_stalls` counts deferred read attempts. These replace the
-former early-write counter `naks_before_dispatch`.
+`rejected_full` counts capacity refusals. Its subset `rejected_blocked`
+counts refusals with blocked output on the stream or across the pool.
+`expired_on_arrival` counts zero budgets separately. `max_queued` samples
+the job FIFO and held GETs. `max_outstanding` covers the whole admitted pipeline.
 `blocked_writes` counts would-block events. `max_blocked_streams` and
 `max_blocked_buffers` record the peak counts of each.
 
-Capacity and zero-budget refusals together equal `naks_sent` plus
-`naks_canceled`. Cancellation means the stream closed before the server
-finished writing a refusal. Only admitted GETs contribute to `retired`.
+A fully drained server run must satisfy both identities.
+
+- `received = admitted + rejected_full + expired_on_arrival`
+- `retired = admitted = completed + canceled`
+
+The client sees only a missing ID. It cannot distinguish a refusal
+from a slow reply before its deadline. Compare server counters with
+client totals only after a clean drain. A disconnect, cancellation or
+an answer still in flight can also leave an ID unanswered.
 
 ## How the sender reacts
 
@@ -259,7 +253,7 @@ worker-wide benchmark modeled a different source of demand.
    total delay. The estimate adds the remaining backoff to a smoothed
    time from write to verified hit or miss, including late answers.
    The first answer initializes the average. Each later sample gets
-   weight 1/8. A NAK contributes no RTT sample. After the longer of
+   weight 1/8. Silence contributes no sample. After the longer of
    100 ms or four budgets without a new answer, the estimate expires
    and only known pacing counts until another measurement arrives.
 3. If the estimate reaches the remaining budget, the generator counts
@@ -283,22 +277,23 @@ estimated round trip costs 2.1 ms. The generator declines the GET
 locally. With a 1 ms pause and the same estimate, it can wait, recheck
 and send with about 1 ms remaining.
 
-### How a NAK or timeout changes the window
+### How a timeout changes the window
 
 Each client starts with room for one local write, up to `--max-live`.
-A timeout halves the window, rounding down. With more than one slot,
-the client samples at least 64 timely replies or one window, whichever
-is larger. At 5% NAKs or above, it removes one quarter of the slots,
-rounding the cut up. Four consecutive samples below 1% NAKs earn one
-slot if another GET can become due within the deadline.
+When a deadline expires or a reply first arrives late, the client
+removes one quarter of its slots, rounding the cut up with a floor
+of one remaining slot. A window of 16 falls to 12. A window of three
+falls to two. The first loss covers all requests already sent on
+that stream. The client starts a fresh
+count of timely replies. Four consecutive groups of 64 timely replies
+(or a full window per group if larger) earn one slot if another GET
+can become due within the deadline.
 
-At **one slot**, the client increases the time between sends. A NAK
-multiplies the longer of the current interval and the measured NAK
-round trip by 4/3. A timeout doubles the longer of the interval and
-the deadline. The nominal interval is capped at the largest of one
-second, two normal intervals and two deadlines. Each client adds
-independent jitter of up to ±50% to spread out probes while respecting
-its own demand ceiling.
+At **one slot**, a timeout doubles the longest of the current interval,
+the interval implied by demand and the deadline. The nominal interval
+is capped at the largest of one second, two normal intervals and two
+deadlines. Each client adds independent jitter of up to ±50% to spread
+out probes while respecting its own demand ceiling.
 
 Only a timely hit or miss can speed up sending. The client chooses
 one of three steps, in order.
@@ -316,20 +311,20 @@ one of three steps, in order.
 3. **Other timely answers.** Shorten the interval by one sixteenth.
 
 Extra pacing ends once the interval falls to the normal send period.
-The [recovery tests](docs/network.md#recovery-after-a-burst) compare
+The [earlier recovery tests](docs/network.md#recovery-after-a-burst) compare
 these signals with the direction of the RTT trend.
 
 A window adjustment records the last ID already sent on that stream.
 Older responses still resolve their requests but cannot repeatedly
-reduce or regrow the window. A timeout followed by a late NAK counts
-as one timeout with a late refusal. It causes only one backoff.
+reduce or regrow the window. A timeout followed by a late answer
+counts as one timeout. It causes only one backoff.
 
 [Step through the pacing example](docs/get-lifecycle.html#pacing)
 to see when the generator assigns an ID and charges the pause.
 
 The [Python example](examples/retire.py) is a separate synchronous
-client. It sends one group at a time within a shared call deadline,
-shrinks its group on refusal and closes the stream on timeout.
+client. It sends a single batch per call and closes the stream if
+any reply misses the shared deadline.
 
 ## What the client measures
 
@@ -345,32 +340,43 @@ window before a submission is possible is measured separately.
 | `rtt_rejected` | Subset of `local_rejected` where the pause left a positive wire budget too short for the estimated round trip. |
 | `sent`, `send_rate` | GETs started by a write and their rate per second. |
 | `hits`, `misses`, `goodput` | Verified timely answers and their combined rate per second. |
-| `rejected` | Timely server NAKs. |
 | `timeouts` | Late replies plus requests unanswered after the final drain. |
-| `late`, `late_naks` | All late replies and the subset that were refusals. |
+| `late`, `unanswered` | Verified late answers and IDs without a reply after the final drain, respectively. |
 | `p50_us`, `p99_us`, `p999_us` | Submission to complete answer for timely hits and misses. |
 | `answer_p99_us` | All verified hits and misses including late ones, with pacing. |
 | `wire_answer_p99_us` | Same answers, measured from socket write to complete reply. |
-| `nak_p50_us`, `nak_p99_us` | Submission to complete refusal, including late NAKs. |
 | `paced_gets`, `pacing_ns` | Sent GETs delayed by pacing and their combined delay. |
 | `window_wait_pct` | Share of virtual-client time waiting for room or a scheduled backoff to finish. |
 
-For each phase, `sent = hits + misses + rejected + timeouts` and
+For each phase, `sent = hits + misses + timeouts` and
 `sent + local_rejected ≤ target`. Any gap includes unissued demand
 when windows or the generator could not keep up. `window_wait_ns`
 sums observed waits across clients. Its percentage denominator is the
 phase duration times the virtual client count.
 
-The `client` row reports `nak_cuts` and `timeout_cuts` for window
-reductions and `nak_delays` and `timeout_delays` for pacing at one
-slot. `probe_recoveries` and `rtt_recoveries` count accelerated
-recovery after a fast probe or a low smoothed RTT. `naks` includes
-late refusals. `sent_per_stream` is in connection order. Each client
-independently generates the miss pattern, staggered by client index.
-The default is one miss every 20 GETs.
+The `client` row reports `timeout_cuts` (also `window_cuts`) for
+window reductions and `timeout_delays` for pacing at one slot.
+`probe_recoveries` and `rtt_recoveries` count accelerated recovery
+after a fast probe or a low smoothed RTT. `sent_per_stream` is in
+connection order. Each client independently generates the miss pattern,
+staggered by client index. The default is one miss every 20 GETs.
 
-See [4,000 independent clients](docs/network.md#independent-clients)
-for the results with the current policy.
+`peak_live_total` counts unexpired requests across all generator
+threads. `sum_worker_peaks` sums each thread's peak live count, which
+may occur at different times. Neither includes requests that have
+already expired. After the last deadline and any partial writes, the
+benchmark allows up to 20 ms for late replies. This drain never extends
+a request's budget.
+
+See the [release comparison](docs/network.md#silent-refusals) for
+throughput, accepted p99, timeouts and sends per 1,000 timely answers
+at eight to 4,000 clients.
+
+## Historical benchmarks
+
+The following two studies and the [earlier network measurements](docs/network.md)
+used explicit refusals. Their request accounting and pacing rules describe
+those builds. See [Refusing a GET](#refusing-a-get) for current behavior.
 
 ## Window pacing experiment
 

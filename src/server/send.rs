@@ -22,7 +22,7 @@ impl Frame {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Value(data) => data,
-            Self::Empty(header) | Self::Rejected(header) => header,
+            Self::Empty(header) => header,
             Self::Canceled => unreachable!("canceled GET cannot be queued for writing"),
         }
     }
@@ -162,14 +162,10 @@ impl Writer {
 
     pub(super) fn collect(&mut self, shared: &Shared) -> Result<bool> {
         let count = self.ready.len().min(BATCH);
-        let mut picked_up = 0;
         for _ in 0..count {
             let Ok(reply) = self.ready.try_recv() else {
                 break;
             };
-            if matches!(reply.frame, Frame::Rejected(_)) {
-                picked_up += 1;
-            }
             if matches!(reply.frame, Frame::Canceled) || reply.peer.closed.load(Acquire) {
                 self.release(reply, false)?;
                 continue;
@@ -186,23 +182,17 @@ impl Writer {
             }
             self.outputs[id].ready.push_back(reply);
         }
-        if picked_up != 0 {
-            // Release only the global transit credits. The socket still owns
-            // a separate slot for each unsent refusal.
-            shared.picked_up.fetch_add(picked_up, Release);
-        }
         Ok(count != 0)
     }
 
     fn release(&mut self, reply: Reply, sent: bool) -> Result<()> {
         let conn = reply.peer.id;
         drop(reply.peer);
-        let nak = matches!(reply.frame, Frame::Rejected(_));
         if let Frame::Value(data) = reply.frame {
             deliver(&self.recycle, data)?;
             self.recycled = true;
         }
-        deliver(&self.receipts, Receipt { conn, nak, sent })?;
+        deliver(&self.receipts, Receipt { conn, sent })?;
         self.retired = true;
         Ok(())
     }

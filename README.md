@@ -16,19 +16,22 @@ Each client enforces its own deadline. A slow GET may finish on the server
 after the client stops waiting. Only a complete, verified hit or confirmed
 miss received on time counts toward useful throughput.
 
-When the server refuses a GET, it sends a 13-byte **NAK** (`Rejected`)
-with its ID. NAKs have their own capacity and skip lookup and file I/O.
+**The server silently drops GETs it cannot admit.** A refusal adds no
+query work or reply traffic. A missing reply leaves the outcome unknown.
+Only a verified miss tells the caller that a key is absent.
+
 Each benchmark connection represents one independent virtual client.
-It responds to NAKs and timeouts by reducing its window. At one live
-GET it can still slow down by pacing its next send. The client checks
+It releases a slot on a complete reply or expiry. A timeout removes
+a quarter of the window, rounded up, once per group already in flight.
+At one slot it doubles the nominal interval between sends. The client checks
 the remaining pause plus expected round-trip time against its budget
 before sending. A low average round-trip time lets the client speed
 up again. There are no automatic retries.
 
 [How a GET works](DESIGN.md) · [Reactor and slow-client tests](docs/network.md) ·
-[4,000 independent clients](docs/network.md#independent-clients) ·
+[Silent refusal benchmarks](docs/network.md#silent-refusals) ·
 [Earlier window pacing results](DESIGN.md#window-pacing-experiment) ·
-[NAK experiment](DESIGN.md#nak-experiment) ·
+[Silent refusals and sender backoff](DESIGN.md#refusing-a-get) ·
 [Step through two GETs](docs/get-lifecycle.html) ·
 [File and wire formats](SPEC.md)
 
@@ -51,7 +54,7 @@ The lookup check allows 100 ms per batch. The benchmark targets
 **20k → 450k → 20k GETs/s** in total across eight connections, with
 4 KiB values. Each virtual client has **2 ms including congestion
 pacing and the complete reply**. The example shows local rejections,
-actual sends, timely answers, server NAKs and timeouts. Answer p99
+actual sends, timely answers, late answers and timeouts. Answer p99
 includes late hits and misses.
 
 To see how a tighter server target changes the limit, run
@@ -89,8 +92,8 @@ accepting another. Check `ulimit -n` on both ends before a large test.
 The default server starts at 32 GETs, allows up to 128 globally and 16
 per connection, and targets 700 µs of **estimated mean time from admission
 to retirement**. Tune these with `--initial-limit`, `--max-outstanding`,
-`--per-connection` and `--target-us`. Rejection replies are automatic.
-Remove `--reject-overload` from older launch commands.
+`--per-connection` and `--target-us`. Refusals are counted in the server's
+final summary under `rejected_full` and `expired_on_arrival`.
 
 ### Socket writers
 
@@ -125,7 +128,7 @@ these sockets. At the peak each client gets 175 GETs/s. Check that
 `largest_write_gets` is 1 and `grouped_gets` is 0. Loopback simulates
 independent demand on one host. It cannot reproduce 4,000 physical
 machines or their network paths. See the
-[recovery measurements](docs/network.md#recovery-after-a-burst).
+[earlier recovery measurements](docs/network.md#recovery-after-a-burst).
 
 A client with enough of its own demand can send several GETs in one
 write. `--batch-size` and `--max-live` both default to 16. Use
@@ -143,10 +146,12 @@ Compare `goodput` with `send_rate` and the requested `load`.
 `local_rejected` counts GETs that the generator predicted would miss
 the deadline. These use no wire ID and contribute nothing to `sent`.
 `rtt_rejected` is the subset that could afford the pause alone.
-`rejected` counts timely server NAKs. `timeouts` includes late and
-unanswered requests. `answer_p99_us` includes congestion pacing,
-while `wire_answer_p99_us` measures the write through the complete
-answer. [Measurement details](DESIGN.md#what-the-client-measures)
+`timeouts` combines `late` and `unanswered`. An unanswered GET may
+have been refused or may still be in flight when the client stops.
+`answer_p99_us` includes pacing and all verified answers, even late
+ones. `wire_answer_p99_us` measures the same answers from the first
+write through the complete reply.
+[Measurement details](DESIGN.md#what-the-client-measures)
 
 ### Try slow clients
 
@@ -160,8 +165,8 @@ python3 scripts/slow_streams.py --connections 4096 --busy 8
 ```
 
 Each slow stream sends one 26-byte request in four pieces and reads
-the response in stages. The second run keeps eight of the streams busy
-with the benchmark. The output separates slow responses, fast timely
+any response in stages. The second run keeps eight streams busy with the
+benchmark. The output reports slow hits, unanswered GETs, fast timely
 GETs/s, fast answer p99 and server process CPU use as a percentage of
 one core. This unpinned run can show more than 100% across threads.
 A stalled reader can hold an admitted GET and its buffer until output
@@ -193,11 +198,9 @@ PY
 
 The first batch returns coffee, a miss and coffee again. The second
 returns tea and an empty hit. This synchronous example sends at most
-16 GETs at once and matches replies by ID. A `Reply("rejected")`
-reduces `db.window`. Later calls split into smaller writes as needed.
-Each call shares a 2 ms budget after connection setup, including all
-groups in the call. A timeout fails the batch and closes
-the stream. The outcome is unknown. Use a fresh connection for later
+16 GETs at once and matches replies by ID. Each call shares a 2 ms
+budget after connection setup. A single missing answer causes the
+batch to time out and closes the stream. Use a fresh connection for later
 work. Reserve `get` and `bench` for fixtures generated by `build` because
 they check the generated byte pattern.
 
@@ -214,6 +217,13 @@ cargo test --locked --release -- --include-ignored --test-threads=1
 The last command includes real TCP and `io_uring` tests.
 
 ## Earlier experiments
+
+The earlier protocol at `3eab77c` used a 13-byte negative acknowledgment
+(NAK) for each refusal. Current clients accept only hits and misses.
+Upgrade servers first. Consumers of benchmark JSON should use
+`sent = hits + misses + timeouts`. The old `rejected` field and NAK
+counters are gone. Server refusal counts and local generator rejections
+are separate measurements.
 
 The earlier generator at `95c56fc` scheduled starts independently of
 send capacity. Its deadlines included local waiting. Remove `--backlog`

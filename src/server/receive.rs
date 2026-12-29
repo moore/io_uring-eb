@@ -14,10 +14,7 @@ use rustix::event::Timespec;
 use serde::Serialize;
 use slab::Slab;
 
-use super::{
-    BATCH, Config, Job, Kind, MIN_REQUEST, NAK_SLOTS, NAK_WINDOW, Peer, READ_BYTES, Receipt,
-    Shared, deliver,
-};
+use super::{BATCH, Config, Job, Peer, READ_BYTES, Receipt, Shared, deliver};
 use crate::{
     admission::Admission,
     net::{Interest, Reactor},
@@ -35,11 +32,6 @@ pub(super) struct Stats {
     pub expired_on_arrival: u64,
     pub rejected_full: u64,
     pub rejected_blocked: u64,
-    pub naks_sent: u64,
-    pub naks_canceled: u64,
-    pub max_pending_naks: usize,
-    pub max_naks_to_writer: usize,
-    pub nak_window_stalls: u64,
     pub max_connections: usize,
     pub fd_limit_pauses: u64,
     pub completed: u64,
@@ -53,19 +45,6 @@ pub(super) struct Connection {
     pub input: Vec<u8>,
     disconnected: bool,
     pub outstanding: usize,
-    pub pending_naks: usize,
-}
-
-impl Connection {
-    pub(super) fn read_size(&self) -> usize {
-        // The first byte may finish an earlier GET. Every subsequent GET
-        // needs at least MIN_REQUEST bytes, even with a one-byte key.
-        ((NAK_SLOTS - self.pending_naks) * MIN_REQUEST).min(READ_BYTES)
-    }
-
-    fn drained(&self) -> bool {
-        self.pending_naks == 0 && self.outstanding == 0
-    }
 }
 
 pub(super) struct Front {
@@ -163,7 +142,6 @@ impl Front {
                 input: Vec::new(),
                 disconnected: false,
                 outstanding: 0,
-                pending_naks: 0,
             });
             self.accepted += 1;
             self.stats.max_connections = self.stats.max_connections.max(self.conns.len());
@@ -178,15 +156,13 @@ impl Front {
         if c.disconnected {
             return Ok(());
         }
-        if c.pending_naks < NAK_SLOTS {
-            self.reactor.remove(&c.peer.stream)?;
-        }
+        self.reactor.remove(&c.peer.stream)?;
         c.disconnected = true;
         c.peer.close();
-        if c.drained() {
+        if c.outstanding == 0 {
             self.conns.remove(conn);
             self.waiting_for_fd = false;
-        } else if c.outstanding != 0 {
+        } else {
             // A closed GET may be waiting behind a completely stalled pool.
             shared.cancel_pending.store(true, Release);
             shared.query.notify();
@@ -196,35 +172,22 @@ impl Front {
 
     pub(super) fn retire(&mut self, shared: &Shared) -> Result<()> {
         for _ in 0..BATCH * 4 {
-            let Ok(Receipt { conn, nak, sent }) = self.receipts.try_recv() else {
+            let Ok(Receipt { conn, sent }) = self.receipts.try_recv() else {
                 break;
             };
             if !sent {
                 self.disconnect(conn, shared)?;
             }
             let c = &mut self.conns[conn];
-            if nak {
-                if c.pending_naks == NAK_SLOTS && !c.disconnected {
-                    self.reactor.add(&c.peer.stream, conn)?;
-                }
-                c.pending_naks -= 1;
-                if sent {
-                    self.stats.naks_sent += 1;
-                } else {
-                    self.stats.naks_canceled += 1;
-                }
+            c.outstanding -= 1;
+            self.admission.retire();
+            if sent {
+                self.stats.completed += 1;
             } else {
-                c.outstanding -= 1;
-                self.admission.retire();
-                if sent {
-                    self.stats.completed += 1;
-                } else {
-                    self.stats.canceled += 1;
-                }
+                self.stats.canceled += 1;
             }
-            // The ID is safe to reuse only after the writer has given back
-            // every credit, including any outstanding file read and NAK.
-            if c.disconnected && c.drained() {
+            // A disconnected ID cannot be reused while a GET still owns it.
+            if c.disconnected && c.outstanding == 0 {
                 self.conns.remove(conn);
                 self.waiting_for_fd = false;
             }
@@ -234,59 +197,40 @@ impl Front {
 
     pub(super) fn admit(&mut self, conn: usize, req: Request, shared: &Shared) -> Result<()> {
         self.stats.received += 1;
+        // A refusal consumes the input frame but creates no job, receipt
+        // or socket write. Continue parsing later frames on this connection.
+        if req.budget == 0 {
+            self.stats.expired_on_arrival += 1;
+            return Ok(());
+        }
         let c = &mut self.conns[conn];
         let blocked = c.peer.blocked.load(Acquire)
             || shared.blocked_buffers.load(Acquire) >= self.cfg.buffers;
-        let room = !blocked && c.outstanding < self.per_stream;
-        let kind = if req.budget != 0 && self.admission.admit(room) {
-            c.outstanding += 1;
-            self.stats.admitted += 1;
-            self.stats.max_outstanding =
-                self.stats.max_outstanding.max(self.admission.outstanding());
-            Kind::Get(req.key)
-        } else {
-            if req.budget == 0 {
-                self.stats.expired_on_arrival += 1;
-            } else {
-                self.stats.rejected_full += 1;
-                self.stats.rejected_blocked += u64::from(blocked);
-            }
-            debug_assert!(c.pending_naks < NAK_SLOTS);
-            c.pending_naks += 1;
-            self.stats.max_pending_naks = self.stats.max_pending_naks.max(c.pending_naks);
-            if c.pending_naks == NAK_SLOTS {
-                self.reactor.remove(&c.peer.stream)?;
-            }
-            Kind::Reject
-        };
+        if !self
+            .admission
+            .admit(!blocked && c.outstanding < self.per_stream)
+        {
+            self.stats.rejected_full += 1;
+            self.stats.rejected_blocked += u64::from(blocked);
+            return Ok(());
+        }
+        c.outstanding += 1;
+        self.stats.admitted += 1;
+        self.stats.max_outstanding = self.stats.max_outstanding.max(self.admission.outstanding());
         deliver(
             &self.jobs,
             Job {
                 peer: Arc::clone(&c.peer),
                 id: req.id,
-                kind,
+                key: req.key,
             },
         )
     }
 
-    fn refusals(&self) -> u64 {
-        self.stats.rejected_full + self.stats.expired_on_arrival
-    }
-
     pub(super) fn receive(&mut self, conn: usize, shared: &Shared) -> Result<()> {
-        // Reserve enough global refusal credits even if this entire read
-        // has to be rejected. Level-triggered epoll will report it again.
-        let before = self.refusals();
-        let pending = (before - shared.picked_up.load(Acquire)) as usize;
-        if pending + NAK_SLOTS > NAK_WINDOW {
-            self.stats.nak_window_stalls += 1;
-            return Ok(());
-        }
         let mut buf = [0; READ_BYTES];
         let c = &mut self.conns[conn];
-        let size = c.read_size();
-        debug_assert!(size > 0);
-        match (&c.peer.stream).read(&mut buf[..size]) {
+        match (&c.peer.stream).read(&mut buf) {
             Ok(0) => return self.disconnect(conn, shared),
             Ok(n) => c.input.extend_from_slice(&buf[..n]),
             Err(e)
@@ -314,8 +258,6 @@ impl Front {
             }
         }
         self.conns[conn].input.drain(..pos);
-        let added = (self.refusals() - before) as usize;
-        self.stats.max_naks_to_writer = self.stats.max_naks_to_writer.max(pending + added);
         Ok(())
     }
 
@@ -346,7 +288,7 @@ impl Front {
                     !self.receipts.is_empty() || shared.stopping.load(Acquire)
                 })?;
             }
-            let before = self.stats.received;
+            let before = self.stats.admitted;
             for event in &events {
                 let id = event.data.u64() as usize;
                 let flags = event.flags;
@@ -358,7 +300,7 @@ impl Front {
                     self.disconnect(id, shared)?;
                 }
             }
-            if self.stats.received != before {
+            if self.stats.admitted != before {
                 shared.query.notify();
                 spins = super::RECEIVE_POLLS;
             }
@@ -366,15 +308,16 @@ impl Front {
         Ok(())
     }
 
-    pub(super) fn finish(&self, picked_up: u64) -> Result<()> {
+    pub(super) fn finish(&self) -> Result<()> {
         ensure!(
             self.conns.is_empty()
                 && self.receipts.is_empty()
                 && self.admission.outstanding() == 0
                 && self.stats.admitted == self.stats.completed + self.stats.canceled
-                && self.stats.received == self.stats.admitted + self.refusals()
-                && self.refusals() == self.stats.naks_sent + self.stats.naks_canceled
-                && self.refusals() == picked_up,
+                && self.stats.received
+                    == self.stats.admitted
+                        + self.stats.rejected_full
+                        + self.stats.expired_on_arrival,
             "unreconciled receiver credits"
         );
         Ok(())

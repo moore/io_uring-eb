@@ -54,8 +54,6 @@ class Connection:
             self.stream.close()
             raise
         self.next_id = 1
-        self.window = MAX_WINDOW
-        self._good = 0
 
     def __enter__(self):
         return self
@@ -98,41 +96,25 @@ class Connection:
         first = self.next_id
         replies = [None] * len(keys)
         try:
-            start_index = 0
-            while start_index < len(keys):
-                # Send only new IDs. All groups share the original deadline.
-                stop = min(start_index + self.window, len(keys))
-                group = range(start_index, stop)
-                budget = remaining() // 1000
-                if not budget:
-                    raise TimeoutError("insufficient time to send another GET")
-                request = b"".join(QUERY.pack(first + i, budget, 8, keys[i]) for i in group)
-                self.next_id += len(group)
-                self.stream.settimeout(remaining() / 1e9)
-                self.stream.sendall(request)
-                refused = False
-                for _ in group:
-                    ident, status, size = HEADER.unpack(read_exactly(HEADER.size))
-                    i = ident - first
-                    if i not in group or replies[i] is not None:
-                        raise ValueError("unknown or duplicate reply ID")
-                    if status > 2 or size > MAX_BODY or (status != 0 and size):
-                        raise ValueError("invalid reply status or length")
-                    if status == 0:
-                        replies[i] = Reply("hit", read_exactly(size))
-                    else:
-                        refused |= status == 2
-                        replies[i] = Reply("miss" if status == 1 else "rejected")
-                remaining()  # A complete but late frame still fails the deadline.
-                if refused:
-                    self.window = max(1, len(group) - max(1, len(group) // 4))
-                    self._good = 0
-                elif self.window < MAX_WINDOW:
-                    self._good += len(group)
-                    if self._good >= MAX_WINDOW:
-                        self._good -= MAX_WINDOW
-                        self.window += 1
-                start_index = stop
+            budget = remaining() // 1000
+            if not budget:
+                raise TimeoutError("insufficient time to send the batch")
+            request = b"".join(QUERY.pack(first + i, budget, 8, key)
+                               for i, key in enumerate(keys))
+            self.next_id += len(keys)
+            self.stream.settimeout(remaining() / 1e9)
+            self.stream.sendall(request)
+            # A missing ID may have been refused. Do not infer a miss or
+            # extend the shared deadline as other answers arrive.
+            for _ in keys:
+                ident, status, size = HEADER.unpack(read_exactly(HEADER.size))
+                i = ident - first
+                if not 0 <= i < len(keys) or replies[i] is not None:
+                    raise ValueError("unknown or duplicate reply ID")
+                if status not in (0, 1) or size > MAX_BODY or (status != 0 and size):
+                    raise ValueError("invalid reply status or length")
+                replies[i] = Reply("hit", read_exactly(size)) if status == 0 else Reply("miss")
+            remaining()  # A complete but late frame still fails the deadline.
             return replies
         except BaseException:
             # A partial frame or a late reply must never leak into the next call.
@@ -195,35 +177,36 @@ def demo(binary, path, target_us=None):
 
 def report(phases, final, client):
     ctrl, stats = final["admission"], final["stats"]
+    refused = stats["rejected_full"] + stats["expired_on_arrival"]
     if (not stats["admitted"] or sum(p["sent"] for p in phases) != stats["received"]
             or sum(p["local_rejected"] for p in phases) != client["local_rejected"]
             or sum(p["rtt_rejected"] for p in phases) != client["rtt_rejected"]
-            or stats["received"] != stats["admitted"] + stats["rejected_full"]
-            or stats["rejected_full"] != stats["naks_sent"] or stats["naks_canceled"]
-            or stats["naks_sent"] != client["naks"] or client["unanswered"]
-            or sum(p["rejected"] + p["late_naks"] for p in phases) != client["naks"]
+            or stats["received"] != stats["admitted"] + refused
+            or stats["completed"] != stats["admitted"]
+            or sum(p["unanswered"] for p in phases) != client["unanswered"]
+            or client["unanswered"] != refused
             or stats["admitted"] != client["verified_hits"] + client["verified_misses"]
             or ctrl["retired"] != stats["admitted"] or ctrl["outstanding"]
             or ctrl["clock_reads"] != 2 * ctrl["drains"] + ctrl["count_windows"]
             or stats["io_errors"] or stats["framing_errors"] or stats["canceled"]):
         raise RuntimeError("server counters did not reconcile")
     print("\n4 KiB values, 2 ms including backoff, one second per phase")
-    print("  target     local      sent    timely    of sent      NAKs   timeout   window wait    answer p99")
+    print("  target     local      sent    timely    of sent      late   timeout   window wait    answer p99")
     for p in phases:
         good = p["hits"] + p["misses"]
-        if (good + p["rejected"] + p["timeouts"] != p["sent"]
+        if (good + p["timeouts"] != p["sent"]
                 or not 0 <= p["rtt_rejected"] <= p["local_rejected"] <= p["target"] - p["sent"]
                 or p["late"] + p["unanswered"] != p["timeouts"]
-                or p["late_naks"] > p["late"] or not 0 <= p["window_wait_pct"] <= 100):
+                or not 0 <= p["window_wait_pct"] <= 100):
             raise RuntimeError("client counters did not reconcile")
         timely = f'{good / p["sent"]:.2%}' if p["sent"] else "—"
         p99 = "—" if p["answer_p99_us"] is None else f'{p["answer_p99_us"]:,.1f} µs'
         print(f'{p["target"]:8,d}  {p["local_rejected"]:8,d}  {p["sent"]:8,d}  {good:8,d}  {timely:>9}'
-              f'  {p["rejected"]:9,d}  {p["timeouts"]:8,d}'
+              f'  {p["late"]:8,d}  {p["timeouts"]:8,d}'
               f'  {p["window_wait_pct"]:10.2f}%  {p99:>12}')
     print(f'Local counts requests declined before sending. The RTT estimate accounted for '
           f'{client["rtt_rejected"]:,} of them.')
-    print("NAKs are timely server refusals.")
+    print("Timeouts include late answers and requests that never got a reply.")
     print("Window wait is the share of client time waiting for capacity or backoff.")
     print("Answer p99 includes pacing and late hits and misses.")
     mean_us = ctrl["estimated_total_us"] / ctrl["retired"]
@@ -233,13 +216,13 @@ def report(phases, final, client):
           f'{ctrl["highest"]} and ended at {ctrl["limit"]} GETs '
           f'({ctrl["increases"]:,} increases, {ctrl["decreases"]:,} decreases).')
     print(f'{stats["received"]:,} received, {ctrl["retired"]:,} retired, '
-          f'{client["naks"]:,} NAKs including late replies, {client["unanswered"]:,} unanswered.')
+          f'{refused:,} silently refused, {client["unanswered"]:,} unanswered.')
     print(f'Client windows shrank {client["window_cuts"]:,} times and '
           f'grew {client["window_increases"]:,} times. '
-          f'The smallest ended at {client["final_min_window"]} GETs.')
-    if client["nak_delays"] or client["timeout_delays"]:
-        print(f'At one slot, clients slowed after {client["nak_delays"]:,} NAKs and '
-              f'{client["timeout_delays"]:,} timeouts. Faster recovery followed '
+          f'Minimum final window {client["final_min_window"]:,}.')
+    if client["timeout_delays"]:
+        print(f'At one slot, clients slowed after {client["timeout_delays"]:,} timeouts. '
+              f'Faster recovery followed '
               f'{client["probe_recoveries"]:,} fast probes and '
               f'{client["rtt_recoveries"]:,} low RTT estimates.')
     print(f'{ctrl["drains"]:,} drains, {ctrl["count_windows"]:,} windows of '
