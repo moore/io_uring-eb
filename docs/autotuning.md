@@ -42,19 +42,35 @@ clients on server siblings, even on a larger host. On smaller machines
 use `--server-cores N` to change the affinity budget for every variant.
 Leave a core for generators or use `--share-cpus` to put them on
 server cores, preferring siblings. Sharing can move the bottleneck to
-the generator. Each trial records both CPU lists. Use `--warm` for an identical warmup
+the generator. Each trial records both CPU lists. When cores permit,
+the runner normally pins service roles to separate cores. With
+`--no-server-pinning`, Linux schedules all service threads within
+the same server mask. Production leaves placement to Linux. To test
+placement itself, use two labels for the same binary and options,
+and add `--unpin-variant NAME` for just the unpinned label. This test
+requires enough physical cores to pin every server role separately.
+
+Use `--warm` for an identical warmup
 phase before a single steady phase, and omit it to measure startup and
 convergence. For a spike the comparison uses the middle phase, retaining
 the other phases for recovery analysis.
 
 The case table in [the runner](../scripts/tune.py) defines the load and
 the reserved validation scenarios. The storage cases ask Linux to evict
-only a freshly generated disposable data file. Check observed disk read
-bytes before interpreting results as storage-bound. No machine-wide
+only the generated disposable data file before each run. The `storage`
+and `cold` files are 256 MiB each. The `disk` case repeats `storage`
+with a 1 GiB file. Run these without `--warm`. Check observed disk read
+bytes before interpreting results as storage-bound. `disk_bytes`
+includes startup and ends 100 ms before the end of the measured phase.
+`sample_read_bytes` covers only the middle interval used for CPU. No machine-wide
 cache clearing or privileged CPU configuration is needed.
 
 The runner writes compressed per-trial JSON, including 100 ms client bins,
-and a compact CSV. The CPU column estimates scheduled server cores from
+and a compact CSV. From the short-drain check onward, `client_ready_ms`
+estimates client launch, TCP setup and generator startup for multi-thread
+clients. It ends when the runner identifies and places the generator
+threads. Server startup ends when the server reports its listen address.
+The CPU column estimates scheduled server cores from
 per-thread schedstat over the middle of the measured phase, excluding
 100 ms at each edge. CPU includes speculative polling. The single-stream
 case approximates startup with the client launch. Server counters cover
@@ -228,23 +244,29 @@ ratio of usable cores to service threads. Cap the time at the latency
 target and divide by the cost of one check to obtain a ceiling in
 polls. Without measurements or a second core, park immediately.
 
-After doing work, try a bounded number of checks. Count a hit if work
-returns before the thread parks. At the end of a sample of gaps, compare
+The receiver uses the epoll cost. The query worker and each writer
+use the channel cost. All have separate local state. After doing work,
+try a bounded number of checks. Count a hit if work returns before the
+thread parks. Continuous channel work never enters a gap. Take the
+integer square root of the ceiling as the number of gaps per sample,
+with a minimum of two. At the end of each sample, compare
 the number of checks spent with the number of hits times the cost of one
 wake in checks. Double a profitable budget up to the ceiling, otherwise
 halve it. Use a full trial once per sample so a short budget can still
 discover a longer gap. The poll count of an individual gap needs no
 timestamps.
 
-The final `receiver_idle` report gives the limit, the last budget, the
-number of checks, hits and decisions. A park is an attempt to sleep.
+The final `receiver_idle`, `query_idle` and `writer_idle` reports give the
+ceiling, last budget, number of checks, hits and decisions. A park is
+an attempt to sleep.
 The race check after arming the eventfd may find more work and return
 immediately.
 
 ## Reading a trial record
 
-Run `python3 scripts/tune_report.py DIRECTORY REFERENCE --trials-csv metrics.csv`
-to recompute metrics and recheck the original observations. Keep
+Run `python3 scripts/tune_report.py DIRECTORY REFERENCE --trials-csv metrics.csv --medians-csv medians.csv`
+to recheck the original observations. The median table retains the
+number of trials that reached a convergence or recovery threshold. Keep
 `machine.json` with the compressed records. It records the CPU model,
 allowed core groups, page size and kernel. The runner rejects a changed
 machine description on resume. All raw records include the selected
@@ -262,6 +284,14 @@ CPU lists, workload, kernel, seed, client and server hashes and overrides.
   coarser measurements include kernel helpers charged to the process.
   The harness identifies the receiver, query worker and writers by
   role so a kernel helper cannot take a writer's place in the CPU sample.
+- From the longer polling checks onward, `rx`, `query`, `tx` and
+  `client` each have `runq_ms_s`, `slices_s` and `runq_us_slice`
+  measurements. These give aggregate runnable wait in milliseconds per
+  second, scheduled timeslices per second and mean wait per timeslice.
+  Writer and generator groups sum their counters before division. The
+  wait excludes time blocked asleep in epoll. Averages cannot identify
+  the source of an individual late response.
+  [Linux scheduler counter definitions](https://docs.kernel.org/scheduler/sched-stats.html#proc-pid-schedstat).
 - `convergence_ms` is the start of the first two consecutive 100 ms bins
   reaching 95% of the median rate over the measured phase's latter half.
   It starts at the first phase for a repeated load or at the up-step

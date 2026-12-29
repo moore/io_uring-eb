@@ -34,6 +34,7 @@ pub(super) struct Stats {
 
 pub(super) struct Worker {
     pub reactor: Reactor,
+    pub idle: super::idle::Idle,
     pub reads: Reads<Arc<Peer>>,
     pub depth: Width,
     pub index: HashMap<u64, Record>,
@@ -54,11 +55,13 @@ impl Worker {
         jobs: Receiver<Job>,
         replies: Vec<Sender<Reply>>,
         free: Receiver<Vec<u8>>,
+        idle: super::idle::Idle,
     ) -> Result<Self> {
         let reactor = Reactor::new()?;
         reactor.add(reads.fd(), 0)?;
         Ok(Self {
             reactor,
+            idle,
             reads,
             depth,
             index,
@@ -212,12 +215,10 @@ impl Worker {
 
     pub(super) fn run(&mut self, shared: &Shared) -> Result<()> {
         let mut events = Vec::with_capacity(2);
-        let mut spins = 0;
         while !shared.stopping.load(Acquire) {
             if self.turn(shared)? {
-                spins = super::CHANNEL_SPINS;
-            } else if spins != 0 {
-                spins -= 1;
+                self.idle.worked();
+            } else if self.idle.poll() {
                 std::hint::spin_loop();
             } else {
                 shared.query.wait(&self.reactor, &mut events, || {

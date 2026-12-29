@@ -41,9 +41,6 @@ use wake::Bell;
 use worker::Worker;
 
 const BATCH: usize = 64;
-// Briefly poll the cross-thread channels after useful work. The receiver
-// performs a syscall per poll, so it has a smaller spin budget.
-const CHANNEL_SPINS: usize = 1024;
 const READ_BYTES: usize = 1024;
 
 #[derive(Args, Debug)]
@@ -203,7 +200,8 @@ impl Server {
         }
 
         let depth = width::Width::new(plan.depth, plan.ring_depth, cfg.fixed.depth.is_some());
-        let worker = Worker::new(index, reads, depth, work, replies, free)?;
+        let idle = idle::Idle::new(plan.query_spins, cfg.fixed.query_spins.is_some());
+        let worker = Worker::new(index, reads, depth, work, replies, free, idle)?;
         let front = Front::new(cfg, plan, admission, jobs, done)?;
         let shared = Shared {
             useful: AtomicUsize::new(front.admission.limit()),
@@ -286,6 +284,8 @@ impl Server {
                 "calibration": self.front.plan.calibration,
                 "read_depth": self.worker.depth,
                 "receiver_idle": self.front.idle,
+                "query_idle": self.worker.idle,
+                "writer_idle": self.writers.iter().map(|w| &w.idle).collect::<Vec<_>>(),
                 "kind": "final", "threads": 2 + self.writers.len(),
                 "writers": self.writers.iter().map(|w| &w.stats).collect::<Vec<_>>(),
                 "write_batch": self.front.plan.write_batch,

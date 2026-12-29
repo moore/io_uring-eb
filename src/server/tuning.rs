@@ -38,6 +38,10 @@ pub(super) struct Fixed {
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub receive_polls: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub query_spins: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub writer_spins: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub frames_per_write: Option<usize>,
 }
 
@@ -191,6 +195,9 @@ pub(super) struct Plan {
     pub depth: usize,
     pub ring_depth: usize,
     pub receive_polls: usize,
+    pub query_spins: usize,
+    pub writer_spins: usize,
+    pub fixed_writer_spin: bool,
     pub per_connection: usize,
     pub writers: usize,
     pub write_batch: usize,
@@ -322,6 +329,13 @@ impl Plan {
             receive_polls <= u16::MAX as usize,
             "receive-polls is too large"
         );
+        let spin = calibration.idle_turns(writers, cfg.admission.target_us, false);
+        let query_spins = cfg.fixed.query_spins.unwrap_or(spin);
+        let writer_spins = cfg.fixed.writer_spins.unwrap_or(spin);
+        ensure!(
+            query_spins.max(writer_spins) <= u16::MAX as usize,
+            "channel spin budget is too large"
+        );
         let gather = super::send::Gather::new(
             cfg.fixed.frames_per_write,
             calibration
@@ -339,6 +353,9 @@ impl Plan {
             depth,
             ring_depth,
             receive_polls,
+            query_spins,
+            writer_spins,
+            fixed_writer_spin: cfg.fixed.writer_spins.is_some(),
             per_connection,
             writers,
             write_batch,

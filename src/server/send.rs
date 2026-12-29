@@ -131,6 +131,7 @@ impl Stats {
 
 pub(super) struct Writer {
     pub reactor: Reactor,
+    pub idle: super::idle::Idle,
     pub outputs: Vec<Output>,
     pub active: VecDeque<usize>,
     pub blocked_buffers: usize,
@@ -157,6 +158,7 @@ impl Writer {
     ) -> Result<Self> {
         Ok(Self {
             reactor: Reactor::new()?,
+            idle: super::idle::Idle::new(plan.writer_spins, plan.fixed_writer_spin),
             outputs: Vec::new(),
             active: VecDeque::new(),
             blocked_buffers: 0,
@@ -400,7 +402,6 @@ impl Writer {
     pub(super) fn run(&mut self, shared: &Shared, bell: &Bell) -> Result<()> {
         let mut batch = Batch::new(self.sockets.bound);
         let mut events = Vec::with_capacity(BATCH);
-        let mut spins = 0;
         while !shared.stopping.load(Acquire) {
             if self.collect(shared)? || !self.active.is_empty() {
                 if self.blocked_streams != 0 {
@@ -408,9 +409,8 @@ impl Writer {
                     self.resume(&events, shared)?;
                 }
                 self.write_replies(shared, &mut batch)?;
-                spins = super::CHANNEL_SPINS;
-            } else if spins != 0 {
-                spins -= 1;
+                self.idle.worked();
+            } else if self.idle.poll() {
                 std::hint::spin_loop();
             } else {
                 bell.wait(&self.reactor, &mut events, || {
