@@ -76,9 +76,8 @@ impl Front {
         let reactor = Reactor::new()?;
         reactor.add(&listener, LISTENER)?;
         // Reserve a slot for another connection if the ceiling allows it.
-        let per_stream = cfg
-            .admission
-            .max_outstanding
+        let per_stream = admission
+            .ceiling()
             .saturating_sub(1)
             .clamp(1, cfg.per_connection);
         Ok(Self {
@@ -182,7 +181,7 @@ impl Front {
             }
             let c = &mut self.conns[conn];
             c.outstanding -= 1;
-            self.admission.retire();
+            self.admission.retire(sent);
             if sent {
                 self.stats.completed += 1;
             } else {

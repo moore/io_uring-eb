@@ -84,8 +84,8 @@ no new measurement. The hard capacity limits still apply.
 ## Adjusting the admission limit
 
 A startup probe estimates the initial limit from the target, the writer
-count and the measured send cost. The default ceiling
-is 128 and the target is 700 µs. Pressure means a positive-budget
+count and the measured send cost. The target defaults to 700 µs.
+Pressure means a positive-budget
 arrival encountered the global limit during the interval and otherwise
 had room on its stream.
 
@@ -93,10 +93,18 @@ had room on its stream.
   estimated average depth reached half the current limit. Use the
   observed retirement rate times the target, rounded down. Reduce by at
   least one when possible and by at most half in one update.
-- Below 90% of target, grow only under pressure. Add one sixteenth of
-  the current limit, rounded down with a minimum of one, up to the ceiling.
+- Below 90% of target, grow only under pressure. Try adding one sixteenth
+  of the current limit, rounded down with a minimum of one.
 - Otherwise leave the limit alone. A reduction affects future arrivals.
   Existing GETs keep their slots until retirement.
+
+At sustained pressure, [compare the completion rate](src/admission/capacity.rs)
+after a trial increase with the previous interval. An increase without
+an improvement rolls back. Repeated failures double the wait before
+another trial. Losing pressure or canceling work invalidates the comparison.
+The estimated rate times the target bounds the mean population. Round
+that estimate up to a power of two to leave room for bursts. This only
+limits growth. The absolute channel bounds always apply.
 
 ## Bounded resources
 
@@ -139,10 +147,10 @@ all requests go to one writer, each admitted GET already has room for
 its next handoff. The return channel fits the entire file buffer pool.
 No thread needs to wait for space in a full channel.
 
-At the default 4,096-connection limit the receipt queue now reserves
-128 entries. The earlier protocol reserved 128 GET receipts plus 54
-refusal receipts per stream, or 221,312 entries. The job queue and
-each reply queue also shrink from 384 entries to 128.
+Each GET channel reserves the smaller of 4,096 slots and the sum of
+the hard per-stream limits at maximum connections. There are no extra
+slots for refusals. The admission limit can move within this allocation
+without resizing channels.
 
 After a brief spin, an idle thread sleeps in `epoll_wait`. Each thread
 arms its own [eventfd](src/server/wake.rs) and rechecks its queues
@@ -153,7 +161,7 @@ wake the appropriate thread. No periodic timer drives admission.
 | Resource | Default | Released when |
 | --- | ---: | --- |
 | Accepted connections | 4,096 | The peer disconnects and all receipts return. |
-| Admitted GETs | 32 initially, up to 128 | The receiver processes each GET receipt. |
+| Admitted GETs | Adaptive, at most 4,096 | The receiver processes each GET receipt. |
 | GETs per connection | 16 | The same receipt returns the stream slot. |
 | File reads in flight | 32 | A complete read or error is reaped. |
 | Read buffers | 64 | A finished or canceled value returns to the pool after the kernel releases it. |

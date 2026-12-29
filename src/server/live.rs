@@ -168,10 +168,10 @@ fn one_policy_and_valid_limits() {
     assert_eq!(
         (
             cfg.admission.target_us,
-            cfg.admission.max_outstanding,
+            cfg.admission.retire_every,
             cfg.per_connection
         ),
-        (700, 128, 16)
+        (700, 10_000, 16)
     );
     for args in [
         &["--target-us", "0"][..],
@@ -199,7 +199,7 @@ fn one_policy_and_valid_limits() {
         &["--write-batch", "65"],
         &["--depth", "65"],
         &["--per-connection", "33"],
-        &["--initial-limit", "129"],
+        &["--initial-limit", "4097"],
         &["--max-outstanding", "0"],
         &["--max-connections", "0"],
         &["--max-connections", "65537"],

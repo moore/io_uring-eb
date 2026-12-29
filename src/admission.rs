@@ -1,5 +1,7 @@
 //! The receiver owns admission. A GET stays outstanding from enqueue until
 //! the receiver processes the writer’s completion or cancellation receipt.
+mod capacity;
+use capacity::Capacity;
 use std::time::Instant;
 
 use anyhow::{Result, ensure};
@@ -14,9 +16,6 @@ pub struct Options {
     /// Retirements per measurement. A full drain always ends a measurement.
     #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u32).range(1..))]
     pub retire_every: u32,
-    /// Upper bound on admitted GETs across all connections.
-    #[arg(long, default_value_t = 128)]
-    pub max_outstanding: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -31,6 +30,9 @@ pub struct Admission {
     increases: u64,
     decreases: u64,
     outstanding: usize,
+    capacity: Capacity,
+    #[serde(skip)]
+    canceled: bool,
 
     #[serde(skip)]
     start: Option<Instant>,
@@ -52,8 +54,7 @@ pub struct Admission {
 }
 
 impl Admission {
-    pub fn new(options: &Options, initial: usize) -> Result<Self> {
-        let ceiling = options.max_outstanding;
+    pub fn new(options: &Options, initial: usize, ceiling: usize) -> Result<Self> {
         ensure!(
             (1..=4096).contains(&ceiling),
             "max-outstanding must be 1..4096"
@@ -73,6 +74,8 @@ impl Admission {
             increases: 0,
             decreases: 0,
             outstanding: 0,
+            capacity: Capacity::default(),
+            canceled: false,
             start: None,
             pressure: false,
             exits: 0,
@@ -86,6 +89,10 @@ impl Admission {
             last_mean_us: None,
             estimated_total_us: 0,
         })
+    }
+
+    pub fn ceiling(&self) -> usize {
+        self.ceiling
     }
 
     pub fn limit(&self) -> usize {
@@ -113,7 +120,8 @@ impl Admission {
         true
     }
 
-    pub fn retire(&mut self) {
+    pub fn retire(&mut self, sent: bool) {
+        self.canceled |= !sent;
         // Sample depth immediately before every release, without timing it.
         debug_assert!(self.outstanding > 0);
         self.depth_sum += self.outstanding as u64;
@@ -159,11 +167,18 @@ impl Admission {
         let old = self.limit;
         let target = self.target_us;
         let half_full = 2 * u128::from(self.depth_sum) >= old as u128 * n;
+        if self.canceled || !self.pressure {
+            self.capacity.reset();
+        }
         if mean > target + target / 10 && (self.pressure || half_full) {
+            self.capacity.reset();
             let desired = n * u128::from(target) / elapsed_us;
             self.limit = (desired.min((old - 1) as u128) as usize).max(old.div_ceil(2));
-        } else if self.pressure && mean < target - target / 10 {
-            self.limit = (old + (old / 16).max(1)).min(self.ceiling);
+        } else if !self.canceled && self.pressure && mean < target - target / 10 {
+            let next = (old + (old / 16).max(1)).min(self.ceiling);
+            self.limit = self
+                .capacity
+                .probe(old, next, self.exits, elapsed_us, target);
         }
         self.increases += u64::from(self.limit > old);
         self.decreases += u64::from(self.limit < old);
@@ -173,6 +188,7 @@ impl Admission {
         self.exits = 0;
         self.depth_sum = 0;
         self.pressure = false;
+        self.canceled = false;
     }
 }
 
@@ -185,9 +201,9 @@ mod tests {
             &Options {
                 target_us: 700,
                 retire_every: 10_000,
-                max_outstanding: 128,
             },
             32,
+            128,
         )
         .unwrap()
     }
@@ -199,11 +215,11 @@ mod tests {
         assert!(a.admit(true));
         assert!(!a.admit(false));
         assert!(!a.pressure);
-        a.retire();
+        a.retire(true);
         assert_eq!(a.pressure_windows, 0);
         assert!(a.admit(true));
         assert!(!a.admit(true));
-        a.retire();
+        a.retire(true);
         assert_eq!(a.pressure_windows, 1);
     }
 
@@ -215,12 +231,24 @@ mod tests {
             assert!(a.admit(true));
             for _ in 1..=2 * count {
                 assert!(a.admit(true));
-                a.retire();
+                a.retire(true);
             }
-            a.retire();
+            a.retire(true);
             assert_eq!((a.clock_reads, a.count_windows, a.drains), (4, 2, 1));
             assert_eq!(a.retired, 2 * u64::from(count) + 1);
         }
+    }
+
+    #[test]
+    fn aborted_work_does_not_raise_the_limit() {
+        let mut a = policy();
+        a.limit = 1;
+        assert!(a.admit(true));
+        assert!(!a.admit(true));
+        a.retire(false);
+        assert_eq!(a.limit, 1);
+        assert_eq!(a.capacity.probes, 0);
+        assert_eq!(a.retired, 1);
     }
 
     #[test]
@@ -231,13 +259,13 @@ mod tests {
         for _ in 0..2 {
             assert!(a.admit(true));
         }
-        a.retire();
+        a.retire(true);
         assert_eq!((a.clock_reads, a.drains, a.last_mean_us), (1, 0, None));
-        a.retire();
+        a.retire(true);
         assert!(a.start.is_none());
         assert_eq!((a.retired, a.drains, a.clock_reads), (2, 1, 2));
         assert!(a.admit(true));
-        a.retire();
+        a.retire(true);
         assert_eq!((a.retired, a.drains, a.clock_reads), (3, 2, 4));
     }
 
@@ -247,13 +275,13 @@ mod tests {
         assert!(a.admit(true));
         for i in 1..=20_000 {
             assert!(a.admit(true));
-            a.retire();
+            a.retire(true);
             assert_eq!(a.outstanding(), 1);
             assert_eq!(a.count_windows, i / 10_000);
             assert_eq!(a.clock_reads, 1 + i / 10_000);
             assert_eq!(a.depth_sum, 2 * (i % 10_000));
         }
-        a.retire();
+        a.retire(true);
         assert_eq!(
             (a.retired, a.count_windows, a.drains, a.clock_reads),
             (20_001, 2, 1, 4)
@@ -266,9 +294,9 @@ mod tests {
         assert!(a.admit(true));
         for _ in 1..10_000 {
             assert!(a.admit(true));
-            a.retire();
+            a.retire(true);
         }
-        a.retire();
+        a.retire(true);
         assert_eq!(
             (a.retired, a.count_windows, a.drains, a.clock_reads),
             (10_000, 0, 1, 2)
@@ -294,20 +322,18 @@ mod tests {
 
     #[test]
     fn bounds_the_initial_limit_and_global_admissions() {
-        let mut opts = Options {
+        let opts = Options {
             target_us: 700,
             retire_every: 10_000,
-            max_outstanding: 2,
         };
-        let mut a = Admission::new(&opts, 2).unwrap();
+        let mut a = Admission::new(&opts, 2, 2).unwrap();
         assert!(a.admit(true) && a.admit(true));
         assert!(!a.admit(true));
         assert_eq!(a.clock_reads, 1);
-        a.retire();
-        a.retire();
+        a.retire(true);
+        a.retire(true);
         assert!(a.limit <= 2);
-        assert!(Admission::new(&opts, 3).is_err());
-        opts.max_outstanding = 0;
-        assert!(Admission::new(&opts, 3).is_err());
+        assert!(Admission::new(&opts, 3, 2).is_err());
+        assert!(Admission::new(&opts, 1, 0).is_err());
     }
 }

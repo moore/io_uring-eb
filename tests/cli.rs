@@ -21,7 +21,7 @@ fn serve_exposes_contracts_and_explains_obsolete_flags() {
     ] {
         assert!(help.contains(key), "{help}");
     }
-    for key in ["--initial-limit"] {
+    for key in ["--initial-limit", "--max-outstanding"] {
         assert!(!help.contains(key));
         let result = serve().args(["data", key, "1"]).output().unwrap();
         assert_eq!(result.status.code(), Some(2));

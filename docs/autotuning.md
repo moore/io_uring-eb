@@ -94,3 +94,21 @@ python3 scripts/tune.py --client target/tuning/bin/reference \
   --variant fixed=target/lab/release/uring-kv,initial-limit=32
 python3 scripts/tune_report.py target/tuning/start-example fixed
 ```
+
+## Learning useful concurrency
+
+The job, per-writer reply and receipt queues each reserve one slot per
+possible admitted GET, with an absolute cap of 4,096. This is a memory
+and correctness bound. The live limit is usually much lower. On a
+pressured interval the receiver calculates retirements per second and
+converts the mean latency target to a population at that rate. Rounding
+up to a power of two leaves room for bursts. A trial increase has to
+improve the next pressured interval's rate. Otherwise it rolls back
+and the receiver waits before trying again. Loss of pressure or a
+cancellation invalidates the pending comparison.
+
+Read `admission.capacity` in the final JSON for the latest measured
+rate and growth bound, the number of trial increases and the number
+rolled back. These are local decisions. Only the client can report how
+many of the replies were useful. Any fall in the limit applies to new
+arrivals and leaves admitted work in place.

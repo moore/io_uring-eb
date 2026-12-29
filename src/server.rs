@@ -184,6 +184,7 @@ pub fn serve(cfg: Config) -> Result<()> {
             "tuning": {
                 "writers": server.writers.len(),
                 "initial_limit": server.front.admission.limit(),
+                "channel_capacity": server.front.admission.ceiling(),
                 "calibration": server.calibration,
             }
         })
@@ -221,18 +222,22 @@ impl Server {
             "response buffers require --outbound of at least {} bytes",
             size as u64 * cfg.buffers as u64
         );
+        let gets = cfg.fixed.max_outstanding.unwrap_or_else(|| {
+            cfg.max_connections
+                .saturating_mul(cfg.per_connection)
+                .min(4096)
+        });
         let calibration = tuning::Calibration::measure(size);
         let initial = cfg.fixed.initial_limit.unwrap_or_else(|| {
             calibration.initial(
                 cfg.admission.target_us,
                 cfg.writers,
                 cfg.depth,
-                cfg.admission.max_outstanding.min(cfg.buffers),
+                gets.min(cfg.buffers),
             )
         });
-        let admission = Admission::new(&cfg.admission, initial)?;
+        let admission = Admission::new(&cfg.admission, initial, gets)?;
         let reads = Reads::new(data, cfg.depth, cfg.buffers, size)?;
-        let gets = cfg.admission.max_outstanding;
         let (jobs, work) = bounded(gets);
         let (receipts, done) = bounded(gets);
         let (recycle, free) = bounded(cfg.buffers);

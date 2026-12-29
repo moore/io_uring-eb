@@ -15,6 +15,8 @@ use serde::Serialize;
 pub(super) struct Fixed {
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub initial_limit: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub max_outstanding: Option<usize>,
 }
 
 #[derive(Debug, Default, Serialize)]
