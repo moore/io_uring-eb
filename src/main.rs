@@ -41,7 +41,10 @@ fn main() -> Result<()> {
         if error.kind() == ErrorKind::UnknownArgument
             && std::env::args_os().nth(1).is_some_and(|s| s == "serve")
             && let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg)
-            && matches!(arg.as_str(), "--initial-limit" | "--max-outstanding")
+            && matches!(
+                arg.as_str(),
+                "--initial-limit" | "--buffers" | "--max-outstanding"
+            )
         {
             let tip = format!(
                 "remove {arg} from the command. The server now selects this setting automatically."

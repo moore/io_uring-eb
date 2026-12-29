@@ -17,6 +17,8 @@ pub(super) struct Fixed {
     pub initial_limit: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub max_outstanding: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub buffers: Option<usize>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -88,6 +90,96 @@ fn median_cost(end: Instant, mut operation: impl FnMut() -> io::Result<()>) -> i
     }
     samples.sort_unstable();
     Ok(samples[samples.len() / 2])
+}
+
+// A fixed number of queue slots and a firm byte limit bound all live
+// decisions. Keep the generated settings separate from the CLI.
+#[derive(Debug, Serialize)]
+pub(super) struct Plan {
+    pub calibration: Calibration,
+    pub frame_bytes: usize,
+    pub buffers: usize,
+    pub preallocate: usize,
+    pub depth: usize,
+    pub per_connection: usize,
+    pub writers: usize,
+    pub write_batch: usize,
+    pub channel_capacity: usize,
+    pub initial_limit: usize,
+}
+
+impl Plan {
+    pub fn resolve(
+        cfg: &super::Config,
+        frame_bytes: usize,
+        calibration: Calibration,
+    ) -> anyhow::Result<Self> {
+        use super::{BATCH, MAX_CONNECTIONS};
+        use anyhow::ensure;
+        ensure!(matches!(cfg.writers, 1 | 2), "writers must be 1 or 2");
+        ensure!(
+            (1..=BATCH).contains(&cfg.write_batch),
+            "write-batch must be 1..{BATCH}"
+        );
+        ensure!(
+            (1..=MAX_CONNECTIONS).contains(&cfg.max_connections),
+            "max-connections must be 1..{MAX_CONNECTIONS}"
+        );
+        let allowed = (cfg.outbound / frame_bytes).min(2048);
+        ensure!(
+            allowed >= 2,
+            "two full response frames require --outbound of at least {} bytes",
+            2 * frame_bytes
+        );
+        let buffers = cfg.fixed.buffers.unwrap_or(allowed);
+        ensure!(
+            (2..=allowed).contains(&buffers),
+            "buffers must be 2..{allowed}"
+        );
+        let depth = cfg.depth.unwrap_or(32.min(buffers));
+        ensure!(
+            (1..=buffers).contains(&depth),
+            "depth must fit the buffer pool"
+        );
+        let per_connection = cfg.per_connection.unwrap_or(16.min(buffers / 2));
+        ensure!(
+            (1..=buffers / 2).contains(&per_connection),
+            "per-connection must be 1..buffers/2"
+        );
+        let channel_capacity = cfg
+            .fixed
+            .max_outstanding
+            .unwrap_or_else(|| cfg.max_connections.saturating_mul(per_connection).min(4096));
+        // At startup allow one full dispatch turn. Admitted work also
+        // includes replies, so read depth alone must not cap the window.
+        let initial_limit = cfg.fixed.initial_limit.unwrap_or_else(|| {
+            calibration.initial(
+                cfg.admission.target_us,
+                cfg.writers,
+                depth,
+                channel_capacity.min(buffers).min(BATCH),
+            )
+        });
+        let preallocate = if cfg.fixed.buffers.is_some() {
+            buffers
+        } else if frame_bytes == crate::wire::HEADER {
+            0
+        } else {
+            initial_limit.min(buffers)
+        };
+        Ok(Self {
+            calibration,
+            frame_bytes,
+            buffers,
+            preallocate,
+            depth,
+            per_connection,
+            writers: cfg.writers,
+            write_batch: cfg.write_batch,
+            channel_capacity,
+            initial_limit,
+        })
+    }
 }
 
 #[cfg(test)]

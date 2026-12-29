@@ -33,6 +33,10 @@ class Comparison(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "common settings"):
             compare(a, b)
         del b[0][1]["common"]
+        b[0][1]["client_args"] = ["--max-live", "64"]
+        with self.assertRaisesRegex(ValueError, "client settings"):
+            compare(a, b)
+        del b[0][1]["client_args"]
         b[0][1]["client_sha"] = "different"
         with self.assertRaises(ValueError):
             compare(a, b)

@@ -23,6 +23,10 @@ use crate::{
 pub(super) struct Stats {
     pub file_reads: u64,
     pub max_reads: usize,
+    pub max_buffers: usize,
+    pub allocated_buffers: usize,
+    pub buffer_stalls: u64,
+    pub depth_stalls: u64,
     pub max_queued: usize,
 }
 
@@ -134,6 +138,11 @@ impl Worker {
             let frame = if job.peer.closed.load(Acquire) {
                 Frame::Canceled
             } else if !self.reads.can_start() {
+                if self.reads.available() == 0 {
+                    self.stats.buffer_stalls += 1;
+                } else {
+                    self.stats.depth_stalls += 1;
+                }
                 self.held.push_back(job);
                 continue;
             } else {
@@ -144,6 +153,7 @@ impl Worker {
                     self.reads.start(job.peer, id, record)?;
                     self.stats.file_reads += 1;
                     self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
+                    self.stats.max_buffers = self.stats.max_buffers.max(self.reads.in_use());
                     continue;
                 }
                 let status = if record.is_some() {
@@ -194,6 +204,7 @@ impl Worker {
 
     pub(super) fn finish(&mut self, buffers: usize) -> Result<()> {
         self.recycle();
+        self.stats.allocated_buffers = self.reads.allocated();
         ensure!(
             self.jobs.is_empty()
                 && self.held.is_empty()

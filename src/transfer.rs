@@ -52,11 +52,58 @@ pub struct Reads<T = usize> {
     file: File,
     depth: usize,
     pending: Slab<Read<T>>,
+    pool: Pool,
+}
+
+// A credit may be unallocated, free, in the ring or owned by a writer.
+// Only the query worker allocates frames, and it always reuses one first.
+struct Pool {
     free: Vec<Vec<u8>>,
+    frame_size: usize,
+    unallocated: usize,
+    capacity: usize,
+}
+
+impl Pool {
+    fn new(capacity: usize, initial: usize, frame_size: usize) -> Self {
+        assert!(initial <= capacity);
+        let mut free = Vec::with_capacity(capacity);
+        free.resize_with(initial, || vec![0; frame_size]);
+        Self {
+            free,
+            frame_size,
+            capacity,
+            unallocated: capacity - initial,
+        }
+    }
+
+    fn available(&self) -> usize {
+        self.free.len() + self.unallocated
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        self.free.pop().unwrap_or_else(|| {
+            assert!(self.unallocated > 0);
+            self.unallocated -= 1;
+            vec![0; self.frame_size]
+        })
+    }
+
+    fn recycle(&mut self, frame: Vec<u8>) {
+        debug_assert_eq!(frame.capacity(), self.frame_size);
+        debug_assert!(self.available() < self.capacity);
+        self.free.push(frame);
+    }
 }
 
 impl<T> Reads<T> {
-    pub fn new(file: File, depth: usize, buffers: usize, frame_size: usize) -> Result<Self> {
+    pub fn new(
+        file: File,
+        depth: usize,
+        buffers: usize,
+        initial: usize,
+        frame_size: usize,
+    ) -> Result<Self> {
         let ring = IoUring::new(depth as u32)
             .context("io_uring_setup failed (check kernel and sandbox policy)")?;
         Ok(Self {
@@ -64,7 +111,7 @@ impl<T> Reads<T> {
             file,
             depth,
             pending: Slab::with_capacity(depth),
-            free: vec![vec![0; frame_size]; buffers],
+            pool: Pool::new(buffers, initial, frame_size),
         })
     }
 
@@ -77,20 +124,29 @@ impl<T> Reads<T> {
     }
 
     pub fn available(&self) -> usize {
-        self.free.len()
+        self.pool.available()
+    }
+
+    pub fn in_use(&self) -> usize {
+        self.pool.capacity - self.available()
+    }
+
+    pub fn allocated(&self) -> usize {
+        self.pool.capacity - self.pool.unallocated
     }
 
     pub fn can_start(&self) -> bool {
-        self.pending.len() < self.depth && !self.free.is_empty()
+        self.pending.len() < self.depth && self.available() != 0
     }
 
     pub fn recycle(&mut self, frame: Vec<u8>) {
-        self.free.push(frame);
+        self.pool.recycle(frame);
     }
 
     pub fn start(&mut self, conn: T, id: u64, record: Record) -> Result<()> {
         debug_assert!(self.can_start() && record.len != 0);
-        let mut frame = self.free.pop().unwrap();
+        let mut frame = self.pool.take();
+        debug_assert!(HEADER + record.len as usize <= frame.capacity());
         frame.resize(HEADER + record.len as usize, 0);
         frame[..HEADER].copy_from_slice(&wire::header(id, Status::Hit, record.len));
         let slot = self.pending.insert(Read {
@@ -173,6 +229,27 @@ impl<T> Drop for Reads<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credits_grow_lazily_and_shorter_frames_reuse_full_allocations() {
+        let mut pool = Pool::new(3, 1, 4096);
+        let mut a = pool.take();
+        let b = pool.take();
+        assert_eq!(pool.available(), 1);
+        a.truncate(99);
+        let ptr = a.as_ptr();
+        pool.recycle(a);
+        let c = pool.take();
+        assert_eq!(c.as_ptr(), ptr);
+        assert_eq!(pool.unallocated, 1);
+        let d = pool.take();
+        assert_eq!(pool.available(), 0);
+        for frame in [b, c, d] {
+            pool.recycle(frame);
+        }
+        assert_eq!(pool.available(), 3);
+        assert_eq!(pool.unallocated, 0);
+    }
 
     #[test]
     fn short_reads_advance_both_offsets_without_exposing_partial_data() {

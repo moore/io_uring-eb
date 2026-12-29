@@ -167,8 +167,8 @@ wake the appropriate thread. No periodic timer drives admission.
 | Admitted GETs | Adaptive, at most 4,096 | The receiver processes each GET receipt. |
 | GETs per connection | 16 | The same receipt returns the stream slot. |
 | File reads in flight | 32 | A complete read or error is reaped. |
-| Read buffers | 64 | A finished or canceled value returns to the pool after the kernel releases it. |
-| Response buffer budget | 64 MiB | The fixed pool lasts for the server lifetime. |
+| Read buffers | Up to 2,048 | A finished or canceled value returns to the pool after the kernel releases it. |
+| Response buffer budget | 64 MiB | Allocated payloads stay in the pool until shutdown. |
 
 `--max-connections` bounds simultaneous streams, including those with
 file reads still draining. The listener pauses at that limit or when
@@ -178,11 +178,13 @@ The application accepts settings up to 65,536 simultaneous connections.
 Each process also needs enough file descriptors for sockets and its other
 open files. Input and reply storage grow on demand.
 
-At startup the server checks that `--buffers × (largest value + 13)`
-fits `--outbound` bytes. The defaults fit values up to **1,048,563 bytes**.
-For larger values, increase the budget or reduce the pool. File read
-depth must fit the pool and a single connection may hold at most half
-the buffers. Empty hits and misses use inline headers.
+Divide `--outbound` bytes by the largest value length plus the 13-byte
+header, round down and cap at 2,048 frames. Require at least two so
+one blocked stream can hold at most half. Initially allocate enough
+frames to cover the starting admission limit. Allocate an extra frame
+only when a nonempty hit needs one and none is free. A snapshot with
+only empty values needs no initial allocation. Empty hits and misses
+use inline headers. The budget covers the pooled frames alone.
 
 Short or interrupted file reads are resubmitted before the worker
 can sleep. On disconnect the receiver stops reading, the worker cancels

@@ -140,7 +140,7 @@ fn timing(s: &Server) -> (u64, u64, u64) {
 
 fn drained(s: &Server) {
     assert_eq!(s.worker.reads.pending(), 0);
-    assert_eq!(s.worker.reads.available(), s.front.cfg.buffers);
+    assert_eq!(s.worker.reads.available(), s.front.plan.buffers);
     assert!(s.worker.jobs.is_empty() && s.worker.held.is_empty());
     assert_eq!(s.front.admission.outstanding(), 0);
     let stats = &s.front.stats;
@@ -171,7 +171,7 @@ fn one_policy_and_valid_limits() {
             cfg.admission.retire_every,
             cfg.per_connection
         ),
-        (700, 10_000, 16)
+        (700, 10_000, None)
     );
     for args in [
         &["--target-us", "0"][..],
@@ -197,14 +197,21 @@ fn one_policy_and_valid_limits() {
         &["--writers", "3"],
         &["--write-batch", "0"],
         &["--write-batch", "65"],
-        &["--depth", "65"],
-        &["--per-connection", "33"],
+        &["--buffers", "64", "--depth", "65"],
+        &["--buffers", "64", "--per-connection", "33"],
+        &["--buffers", "2049"],
+        &["--buffers", "1"],
+        &["--outbound", "25"],
         &["--initial-limit", "4097"],
         &["--max-outstanding", "0"],
         &["--max-connections", "0"],
         &["--max-connections", "65537"],
     ] {
-        assert!(Server::new(config(args)).is_err());
+        let cfg = config(args);
+        let make = tuning::Plan::resolve(&cfg, HEADER, Default::default()).and_then(|plan| {
+            Admission::new(&cfg.admission, plan.initial_limit, plan.channel_capacity)
+        });
+        assert!(make.is_err(), "{args:?}");
     }
 }
 
@@ -302,7 +309,7 @@ fn busy_window_spans_many_empty_fifos_until_the_final_socket_write() -> Result<(
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
 fn disconnect_releases_queued_ready_and_in_flight_gets_once() -> Result<()> {
-    let (_tmp, mut s) = server(8193, &["--depth", "1"])?;
+    let (_tmp, mut s) = server(8193, &["--depth", "1", "--initial-limit", "4"])?;
     let _first = connect(&s)?;
     let mut second = connect(&s)?;
     s.front.accept()?;
@@ -375,7 +382,7 @@ fn short_vectored_write_retires_only_complete_frames() -> Result<()> {
         (1, 3)
     );
     assert_eq!(timing(&s), (1, 0, 0));
-    assert_eq!(s.worker.reads.available(), s.front.cfg.buffers - 1);
+    assert_eq!(s.worker.reads.available(), s.front.plan.buffers - 1);
     s.write_ready(0)?;
     let mut bytes = [0; HEADER + 64 - 3];
     client.read_exact(&mut bytes)?;
@@ -1049,5 +1056,58 @@ fn a_full_stream_cannot_grow_global_admission() -> Result<()> {
     assert_eq!(s.front.stats.rejected_stream, 1);
     assert_eq!(s.front.stats.rejected_global, 0);
     drained(&s);
+    Ok(())
+}
+
+#[test]
+fn response_pool_obeys_the_byte_budget_and_does_not_reserve_unused_payloads() -> Result<()> {
+    let frame = 4096 + HEADER;
+    let plan = |outbound: usize, bytes: usize| {
+        tuning::Plan::resolve(
+            &config(&["--outbound", &outbound.to_string()]),
+            bytes,
+            Default::default(),
+        )
+    };
+    assert!(plan(frame * 2 - 1, frame).is_err());
+    let tiny = plan(frame * 2, frame)?;
+    assert_eq!((tiny.buffers, tiny.per_connection), (2, 1));
+    assert!(tiny.depth <= tiny.buffers && tiny.preallocate <= tiny.buffers);
+    let regular = plan(usize::MAX, frame)?;
+    assert!(regular.preallocate < regular.buffers);
+    assert_eq!(regular.buffers, 2048);
+    let empty = plan(65536, HEADER)?;
+    assert_eq!(empty.preallocate, 0);
+    for bytes in [
+        HEADER,
+        HEADER + 1,
+        frame,
+        HEADER + 1024 * 1024,
+        HEADER + 16 * 1024 * 1024,
+    ] {
+        let configured = plan(64 * 1024 * 1024, bytes)?;
+        assert!(configured.buffers * bytes <= 64 * 1024 * 1024);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn minimal_outbound_runs_and_all_credits_return() -> Result<()> {
+    let (_tmp, mut s) = server(1, &["--outbound", "28"])?;
+    let mut peer = connect(&s)?;
+    s.front.accept()?;
+    for id in 0..5 {
+        s.admit(0, req(id, 1))?;
+        s.dispatch()?;
+        reap_all(&mut s)?;
+        s.step_writer()?;
+        let mut response = [0; HEADER + 1];
+        peer.read_exact(&mut response)?;
+        assert_eq!(wire::reply(&response)?.unwrap().id, id);
+        drained(&s);
+    }
+    assert_eq!(s.worker.stats.max_buffers, 1);
+    assert!(s.worker.reads.allocated() <= 2);
     Ok(())
 }

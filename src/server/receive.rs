@@ -51,6 +51,7 @@ pub(super) struct Connection {
 
 pub(super) struct Front {
     pub cfg: Config,
+    pub plan: super::tuning::Plan,
     pub listener: TcpListener,
     pub reactor: Reactor,
     listening: bool,
@@ -67,6 +68,7 @@ pub(super) struct Front {
 impl Front {
     pub(super) fn new(
         cfg: Config,
+        plan: super::tuning::Plan,
         admission: Admission,
         jobs: Sender<Job>,
         receipts: Receiver<Receipt>,
@@ -79,9 +81,10 @@ impl Front {
         let per_stream = admission
             .ceiling()
             .saturating_sub(1)
-            .clamp(1, cfg.per_connection);
+            .clamp(1, plan.per_connection);
         Ok(Self {
             cfg,
+            plan,
             listener,
             reactor,
             listening: true,
@@ -136,7 +139,7 @@ impl Front {
                 peer: Arc::new(Peer {
                     stream,
                     id,
-                    writer: id % self.cfg.writers,
+                    writer: id % self.plan.writers,
                     closed: false.into(),
                     blocked: false.into(),
                 }),
@@ -206,7 +209,7 @@ impl Front {
         }
         let c = &mut self.conns[conn];
         let blocked = c.peer.blocked.load(Acquire)
-            || shared.blocked_buffers.load(Acquire) >= self.cfg.buffers;
+            || shared.blocked_buffers.load(Acquire) >= self.plan.buffers;
         let stream_full = c.outstanding >= self.per_stream;
         if !self.admission.admit(!blocked && !stream_full) {
             self.stats.rejected_full += 1;
@@ -318,6 +321,7 @@ impl Front {
             self.conns.is_empty()
                 && self.receipts.is_empty()
                 && self.admission.outstanding() == 0
+                && self.admission.limit() <= self.plan.channel_capacity
                 && self.stats.rejected_full
                     == self.stats.rejected_blocked
                         + self.stats.rejected_stream

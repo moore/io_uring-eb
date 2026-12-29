@@ -98,7 +98,12 @@ to retirement**. Use `--per-connection` and `--target-us`.
 Refusals are counted in the server's
 final summary under `rejected_full` and `expired_on_arrival`.
 
-Remove `--initial-limit` and `--max-outstanding` from old commands.
+Use `--outbound` to cap the payload pool in bytes (default 64 MiB).
+It must fit two frames as large as the largest value plus 13 bytes each.
+The pool grows on demand and reuses buffers. This budget excludes the
+index, channels, socket memory and other process overhead.
+
+Remove `--initial-limit`, `--max-outstanding` and `--buffers` from old commands.
 The [tuning study](docs/autotuning.md)
 describes the startup probe and the fixed settings available for tests.
 

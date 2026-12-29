@@ -124,6 +124,17 @@ def validate(d):
     if "rejected_global" in s:
         check(s["rejected_full"] == s["rejected_global"] + s["rejected_stream"] +
               s["rejected_blocked"], "refusal classification")
+    if "allocated_buffers" in s:
+        plan = d["hello"]["tuning"]
+        check(s["max_reads"] <= s["max_buffers"] <= s["allocated_buffers"] <= plan["buffers"],
+              "response pool accounting")
+        check(plan["preallocate"] <= s["allocated_buffers"], "lost payload buffers")
+        check(s["max_outstanding"] <= a["ceiling"] == plan["channel_capacity"],
+              "GET capacity")
+    if "read_depth" in srv:
+        depth = srv["read_depth"]
+        check(1 <= depth["limit"] <= depth["bound"] <= plan["buffers"] and
+              s["max_reads"] <= depth["bound"], "read depth")
     for p in phases:
         check(p["sent"] == p["hits"] + p["misses"] + p["timeouts"] and
               p["timeouts"] == p["late"] + p["unanswered"], "client totals")
@@ -158,7 +169,8 @@ def trial(config, client, binary, fixture):
         bench = [client, "bench", "--addr", hello["listen"], "--connections", str(n),
                  "--generators", str(g), "--bytes", str(b), "--records", str(config["records"]),
                  "--rates", ",".join(map(str, rates)), "--miss-every", str(miss),
-                 "--phase-ms", str(ms), "--sample-ms", "100", "--seed", str(config["seed"])]
+                 "--phase-ms", str(ms), "--sample-ms", "100", "--seed", str(config["seed"]),
+                 *config.get("client_args", [])]
         with run(clients, bench) as user:
             if g > 1:
                 threads = ready(user, 1 + g)
@@ -237,6 +249,7 @@ def main():
     p.add_argument("--ms", type=int, default=1000)
     p.add_argument("--seed", type=int, default=61001)
     p.add_argument("--warm", action="store_true", help="add an identical warmup phase")
+    p.add_argument("--max-live", type=int, help="per-stream client maximum for all variants")
     p.add_argument("--variant", action="append", required=True, help="name=binary[,flag=number]")
     args = p.parse_args()
     check(args.ms >= 400 and args.ms % 100 == 0 and args.pairs > 0, "duration or pair count")
@@ -277,6 +290,8 @@ def main():
                 if name == "heavy":
                     # Allow the old server's 64 full frames, including 13-byte headers.
                     cfg["common"] = ["--outbound", str(64 * (size + 13))]
+                if args.max_live is not None:
+                    cfg["client_args"] = ["--max-live", str(args.max_live)]
                 file = args.out / f"{name}-{rep:03d}-{label}.json.gz"
                 if file.exists():
                     with gzip.open(file, "rt") as f:

@@ -77,7 +77,7 @@ cost. Probe time is separate from the serving clock counters.
 
 Start with a target interval's worth of work at the estimated aggregate
 send rate, rounded up to a power of two and clipped to both the
-global bound and one response pool. This leaves no initial backlog
+global bound and one dispatch turn that fits the response pool. This leaves no initial backlog
 behind the buffers before the first real observations. If the send measurement is
 unavailable use one read ring's worth. The first live observations can
 correct this estimate. A local socket cannot predict a remote TCP path.
@@ -119,3 +119,15 @@ Inspect `feedback.variation_us` for the last variation estimate and
 The estimator ignores sparse intervals for control when there was no
 pressure and mean depth was below half the limit. Canceled GETs still
 contribute residence time but invalidate the interval for control.
+
+## Payload storage
+
+The startup report gives the frame size, hard buffer count and initial
+allocation. The final counters `max_buffers` and `allocated_buffers`
+describe peak simultaneous use and actual retained allocations in
+frames. `buffer_stalls` counts newly deferred jobs when there were no
+buffer credits. `depth_stalls` counts those deferred with spare buffers
+when the read limit was reached. Empty spins do not repeat a stall.
+The harness also samples the process's resident high-water mark from
+Linux near the end of the measured phase. It includes memory outside
+the pool.
