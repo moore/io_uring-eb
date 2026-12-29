@@ -35,6 +35,19 @@ def cpu_seconds(pid):
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
+def measure_idle(pid, duration_ms):
+    """Measure a quiet interval with connected peers and no complete GETs."""
+    if not duration_ms:
+        return {}
+    start = time.monotonic()
+    cpu = cpu_seconds(pid)
+    time.sleep(duration_ms / 1000)
+    used = cpu_seconds(pid) - cpu
+    elapsed = time.monotonic() - start
+    return dict(idle_wall_ms=round(elapsed * 1000), idle_cpu_ms=round(used * 1000),
+                idle_tick_ms=1000 / os.sysconf("SC_CLK_TCK"))
+
+
 def events(count, duration_ms):
     # An ordered schedule without an event list per stream.
     def series(step, delay):
@@ -82,10 +95,13 @@ def exercise(args, snapshot, server, addr):
                 raise RuntimeError("incorrect slow response")
             hits.add(i)
 
+        report = measure_idle(server.pid, args.idle_ms)
         start_cpu = cpu_seconds(server.pid)
         if args.busy:
             cmd = [args.binary, "bench", "--addr", addr, "--connections", "8",
-                   "--rates", "700000", "--max-live-total", "64", "--phase-ms", str(args.ms)]
+                   "--rates", "700000", "--phase-ms", str(args.ms)]
+            if not args.independent:
+                cmd.extend(["--max-live-total", "64"])
             bench = stack.enter_context(subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True))
             stack.callback(bench.kill)
         start = time.monotonic()
@@ -112,7 +128,7 @@ def exercise(args, snapshot, server, addr):
         time.sleep(max(0, start + args.ms / 1000 - time.monotonic()))
         elapsed = time.monotonic() - start
         cpu = cpu_seconds(server.pid) - start_cpu
-        report = {"slow": count, "ms": round(elapsed * 1000), "server_core_pct": 100 * cpu / elapsed}
+        report.update(slow=count, ms=round(elapsed * 1000), server_core_pct=100 * cpu / elapsed)
         if args.busy:
             stdout, _ = bench.communicate(timeout=15)
             if bench.returncode:
@@ -122,7 +138,8 @@ def exercise(args, snapshot, server, addr):
             if (min(client["sent_per_stream"]) == 0 or not phase["goodput"]
                     or phase["sent"] != verified + client["unanswered"]):
                 raise RuntimeError("incomplete background traffic")
-            report.update(fast_sent=phase["sent"], fast_unanswered=client["unanswered"],
+            report.update(fast_live_limit=client["max_live_total"],
+                          fast_sent=phase["sent"], fast_unanswered=client["unanswered"],
                           fast_goodput=phase["goodput"], fast_p99_us=phase["answer_p99_us"])
         # Give late frames one shared grace period, outside the timed run.
         until = time.monotonic() + .05
@@ -146,8 +163,14 @@ def main():
     parser.add_argument("--busy", type=int, choices=(0, 8), default=0,
                         help="streams running the continuous benchmark")
     parser.add_argument("--ms", type=int, default=4000)
+    parser.add_argument("--idle-ms", type=int, default=0,
+                        help="sample server CPU before completing any requests")
+    parser.add_argument("--independent", action="store_true",
+                        help="remove the shared 64 GET ceiling on the 8 busy streams")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/uring-kv")
     args = parser.parse_args()
+    if args.idle_ms < 0 or (args.independent and not args.busy):
+        parser.error("use a nonnegative idle duration and --independent only with --busy 8")
     if not args.busy < args.connections <= 65536 or not 1500 <= args.ms <= 14000 or args.ms % 100:
         parser.error("use 1..65536 streams including a slow one and 1500..14000 ms in 100 ms steps")
     with tempfile.TemporaryDirectory() as tmp:
@@ -162,7 +185,12 @@ def main():
                 stdout, _ = server.communicate(timeout=15)
                 if server.returncode:
                     raise RuntimeError("server failed")
-                stats = json.loads(stdout)["stats"]
+                final = json.loads(stdout)
+                stats = final["stats"]
+                admission = final["admission"]
+                if (admission["clock_reads"] != 2 * admission["drains"] + admission["count_windows"]
+                        or admission["outstanding"] or admission["retired"] != stats["completed"]):
+                    raise RuntimeError("retirement counters did not reconcile")
                 if (stats["max_connections"] != args.connections
                         or stats["received"] != result["slow"] + result.get("fast_sent", 0)
                         or stats["rejected_full"] != result["slow_unanswered"] + result.get("fast_unanswered", 0)

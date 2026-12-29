@@ -77,6 +77,15 @@ case approximates startup with the client launch. Server counters cover
 the entire process including warmup. The report checks pairing and prints
 medians of within-seed changes. A timeout change is in percentage points.
 
+To measure noise in the same blocks as the candidate, run three
+variants with the same control binary and flags under two labels,
+for example `baseline`, `repeat` and `auto`. Use
+`python3 scripts/tune_report.py DIRECTORY baseline --repeat repeat`.
+This verifies both controls and reports the median absolute within-seed
+change for the two controls in rate and p99. It also counts the seeds
+where the candidate beat both controls or lost to both on timely rate.
+Ties and results between the two controls count toward neither.
+
 Keep the full distribution and rerun unstable comparisons. Compare each
 candidate with the previous decision and the best fixed result that also
 satisfies latency and resource limits. Treat small differences within
@@ -273,7 +282,9 @@ machine description on resume. All raw records include the selected
 CPU lists, workload, kernel, seed, client and server hashes and overrides.
 
 - Report `p99_us` is the client's `answer_p99_us`. It includes verified
-  late responses and measured pacing. A missing response contributes a
+  late responses and measured pacing. `wire_p99_us` covers the same
+  responses after subtracting each request's pacing delay. It still
+  includes both network directions. A missing response contributes a
   timeout and has no answer time. `timeout_pct` uses sent GETs as its
   denominator. `payload_s` counts useful bytes per second.
 - `cpu_us` divides sampled application-thread CPU time by timely goodput.
@@ -305,3 +316,23 @@ CPU lists, workload, kernel, seed, client and server hashes and overrides.
   divided by the hard capacity. A blank diagnostic means that build did
   not report the counter. `rss_kib` and the machine file were added
   during the study and are absent on the earliest records.
+
+## Idle and fragmented streams
+
+Use the normal release on a host whose file descriptor limit allows
+the sockets. For a quiet interval, the driver first connects all slow
+peers and sends three bytes of each request. No GET can be admitted yet.
+It measures process CPU over that pause, then completes the requests in
+fragments and reads the replies in parts. CPU ticks can be coarse. A
+reading of zero means less than one measured tick of CPU.
+
+```sh
+python3 scripts/slow_streams.py --connections 4096 --idle-ms 2000
+python3 scripts/slow_streams.py --connections 4096 --busy 8 --independent
+```
+
+The second command combines 4,088 slow senders with 8 independent busy
+streams. Omitting `--independent` keeps the historical combined limit of
+64 live GETs for the busy clients. The driver checks all received bytes
+and reconciles unanswered GETs with refusals. This is a correctness
+and responsiveness check, separate from the paired benchmarks.
