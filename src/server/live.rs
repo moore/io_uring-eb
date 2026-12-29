@@ -1,5 +1,4 @@
 //! Real loopback and io_uring checks. Run with cargo test -- --include-ignored.
-use super::receive::EVENT_BURST;
 use super::*;
 use crate::{Cli, Command, fixture};
 use crate::{
@@ -202,6 +201,10 @@ fn one_policy_and_valid_limits() {
         &["--write-batch", "65"],
         &["--frames-per-write", "33"],
         &["--frames-per-write", "0"],
+        &["--event-burst", "65"],
+        &["--event-burst", "0"],
+        &["--read-bytes", "4097"],
+        &["--read-bytes", "0"],
         &["--writer-spins", "65536"],
         &["--query-spins", "65536"],
         &["--receive-polls", "65536"],
@@ -633,7 +636,7 @@ fn short_read_seen_before_output_resubmits_without_another_arrival() -> Result<(
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
 fn bounded_reactor_serves_more_than_one_event_batch_and_resumes_reads() -> Result<()> {
-    let clients = (EVENT_BURST + 5).max(261);
+    let clients = BATCH * 4 + 5;
     let (_tmp, s) = server(
         0,
         &[

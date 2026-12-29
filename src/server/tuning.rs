@@ -38,6 +38,10 @@ pub(super) struct Fixed {
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub receive_polls: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub event_burst: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub read_bytes: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub query_spins: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub writer_spins: Option<usize>,
@@ -195,6 +199,8 @@ pub(super) struct Plan {
     pub depth: usize,
     pub ring_depth: usize,
     pub receive_polls: usize,
+    pub event_burst: usize,
+    pub read_bytes: usize,
     pub query_spins: usize,
     pub writer_spins: usize,
     pub fixed_writer_spin: bool,
@@ -338,6 +344,26 @@ impl Plan {
             query_spins.max(writer_spins) <= u16::MAX as usize,
             "channel spin budget is too large"
         );
+        // One ready group per turn, balanced against giving the
+        // receiver a chance to retire completed work between groups.
+        let event_burst = cfg
+            .fixed
+            .event_burst
+            .unwrap_or_else(|| initial_limit.isqrt().next_power_of_two().min(BATCH));
+        ensure!(
+            (1..=BATCH).contains(&event_burst),
+            "event-burst must be 1..{BATCH}"
+        );
+        let read_bytes = cfg.fixed.read_bytes.unwrap_or_else(|| {
+            use crate::wire::{MAX_KEY, QUERY, REQUEST};
+            initial_limit
+                .saturating_mul(QUERY)
+                .clamp(MAX_KEY + REQUEST, super::READ_CAPACITY)
+        });
+        ensure!(
+            (1..=super::READ_CAPACITY).contains(&read_bytes),
+            "read-bytes out of range"
+        );
         let gather = super::send::Gather::new(
             cfg.fixed.frames_per_write,
             calibration
@@ -355,6 +381,8 @@ impl Plan {
             depth,
             ring_depth,
             receive_polls,
+            event_burst,
+            read_bytes,
             query_spins,
             writer_spins,
             fixed_writer_spin: cfg.fixed.writer_spins.is_some(),

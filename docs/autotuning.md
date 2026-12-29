@@ -275,6 +275,36 @@ an attempt to sleep.
 The race check after arming the eventfd may find more work and return
 immediately.
 
+## Receive work per turn
+
+The receiver starts with an event limit based on the integer square
+root of the initial GET limit, rounded up to a power of two. This
+bounds work between retirement turns. It sizes the next wait using
+recent ready counts plus one spare event. The spare prevents a single
+busy socket from constantly filling a one-event wait. Each wait uses
+a reusable vector of the chosen capacity. The receiver always handles
+every event that the kernel returns.
+
+Start the byte limit at one ordinary 26-byte request per initial
+credit, clamped to 274 through 4,096 bytes. The receiver measures the
+number of bytes returned by each successful read. A full read signals
+possible remaining input. Both limits use the same doubling and
+high-water rule as file depth. The event limit can grow back up to
+its starting value. The byte limit can grow to 4 KiB.
+
+A read in a group of ready events can use at most its equal share of
+4 KiB, subject to a minimum allowance of 274 bytes for a maximum-size
+GET. The receiver reuses the same scratch space for each read. A
+fragment stays on its connection until the parser has the whole GET.
+The final report includes `event_turn`, `read_bytes`,
+`stats.max_ready_events` and `stats.max_read_bytes`. Use `socket_reads`
+for nonempty reads and `ready_groups` for waits returning socket or
+listener events. The reporter computes GETs per nonempty read across
+the entire run. Experiment overrides can force smaller reads to
+exercise fragmentation. For a larger client write, give the runner
+`--max-live 64 --batch-size 64`. Both options apply to all variants.
+Each stream still batches only its own GETs.
+
 ## Reading a trial record
 
 Run `python3 scripts/tune_report.py DIRECTORY REFERENCE --trials-csv metrics.csv --medians-csv medians.csv`

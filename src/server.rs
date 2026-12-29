@@ -41,7 +41,7 @@ use wake::Bell;
 use worker::Worker;
 
 const BATCH: usize = 64;
-const READ_BYTES: usize = 1024;
+const READ_CAPACITY: usize = 4096;
 
 #[derive(Args, Debug)]
 pub struct Config {
@@ -284,6 +284,8 @@ impl Server {
                 "calibration": self.front.plan.calibration,
                 "read_depth": self.worker.depth,
                 "receiver_idle": self.front.idle,
+                "event_turn": self.front.event_turn,
+                "read_bytes": self.front.read_bytes,
                 "query_idle": self.worker.idle,
                 "writer_idle": self.writers.iter().map(|w| &w.idle).collect::<Vec<_>>(),
                 "kind": "final", "threads": 2 + self.writers.len(),

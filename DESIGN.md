@@ -123,11 +123,13 @@ and one writer. Their level-triggered [epoll reactors](src/net.rs)
 can both watch the same file descriptor.
 
 1. The [receiver](src/server/receive.rs) runs on the main thread.
-   It processes receipts, takes up to four events and accepts up to
-   64 connections per listener event. Each readable stream gets one
-   read of up to 1,024 bytes. Partial GETs stay on the connection
-   without taking a slot. The receiver decides each complete GET
-   immediately and enqueues only admitted GETs.
+   It processes receipts before taking the next group of ready events.
+   The size of that group tracks recent readiness. A listener event
+   permits up to 64 accepts. Each readable stream gets one read using
+   the receiver's 4 KiB scratch space. The read limit follows the bytes
+   consumed and shrinks when other sockets are ready. Partial GETs
+   stay on the connection without taking a slot. The receiver decides
+   each complete GET immediately and enqueues only admitted GETs.
 2. The [query worker](src/server/worker.rs) owns the index and the
    [file ring](src/transfer.rs). It reaps completions, processes up to
    64 jobs and submits independent positional reads together. A hit

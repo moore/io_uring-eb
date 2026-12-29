@@ -464,6 +464,8 @@ def summarize(d):
                 replies_per_send=s["completed"] / max(1, s["output_calls"]),
                 grouped_calls=s["grouped_calls"], peak_frames=s.get("max_frames_per_write"),
                 peak_events=s.get("max_ready_events"), peak_read_bytes=s.get("max_read_bytes"),
+                ready_groups=s.get("ready_groups"), socket_reads=s.get("socket_reads"),
+                gets_per_read=s["received"] / s["socket_reads"] if s.get("socket_reads") else None,
                 peak_receipts=s.get("max_receipts_per_turn"),
                 peak_replies=s.get("max_queued_replies"), peak_ready=s.get("max_ready_streams"),
                 inactive_streams=d["client"]["sent_per_stream"].count(0),
@@ -524,6 +526,8 @@ def main():
     p.add_argument("--seed", type=int, default=61001)
     p.add_argument("--warm", action="store_true", help="add an identical warmup phase")
     p.add_argument("--max-live", type=int, help="per-stream client maximum for all variants")
+    p.add_argument("--batch-size", type=int, choices=range(1, 65), metavar="N",
+                   help="per-stream GETs per client write for all variants")
     p.add_argument("--server-cores", type=int, help="override the cases' physical server CPU count")
     p.add_argument("--share-cpus", action="store_true",
                    help="place generators on server cores, preferring SMT siblings")
@@ -593,6 +597,8 @@ def main():
                     cfg["common"] = ["--outbound", str(64 * (size + 13))]
                 if args.max_live is not None:
                     cfg["client_args"] = ["--max-live", str(args.max_live)]
+                if args.batch_size is not None:
+                    cfg.setdefault("client_args", []).extend(["--batch-size", str(args.batch_size)])
                 file = args.out / f"{name}-{rep:03d}-{label}.json.gz"
                 if file.exists():
                     with gzip.open(file, "rt") as f:

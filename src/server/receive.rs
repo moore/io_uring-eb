@@ -14,7 +14,7 @@ use rustix::event::Timespec;
 use serde::Serialize;
 use slab::Slab;
 
-use super::{BATCH, Config, Job, Peer, READ_BYTES, Receipt, Shared, deliver};
+use super::{BATCH, Config, Job, Peer, READ_CAPACITY, Receipt, Shared, deliver};
 use crate::{
     admission::Admission,
     net::{Interest, Reactor},
@@ -23,11 +23,14 @@ use crate::{
 
 const LISTENER: usize = usize::MAX;
 const ACCEPT_BURST: usize = 64;
-pub(super) const EVENT_BURST: usize = 4;
 
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Stats {
     pub received: u64,
+    pub socket_reads: u64,
+    pub ready_groups: u64,
+    pub max_read_bytes: usize,
+    pub max_ready_events: usize,
     pub admitted: u64,
     pub expired_on_arrival: u64,
     pub rejected_full: u64,
@@ -54,6 +57,9 @@ pub(super) struct Connection {
 pub(super) struct Front {
     pub cfg: Config,
     pub plan: super::tuning::Plan,
+    pub event_turn: super::width::Width,
+    pub read_bytes: super::width::Width,
+    scratch: Box<[u8; READ_CAPACITY]>,
     pub idle: super::idle::Idle,
     pub listener: TcpListener,
     pub reactor: Reactor,
@@ -90,6 +96,17 @@ impl Front {
                 .clamp(1, plan.per_connection)
         };
         Ok(Self {
+            event_turn: super::width::Width::new(
+                plan.event_burst,
+                plan.event_burst,
+                cfg.fixed.event_burst.is_some(),
+            ),
+            read_bytes: super::width::Width::new(
+                plan.read_bytes,
+                READ_CAPACITY,
+                cfg.fixed.read_bytes.is_some(),
+            ),
+            scratch: Box::new([0; READ_CAPACITY]),
             idle: super::idle::Idle::new(plan.receive_polls, cfg.fixed.receive_polls.is_some()),
             cfg,
             plan,
@@ -283,12 +300,25 @@ impl Front {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn receive(&mut self, conn: usize, shared: &Shared) -> Result<()> {
-        let mut buf = [0; READ_BYTES];
+        self.read_ready(conn, shared, self.read_bytes.limit)
+    }
+
+    fn read_ready(&mut self, conn: usize, shared: &Shared, bytes: usize) -> Result<()> {
+        let buf = &mut self.scratch[..bytes];
         let c = &mut self.conns[conn];
-        match (&c.peer.stream).read(&mut buf) {
+        match (&c.peer.stream).read(buf) {
             Ok(0) => return self.disconnect(conn, shared),
-            Ok(n) => c.input.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                self.stats.socket_reads += 1;
+                self.stats.max_read_bytes = self.stats.max_read_bytes.max(n);
+                c.input.extend_from_slice(&buf[..n]);
+                // Always make room for a maximum-length legal GET. A
+                // full read suggests that bytes might still be waiting.
+                self.read_bytes
+                    .observe((n + usize::from(n == buf.len())).max(wire::REQUEST + wire::MAX_KEY));
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -318,7 +348,12 @@ impl Front {
     }
 
     pub(super) fn run(&mut self, shared: &Shared) -> Result<()> {
-        let mut events = Vec::with_capacity(EVENT_BURST);
+        // epoll takes its maximum from the vector's spare capacity.
+        // Reuse one buffer per possible size. Never discard ready events
+        // to enforce a reduced turn size after a wait.
+        const LEVELS: usize = BATCH.ilog2() as usize + 1;
+        let mut buffers: [Vec<_>; LEVELS] =
+            std::array::from_fn(|i| Vec::with_capacity((1 << i).min(self.event_turn.bound)));
         while !shared.stopping.load(Acquire) {
             self.retire(shared)?;
             if self.cfg.clients != 0 && self.accepted == self.cfg.clients && self.conns.is_empty() {
@@ -333,23 +368,38 @@ impl Front {
                 }
             }
 
+            let level = self.event_turn.limit.next_power_of_two().ilog2() as usize;
+            let events = &mut buffers[level];
+            debug_assert_eq!(events.capacity(), self.event_turn.limit);
             if self.idle.poll() {
                 shared
                     .receive
-                    .poll(&self.reactor, &mut events, Some(&Timespec::default()))?;
+                    .poll(&self.reactor, events, Some(&Timespec::default()))?;
             } else {
-                shared.receive.wait(&self.reactor, &mut events, || {
+                shared.receive.wait(&self.reactor, events, || {
                     !self.receipts.is_empty() || shared.stopping.load(Acquire)
                 })?;
             }
             let before = self.stats.admitted;
-            for event in &events {
+            if !events.is_empty() {
+                self.stats.ready_groups += 1;
+                self.stats.max_ready_events = self.stats.max_ready_events.max(events.len());
+                // Keep one entry of headroom so repeated single events
+                // do not force a growth probe on every second turn.
+                self.event_turn.observe(events.len() + 1);
+            }
+            let bytes = read_share(
+                self.read_bytes.limit,
+                events.len(),
+                self.cfg.fixed.read_bytes.is_some(),
+            );
+            for event in events.iter() {
                 let id = event.data.u64() as usize;
                 let flags = event.flags;
                 if id == LISTENER {
                     self.accept()?;
                 } else if flags.contains(Interest::IN) {
-                    self.receive(id, shared)?;
+                    self.read_ready(id, shared, bytes)?;
                 } else if flags.intersects(Interest::ERR | Interest::HUP) {
                     self.disconnect(id, shared)?;
                 }
@@ -381,5 +431,29 @@ impl Front {
             "unreconciled receiver credits"
         );
         Ok(())
+    }
+}
+
+// A busy peer gets at most its share of one scratch buffer this
+// round, subject to being able to read one full legal request.
+fn read_share(limit: usize, ready: usize, fixed: bool) -> usize {
+    if fixed || ready <= 1 {
+        return limit;
+    }
+    limit.min((READ_CAPACITY / ready).max(wire::REQUEST + wire::MAX_KEY))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn competition_bounds_the_read_without_blocking_a_maximum_get() {
+        let whole = wire::REQUEST + wire::MAX_KEY;
+        assert_eq!(read_share(READ_CAPACITY, 1, false), READ_CAPACITY);
+        assert_eq!(read_share(READ_CAPACITY, 4, false), READ_CAPACITY / 4);
+        assert_eq!(read_share(READ_CAPACITY, BATCH, false), whole);
+        assert_eq!(read_share(1350, BATCH, true), 1350);
+        assert_eq!(read_share(1, BATCH, true), 1);
     }
 }
