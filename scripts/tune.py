@@ -267,7 +267,7 @@ def trial(config, client, binary, fixture):
         if "--writers" in opts:
             writers = int(opts[opts.index("--writers") + 1])
         server_threads = ready(srv, 2 + writers, server=True)
-        if len(server_threads) <= len(server_cpus):
+        if config.get("pin_server", True) and len(server_threads) <= len(server_cpus):
             for task, cpu in zip(server_threads, server_cpus):
                 os.sched_setaffinity(int(task.name), {cpu})
         bench = [client, "bench", "--addr", hello["listen"], "--connections", str(n),
@@ -414,6 +414,8 @@ def main():
     p.add_argument("--server-cores", type=int, help="override the cases' physical server CPU count")
     p.add_argument("--share-cpus", action="store_true",
                    help="place generators on server cores, preferring SMT siblings")
+    p.add_argument("--no-server-pinning", action="store_true",
+                   help="let Linux place service threads within the server CPU set")
     p.add_argument("--variant", action="append", required=True, help="name=binary[,flag=number]")
     args = p.parse_args()
     check(args.ms >= 400 and args.ms % 100 == 0 and args.pairs > 0, "duration or pair count")
@@ -460,6 +462,8 @@ def main():
                 cfg = dict(variant=label, name=name, server_sha=digest, client_sha=sha,
                            seed=args.seed + rep, cpus=cpus, case=case,
                            options=opts, ms=args.ms, records=records, kernel=os.uname().release)
+                if args.no_server_pinning:
+                    cfg["pin_server"] = False
                 if name == "heavy":
                     # Allow the old server's 64 full frames, including 13-byte headers.
                     cfg["common"] = ["--outbound", str(64 * (size + 13))]

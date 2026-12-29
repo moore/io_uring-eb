@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from tune import CASES, check_limits, placement, reached, scheduling, service_threads, transitions
-from tune_report import compare, report
+from tune_report import compare, medians, report
 
 
 class Comparison(unittest.TestCase):
@@ -116,8 +116,23 @@ class Comparison(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "client settings"):
             compare(a, b)
         del b[0][1]["client_args"]
+        b[0][1]["pin_server"] = False
+        with self.assertRaisesRegex(ValueError, "thread placement"):
+            compare(a, b)
+        del b[0][1]["pin_server"]
         b[0][1]["client_sha"] = "different"
         with self.assertRaises(ValueError):
             compare(a, b)
         with self.assertRaises(ValueError):
             compare(a, self.group([100]))
+
+    def test_medians_report_partial_recovery_coverage(self):
+        group = self.group([100, 50, 75])
+        for (row, _), value in zip(group.values(), (0, None, 400)):
+            row.update(recovery_ms=value, disk_bytes=None)
+        result, = medians(dict(load=dict(auto=group)))
+        self.assertEqual(result["n"], 3)
+        self.assertEqual(result["timely"], 75)
+        self.assertEqual(result["recovery_ms"], 200)
+        self.assertEqual(result["recovery_count"], 2)
+        self.assertIsNone(result["disk_bytes"])

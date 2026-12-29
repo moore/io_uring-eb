@@ -40,6 +40,7 @@ def compare(control, variant):
             check(ca[key] == cb[key], f"unmatched {key}")
         check(ca.get("common") == cb.get("common"), "unmatched common settings")
         check(ca.get("client_args") == cb.get("client_args"), "unmatched client settings")
+        check(ca.get("pin_server", True) == cb.get("pin_server", True), "unmatched thread placement")
         check(a["timely"] > 0 and a["p99_us"] and b["p99_us"], "no measured answers")
         changes.append(dict(rate=100 * (b["timely"] / a["timely"] - 1),
                             delay=b["p99_us"] - a["p99_us"],
@@ -50,6 +51,7 @@ def compare(control, variant):
 
 def report(rows, reference):
     for name, variants in rows.items():
+        check(reference in variants, f"no {reference} control for {name}")
         control = variants[reference]
         for label, group in variants.items():
             if label == reference:
@@ -68,28 +70,48 @@ def report(rows, reference):
                           for metric in ("timely", "p99_us", "timeout_pct", "cores", "startup_ms")})
 
 
+def medians(rows):
+    """Keep missing counters blank and expose the coverage of transition timings."""
+    for name, variants in rows.items():
+        for label, group in variants.items():
+            runs = [row for row, _ in group.values()]
+            result = dict(case=name, variant=label, n=len(runs))
+            for key in runs[0]:
+                if key in ("case", "variant", "seed"):
+                    continue
+                values = [run[key] for run in runs if run[key] is not None]
+                result[key] = median(values) if values else None
+                if key in ("convergence_ms", "recovery_ms"):
+                    result[key.removesuffix("_ms") + "_count"] = len(values)
+            yield result
+
+
+def export(path, rows):
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("reference")
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--trials-csv", type=Path, help="refresh all metrics from compressed records")
+    parser.add_argument("--medians-csv", type=Path, help="all metric medians by case and variant")
     args = parser.parse_args()
     records = load(args.directory)
     rows = list(report(records, args.reference))
     check(rows, "need two or more variants")
     if args.csv:
-        with args.csv.open("w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=list(rows[0]))
-            w.writeheader()
-            w.writerows(rows)
+        export(args.csv, rows)
+    if args.medians_csv:
+        export(args.medians_csv, list(medians(records)))
     if args.trials_csv:
         trials = [row for variants in records.values() for runs in variants.values()
                   for row, _ in runs.values()]
-        with args.trials_csv.open("w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=list(trials[0]))
-            w.writeheader()
-            w.writerows(trials)
+        export(args.trials_csv, trials)
     print("case vs", args.reference, "   timely/s    paired %   wins  p99 us   delta us   timeout pp  cores delta")
     for r in rows:
         print("{case:10} {variant:10} {after_timely:8.0f} {rate_delta_pct:+7.2f} "
