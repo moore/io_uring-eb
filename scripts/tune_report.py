@@ -14,11 +14,14 @@ median = statistics.median
 
 def load(root):
     rows = defaultdict(lambda: defaultdict(dict))
+    binaries = {}
     for path in sorted(root.glob("*.json.gz")):
         with gzip.open(path, "rt") as f:
             data = json.load(f)
         validate(data)
         cfg = data["config"]
+        identity = (cfg["server_sha"], cfg["options"], cfg["client_sha"])
+        check(binaries.setdefault(cfg["variant"], identity) == identity, "changed variant")
         row = summarize(data)
         case = rows[cfg["name"]][cfg["variant"]]
         seed = cfg["seed"]
@@ -70,14 +73,23 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("reference")
     parser.add_argument("--csv", type=Path)
+    parser.add_argument("--trials-csv", type=Path, help="refresh all metrics from compressed records")
     args = parser.parse_args()
-    rows = list(report(load(args.directory), args.reference))
+    records = load(args.directory)
+    rows = list(report(records, args.reference))
     check(rows, "need two or more variants")
     if args.csv:
         with args.csv.open("w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0]))
             w.writeheader()
             w.writerows(rows)
+    if args.trials_csv:
+        trials = [row for variants in records.values() for runs in variants.values()
+                  for row, _ in runs.values()]
+        with args.trials_csv.open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(trials[0]))
+            w.writeheader()
+            w.writerows(trials)
     print("case vs", args.reference, "   timely/s    paired %   wins  p99 us   delta us   timeout pp  cores delta")
     for r in rows:
         print("{case:10} {variant:10} {after_timely:8.0f} {rate_delta_pct:+7.2f} "

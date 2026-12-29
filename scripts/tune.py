@@ -56,6 +56,13 @@ def topology():
     return list(groups.values())
 
 
+def machine(cores):
+    fields = Path("/proc/cpuinfo").read_text().splitlines()
+    model = next((s.split(":", 1)[1].strip() for s in fields if s.startswith("model name")), None)
+    return dict(kernel=os.uname().release, arch=os.uname().machine, processor=model,
+                cpu_groups=cores, page_bytes=os.sysconf("SC_PAGE_SIZE"))
+
+
 def placement(cores, case, rep):
     _, n, threads, *_ = case
     if len(cores) < n:
@@ -207,13 +214,44 @@ def trial(config, client, binary, fixture):
     return data
 
 
+def reached(samples, goal):
+    """Time to the start of two successive bins at 95% of the reference."""
+    if goal <= 0:
+        return None
+    for a, b in zip(samples, samples[1:]):
+        if min(a["goodput"], b["goodput"]) >= .95 * goal:
+            return a["start_ms"] - samples[0]["start_ms"]
+    return None
+
+
+def transitions(d):
+    # Estimate startup from the first phase when the load is repeated.
+    # For an actual change in load, start timing at the transition.
+    phases = d["phases"]
+    main = len(phases) // 2
+    first = main if len(phases) == 3 else 0
+    inputs = [s for s in d["samples"] if first <= s["phase"] <= main]
+    steady = [s["goodput"] for s in inputs if s["phase"] == main]
+    target = statistics.median(steady[len(steady) // 2:])
+    recovery = None
+    if len(phases) == 3:
+        recovery = reached([s for s in d["samples"] if s["phase"] == 2], phases[2]["load"])
+    return reached(inputs, target), recovery
+
+
 def summarize(d):
     cfg = d["config"]
     p = d["phases"][len(d["phases"]) // 2]
     srv = d["server"]
     a, s = srv["admission"], srv["stats"]
     (t0, v0), (t1, v1) = d["cpu"]
-    cores = (sum(v1) - sum(v0)) / (t1 - t0)
+    cpu = [(y - x) / (t1 - t0) for x, y in zip(v0, v1)]
+    cores = sum(cpu)
+    completion_rate = (p["sent"] - p["unanswered"]) * 1000 / p["ms"]
+    convergence, recovery = transitions(d)
+    start = d["hello"].get("tuning", {})
+    pool = start.get("buffers")
+    trace = a.get("recent", [])
     return dict(case=cfg["name"], variant=cfg["variant"], seed=cfg["seed"],
                 timely=p["goodput"], p99_us=p["answer_p99_us"], sent=p["send_rate"],
                 timeout_pct=100 * p["timeouts"] / max(1, p["sent"]),
@@ -224,7 +262,23 @@ def summarize(d):
                 mean_us=a["estimated_total_us"] / max(1, a["retired"]),
                 reads=s["max_reads"], send_group=s["ring_sends"] / max(1, s["ring_groups"]),
                 clocks=a["clock_reads"], completed=s["completed"], disk_bytes=d.get("disk_bytes"),
-                rss_kib=d.get("rss_kib"))
+                rss_kib=d.get("rss_kib"), cpu_rx=cpu[0], cpu_query=cpu[1], cpu_tx=sum(cpu[2:]),
+                cpu_us_per_completion=cores * 1e6 / max(1, completion_rate),
+                probe_us=start.get("calibration", {}).get("probe_us", 0),
+                convergence_ms=convergence, recovery_ms=recovery,
+                recovery_rate=d["phases"][-1]["goodput"] if len(d["phases"]) == 3 else None,
+                initial=a["initial"], lowest=a["lowest"], highest=a["highest"],
+                limit_changes=a["increases"] + a["decreases"],
+                last_change_at=trace[-1]["retired"] if trace else None,
+                refusals=s["rejected_full"], expired=s["expired_on_arrival"],
+                stream_refusals=s.get("rejected_stream"), global_refusals=s.get("rejected_global"),
+                blocked_refusals=s.get("rejected_blocked"), peak_queue=s["max_queued"],
+                allocated=s.get("allocated_buffers"), peak_buffers=s.get("max_buffers"),
+                buffer_capacity=pool, buffer_pct=100 * s["max_buffers"] / pool if pool else None,
+                buffer_stalls=s.get("buffer_stalls"), depth_stalls=s.get("depth_stalls"),
+                max_stream=s.get("max_stream_outstanding"), peak_active=s.get("max_active_streams"),
+                max_vector=s.get("max_frames_per_write"), max_group=s["max_send_batch"],
+                unsent_streams=d["client"]["sent_per_stream"].count(0))
 
 
 def signature(file):
@@ -264,6 +318,12 @@ def main():
     client = args.client.resolve()
     sha = signature(client)
     cores = topology()
+    host = args.out / "machine.json"
+    info = machine(cores)
+    if host.exists():
+        check(json.loads(host.read_text()) == info, "changed machine or CPU set")
+    else:
+        host.write_text(json.dumps(info, indent=2) + "\n")
     servers = variants(args.variant)
     rows = []
     for rep in range(args.pairs):

@@ -1,9 +1,25 @@
 import unittest
-from tune import CASES, placement
+from tune import CASES, placement, reached, transitions
 from tune_report import compare, report
 
 
 class Comparison(unittest.TestCase):
+    def test_startup_and_recovery_need_two_consecutive_bins(self):
+        def bins(phase, *values):
+            return [dict(phase=phase, start_ms=400 * phase + 100 * i, goodput=v)
+                    for i, v in enumerate(values)]
+        high = bins(1, 1000, 500, 980, 1020)
+        low = bins(2, 100, 80, 92, 100)
+        self.assertEqual(reached(high, 1000), 200)
+        self.assertIsNone(reached(low, 100))
+        self.assertIsNone(reached(low, 0))
+        row = dict(samples=bins(0, 1, 100, 100, 100) + high + low,
+                   phases=[dict(load=rate) for rate in [100, 1000, 100]])
+        self.assertEqual(transitions(row), (200, None))
+        low[2]["goodput"] = 95
+        self.assertEqual(transitions(row), (200, 200))
+        self.assertEqual(transitions(dict(samples=high, phases=[{}, {}])), (200, None))
+
     def test_disjoint_cpu_sets_and_rotation(self):
         cores = [[x, x+1] for x in range(0, 16, 2)]
         a, client = placement(cores, CASES["busy"], 0)
