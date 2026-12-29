@@ -180,6 +180,8 @@ impl Server {
         let plan = tuning::Plan::resolve(&cfg, size, tuning::Calibration::measure(size))?;
         let gets = plan.channel_capacity;
         let admission = Admission::new(&cfg.admission, plan.initial_limit, gets)?;
+        #[cfg(any(test, feature = "tuning-lab"))]
+        let admission = admission.fixed(cfg.fixed.fixed_limit.is_some());
         let reads = Reads::new(data, plan.ring_depth, plan.buffers, plan.preallocate, size)?;
         let (jobs, work) = bounded(gets);
         let (receipts, done) = bounded(gets);

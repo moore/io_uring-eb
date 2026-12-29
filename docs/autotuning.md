@@ -124,6 +124,46 @@ python3 scripts/tune.py --client target/tuning/bin/reference \
 python3 scripts/tune_report.py target/tuning/start-example fixed
 ```
 
+## Repeating an isolated measurement
+
+In the normal release `serve` has four performance settings. Give
+`--outbound` in bytes. The target is a mean and applies to the time
+between admission and retirement. A budget of zero on a GET still
+means refusal. The service never samples the clock to time an
+individual stage after startup.
+
+| Production setting | Default | Interpretation |
+| --- | ---: | --- |
+| `--target-us` | 700 | Target mean server residence, in µs |
+| `--retire-every` | 10,000 | Sample at this many retirements or a full drain, whichever comes first |
+| `--outbound` | 67,108,864 | Maximum pooled response storage |
+| `--max-connections` | 4,096 | Maximum simultaneous streams, including disconnects that still own work |
+
+The **experiment build only** accepts the following controls. All other
+decisions remain automatic. Pin other settings as needed to isolate a
+comparison. The experiment build still checks the physical bounds.
+
+| Exact override | What stays fixed |
+| --- | --- |
+| `--initial-limit` | First window only. Feedback can change it. |
+| `--max-outstanding` | Absolute ceiling and channel capacity, at most 4,096 GETs |
+| `--fixed-limit` | Entire admission window. Measures and accounts for retirement normally. Mutually exclusive with the initial limit. |
+| `--buffers` | Number of preallocated, reusable payload frames |
+| `--depth` | Read ring and working depth |
+| `--per-connection` | Stream allowance, still at most half the pool |
+| `--writers` | Writers, from 1 to 8 |
+| `--write-batch` | Maximum sockets per submission, from 1 to 64 |
+| `--frames-per-write` | Maximum replies per socket send, from 1 to 32 |
+| `--receive-polls`, `--query-spins`, `--writer-spins` | Post-work checks, from 0 to 65,535. Zero parks immediately. |
+| `--event-burst`, `--read-bytes` | At most 64 events per receive turn and 4,096 bytes per read |
+| `--accept-burst`, `--query-burst`, `--collect-burst`, `--output-burst` | Accepts, jobs, replies or sockets per turn, each from 1 to 64 |
+| `--receipt-burst` | Receipts per retirement turn, from 1 to 512 |
+
+An exact batch limit still processes partial groups immediately. A
+producer never waits for a full group. To measure old service behavior,
+use the release at the baseline commit. Reapplying its old limits to
+the new server would still use the new feedback code and accounting.
+
 ## Learning useful concurrency
 
 The job, per-writer reply and receipt queues each reserve one slot per

@@ -219,6 +219,8 @@ fn one_policy_and_valid_limits() {
         &["--buffers", "1"],
         &["--outbound", "25"],
         &["--initial-limit", "4097"],
+        &["--fixed-limit", "0"],
+        &["--fixed-limit", "9", "--max-outstanding", "8"],
         &["--max-outstanding", "0"],
         &["--max-connections", "0"],
         &["--max-connections", "65537"],

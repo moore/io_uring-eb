@@ -18,45 +18,47 @@ const MAX_WRITERS: usize = u8::BITS as usize;
 
 // The normal CLI never registers these arguments. Tests and the separate
 // experiment build can isolate one choice without forking the server.
-#[derive(Debug, Default)]
-#[cfg_attr(any(test, feature = "tuning-lab"), derive(clap::Args))]
+#[derive(Debug, Default, clap::Args)]
 pub(super) struct Fixed {
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub initial_limit: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    /// Keep admission at this exact limit while still measuring retirement.
+    #[arg(long, conflicts_with = "initial_limit")]
+    pub fixed_limit: Option<usize>,
+    #[arg(long)]
     pub max_outstanding: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub write_batch: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub writers: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub per_connection: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub depth: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub buffers: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub receive_polls: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub event_burst: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub read_bytes: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub accept_burst: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub receipt_burst: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub query_burst: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub collect_burst: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub output_burst: Option<usize>,
 
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub query_spins: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub writer_spins: Option<usize>,
-    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    #[arg(long)]
     pub frames_per_write: Option<usize>,
 }
 
@@ -283,6 +285,10 @@ impl Plan {
             .fixed
             .max_outstanding
             .unwrap_or_else(|| cfg.max_connections.saturating_mul(per_connection).min(4096));
+        ensure!(
+            (1..=4096).contains(&channel_capacity),
+            "max-outstanding must be 1..4096"
+        );
         // Separate the ring allocation (fixed for its lifetime) from the
         // active read limit. Reserve only what the buffers and channels
         // can support. An empty-only snapshot needs no parallel reads.
@@ -299,14 +305,22 @@ impl Plan {
         );
         // At startup allow one full dispatch turn. Admitted work also
         // includes replies, so read depth alone must not cap the window.
-        let initial_limit = cfg.fixed.initial_limit.unwrap_or_else(|| {
-            calibration.initial(
-                cfg.admission.target_us,
-                writers,
-                ring_depth.isqrt(),
-                channel_capacity.min(buffers).min(BATCH),
-            )
-        });
+        let initial_limit = cfg
+            .fixed
+            .fixed_limit
+            .or(cfg.fixed.initial_limit)
+            .unwrap_or_else(|| {
+                calibration.initial(
+                    cfg.admission.target_us,
+                    writers,
+                    ring_depth.isqrt(),
+                    channel_capacity.min(buffers).min(BATCH),
+                )
+            });
+        ensure!(
+            (1..=channel_capacity).contains(&initial_limit),
+            "admission limit must fit max-outstanding"
+        );
         // Start with room for reads and replies in equal proportions.
         // A burst of waiting reads can borrow more on the next turn.
         let depth = cfg
@@ -326,7 +340,10 @@ impl Plan {
         {
             fallbacks.push("CPU or TCP estimate unavailable, use one writer");
         }
-        if cfg.fixed.initial_limit.is_none() && calibration.send_ns.is_none() {
+        if cfg.fixed.fixed_limit.is_none()
+            && cfg.fixed.initial_limit.is_none()
+            && calibration.send_ns.is_none()
+        {
             fallbacks.push("TCP estimate unavailable, seed from ring capacity");
         }
         if frame_bytes > crate::wire::HEADER && calibration.query_ns.is_none() {

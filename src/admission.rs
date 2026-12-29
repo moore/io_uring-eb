@@ -38,6 +38,8 @@ pub struct Admission {
     initial: usize,
     ceiling: usize,
     limit: usize,
+    #[cfg(any(test, feature = "tuning-lab"))]
+    fixed: bool,
     lowest: usize,
     highest: usize,
     increases: u64,
@@ -84,6 +86,8 @@ impl Admission {
             initial,
             ceiling,
             limit: initial,
+            #[cfg(any(test, feature = "tuning-lab"))]
+            fixed: false,
             lowest: initial,
             highest: initial,
             increases: 0,
@@ -106,6 +110,12 @@ impl Admission {
             last_mean_us: None,
             estimated_total_us: 0,
         })
+    }
+
+    #[cfg(any(test, feature = "tuning-lab"))]
+    pub fn fixed(mut self, fixed: bool) -> Self {
+        self.fixed = fixed;
+        self
     }
 
     pub fn ceiling(&self) -> usize {
@@ -182,10 +192,14 @@ impl Admission {
         let old = self.limit;
         let target = self.target_us;
         let half_full = 2 * u128::from(self.depth_sum) >= old as u128 * n;
+        #[cfg(any(test, feature = "tuning-lab"))]
+        let usable = !self.fixed;
+        #[cfg(not(any(test, feature = "tuning-lab")))]
+        let usable = true;
         if !self.pressure || self.canceled {
             self.capacity.reset();
         }
-        if self.canceled || (!self.pressure && !half_full) {
+        if !usable || self.canceled || (!self.pressure && !half_full) {
             // Disconnects and sparse drains still count toward residence,
             // but are poor measurements of available processing capacity.
             self.feedback.reset();
@@ -243,6 +257,22 @@ mod tests {
             128,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_fixed_experimental_limit_still_measures_every_window() {
+        let mut a = policy().fixed(true);
+        for elapsed in [100, 10_000_000, 350, 200_000] {
+            a.exits = 100;
+            a.depth_sum = 3200;
+            a.pressure = true;
+            a.update(elapsed);
+            assert_eq!(a.limit, 32);
+        }
+        assert_eq!(a.retired, 400);
+        assert_eq!(a.pressure_windows, 4);
+        assert_eq!(a.capacity.probes, 0);
+        assert!(a.recent.is_empty());
     }
 
     #[test]

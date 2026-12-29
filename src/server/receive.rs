@@ -89,7 +89,7 @@ impl Front {
         listener.set_nonblocking(true)?;
         let reactor = Reactor::new()?;
         reactor.add(&listener, LISTENER)?;
-        let per_stream = if cfg.max_connections == 1 {
+        let per_stream = if cfg.fixed.per_connection.is_some() || cfg.max_connections == 1 {
             plan.per_connection.min(admission.ceiling())
         } else {
             admission
