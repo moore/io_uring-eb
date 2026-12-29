@@ -149,6 +149,14 @@ class Comparison(unittest.TestCase):
 
     def test_shared_cores_and_small_machines(self):
         groups = [[x, x+1] for x in range(0, 20, 2)]
+        shared_four = list(CASES["smt"])
+        shared_four[1] = 4
+        self.assertEqual(tuple(shared_four), CASES["apart"])
+        self.assertNotIn("apart", SMT_CASES)
+        self.assertEqual(placement(groups, CASES["apart"], 0),
+                         [[0, 2, 4, 6], [8, 10, 12, 14]])
+        self.assertEqual(placement(groups, shared_four, 0, smt=True),
+                         [[0, 2, 4, 6], [1, 3, 5, 7]])
         for tag in SMT_CASES:
             case = CASES[tag]
             server, client = placement(groups, case, 1, smt=True)

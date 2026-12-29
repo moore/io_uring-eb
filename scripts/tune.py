@@ -41,6 +41,9 @@ CASES = {
     "heavy": (32, 4, 4, 1048576, 20, 1400, [5000]),
     "overload": (4000, 4, 8, 4096, 20, 700, [100000, 1000000, 100000]),
     "smt": (1024, 8, 4, 4096, 20, 700, [700000]),
+    # Run this alongside smt with --server-cores 4. Only the generators'
+    # CPU set differs, so the normal release makes its own writer choice.
+    "apart": (1024, 4, 4, 4096, 20, 700, [700000]),
     "cold": (32, 5, 6, 65536, 2, 1400, [60000]),
     "disk": (128, 4, 4, 4096, 0, 1400, [250000]),
     # Fresh validation workloads after examining the initial results.
