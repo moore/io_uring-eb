@@ -20,7 +20,8 @@ def load(root):
             data = json.load(f)
         validate(data)
         cfg = data["config"]
-        identity = (cfg["server_sha"], cfg["options"], cfg["client_sha"])
+        identity = (cfg["server_sha"], cfg["options"], cfg["client_sha"],
+                    cfg.get("pin_server", True), cfg.get("placement_test"))
         check(binaries.setdefault(cfg["variant"], identity) == identity, "changed variant")
         row = summarize(data)
         case = rows[cfg["name"]][cfg["variant"]]
@@ -40,7 +41,13 @@ def compare(control, variant):
             check(ca[key] == cb[key], f"unmatched {key}")
         check(ca.get("common") == cb.get("common"), "unmatched common settings")
         check(ca.get("client_args") == cb.get("client_args"), "unmatched client settings")
-        check(ca.get("pin_server", True) == cb.get("pin_server", True), "unmatched thread placement")
+        same_placement = ca.get("pin_server", True) == cb.get("pin_server", True)
+        if "placement_test" in ca or "placement_test" in cb:
+            check(ca.get("placement_test") == cb.get("placement_test") and not same_placement
+                  and ca["server_sha"] == cb["server_sha"] and ca["options"] == cb["options"],
+                  "placement must be the only change")
+        else:
+            check(same_placement, "unmatched thread placement")
         check(a["timely"] > 0 and a["p99_us"] and b["p99_us"], "no measured answers")
         changes.append(dict(rate=100 * (b["timely"] / a["timely"] - 1),
                             delay=b["p99_us"] - a["p99_us"],

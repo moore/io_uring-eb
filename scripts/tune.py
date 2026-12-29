@@ -34,6 +34,7 @@ CASES = {
     "idle": (8, 4, 4, 4096, 20, 700, [1000]),
     "storage": (128, 4, 4, 4096, 0, 1400, [250000]),
     # Validation only.
+    "peak": (8, 4, 4, 4096, 20, 700, [1500000]),
     "mixed": (32, 3, 4, 64, 2, 350, [850000]),
     "many": (1024, 5, 6, 4096, 0, 1400, [800000]),
     "empty": (128, 4, 4, 0, 0, 350, [900000]),
@@ -41,7 +42,12 @@ CASES = {
     "overload": (4000, 4, 8, 4096, 20, 700, [100000, 1000000, 100000]),
     "smt": (1024, 8, 4, 4096, 20, 700, [700000]),
     "cold": (32, 5, 6, 65536, 2, 1400, [60000]),
+    "disk": (128, 4, 4, 4096, 0, 1400, [250000]),
 }
+
+# MiB of generated value data. The larger fixture changes only the
+# working set relative to "storage". Never evict an operator's snapshot.
+EVICT_MIB = {"storage": 256, "cold": 256, "disk": 1024}
 
 
 def topology():
@@ -128,6 +134,11 @@ def ready(p, count, server=False):
 
 def schedstat(task):
     return list(map(int, (task / "schedstat").read_text().split()[:3]))
+
+
+def read_bytes(pid):
+    io = Path(f"/proc/{pid}/io").read_text().splitlines()
+    return next(int(v.split()[1]) for v in io if v.startswith("read_bytes:"))
 
 
 def sample(ts, at, generators):
@@ -274,7 +285,7 @@ def trial(config, client, binary, fixture):
     opts = config["options"]
     cmd = [binary, "serve", fixture, "--addr", "127.0.0.1:0", "--clients", str(n),
            "--target-us", str(target), *config.get("common", []), *opts]
-    if config["name"] in ("storage", "cold"):
+    if config["name"] in EVICT_MIB:
         # Request eviction of just this generated data file, never drop system caches.
         with (fixture / "records.bin").open("rb") as f:
             os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
@@ -288,6 +299,9 @@ def trial(config, client, binary, fixture):
         if "--writers" in opts:
             writers = int(opts[opts.index("--writers") + 1])
         server_threads = ready(srv, 2 + writers, server=True)
+        if "placement_test" in config:
+            check(len(server_threads) <= len(server_cpus),
+                  "a placement comparison needs one available core per server thread")
         if config.get("pin_server", True) and len(server_threads) <= len(server_cpus):
             for task, cpu in zip(server_threads, server_cpus):
                 os.sched_setaffinity(int(task.name), {cpu})
@@ -314,9 +328,9 @@ def trial(config, client, binary, fixture):
             # includes its (one socket) setup in this epoch approximation.
             at = epoch + (len(rates) // 2) * ms * 1_000_000
             a = sample(server_threads, at + 100_000_000, generators)
+            initial_bytes = read_bytes(srv.pid)
             z = sample(server_threads, at + (ms - 100) * 1_000_000, generators)
-            io = Path(f"/proc/{srv.pid}/io").read_text().splitlines()
-            disk = next(int(v.split()[1]) for v in io if v.startswith("read_bytes:"))
+            disk = read_bytes(srv.pid)
             status = Path(f"/proc/{srv.pid}/status").read_text().splitlines()
             rss = next(int(v.split()[1]) for v in status if v.startswith("VmHWM:"))
             raw, _ = user.communicate(timeout=20 + ms * len(rates) / 1000)
@@ -325,7 +339,8 @@ def trial(config, client, binary, fixture):
         check(srv.returncode == 0, "unreconciled server")
     row, *bins = map(json.loads, raw.splitlines())
     data = dict(config=config, startup_us=startup_us, client_ready_ms=client_ready_ms,
-                hello=hello, disk_bytes=disk, rss_kib=rss, server=json.loads(final),
+                hello=hello, disk_bytes=disk, sample_read_bytes=disk - initial_bytes,
+                rss_kib=rss, server=json.loads(final),
                 client=row, cpu=[a, z], epoch=epoch,
                 phases=[v for v in bins if v["kind"] == "phase"],
                 samples=[v for v in bins if v["kind"] == "sample"])
@@ -389,6 +404,7 @@ def summarize(d):
                 peak_replies=s.get("max_queued_replies"), peak_ready=s.get("max_ready_streams"),
                 inactive_streams=d["client"]["sent_per_stream"].count(0),
                 clocks=a["clock_reads"], completed=s["completed"], disk_bytes=d.get("disk_bytes"),
+                sample_read_bytes=d.get("sample_read_bytes"),
                 rss_kib=d.get("rss_kib"), cpu_rx=cpu[0], cpu_query=cpu[1], cpu_tx=sum(cpu[2:]),
                 process_cores=process_cores,
                 **scheduling(*d["cpu"]),
@@ -446,8 +462,11 @@ def main():
     p.add_argument("--server-cores", type=int, help="override the cases' physical server CPU count")
     p.add_argument("--share-cpus", action="store_true",
                    help="place generators on server cores, preferring SMT siblings")
-    p.add_argument("--no-server-pinning", action="store_true",
-                   help="let Linux place service threads within the server CPU set")
+    pinning = p.add_mutually_exclusive_group()
+    pinning.add_argument("--no-server-pinning", action="store_true",
+                         help="let Linux place service threads within the server CPU set")
+    pinning.add_argument("--unpin-variant", metavar="NAME",
+                         help="test placement only, using two labels for identical server settings")
     p.add_argument("--variant", action="append", required=True, help="name=binary[,flag=number]")
     args = p.parse_args()
     check(args.ms >= 400 and args.ms % 100 == 0 and args.pairs > 0, "duration or pair count")
@@ -462,6 +481,11 @@ def main():
     else:
         host.write_text(json.dumps(info, indent=2) + "\n")
     servers = variants(args.variant)
+    if args.unpin_variant:
+        check(len(servers) == 2 and args.unpin_variant in servers,
+              "--unpin-variant requires two labels including the unpinned label")
+        a, b = servers.values()
+        check(a[1:] == b[1:], "placement test requires identical server binaries and options")
     rows = []
     for rep in range(args.pairs):
         rng = random.Random(args.seed + rep // 2)
@@ -481,8 +505,8 @@ def main():
             if args.warm and len(case[-1]) == 1:
                 case[-1] = case[-1] * 2
             size = case[3]
-            if name in ("storage", "cold"):
-                records = 256 * 1024**2 // size
+            if name in EVICT_MIB:
+                records = EVICT_MIB[name] * 1024**2 // size
             else:
                 records = min(4096, 64 * 1024**2 // max(1, size))
             fixture = args.out / f"data-{records}-{size}"
@@ -496,6 +520,9 @@ def main():
                            options=opts, ms=args.ms, records=records, kernel=os.uname().release)
                 if args.no_server_pinning:
                     cfg["pin_server"] = False
+                if args.unpin_variant:
+                    cfg["placement_test"] = args.unpin_variant
+                    cfg["pin_server"] = label != args.unpin_variant
                 if name == "heavy":
                     # Allow the old server's 64 full frames, including 13-byte headers.
                     cfg["common"] = ["--outbound", str(64 * (size + 13))]

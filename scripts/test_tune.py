@@ -150,3 +150,15 @@ class Comparison(unittest.TestCase):
         self.assertEqual(result["recovery_ms"], 200)
         self.assertEqual(result["recovery_count"], 2)
         self.assertIsNone(result["disk_bytes"])
+
+    def test_placement_comparison_requires_identical_executables_and_flags(self):
+        a, b = self.group([100]), self.group([125])
+        for g, pinned in [(a, True), (b, False)]:
+            g[0][1].update(server_sha="123", options=[], placement_test="free", pin_server=pinned)
+        self.assertEqual(compare(a, b)[0]["rate"], 25)
+        b[0][1]["options"] = ["--writers", "1"]
+        with self.assertRaisesRegex(ValueError, "only change"):
+            compare(a, b)
+        b[0][1].update(server_sha="456", options=[])
+        with self.assertRaisesRegex(ValueError, "only change"):
+            compare(a, b)
