@@ -166,7 +166,7 @@ wake the appropriate thread. No periodic timer drives admission.
 | Accepted connections | 4,096 | The peer disconnects and all receipts return. |
 | Admitted GETs | Adaptive, at most 4,096 | The receiver processes each GET receipt. |
 | GETs per connection | 16 | The same receipt returns the stream slot. |
-| File reads in flight | 32 | A complete read or error is reaped. |
+| File reads in flight | Adaptive within the pool | A complete read or error is reaped. |
 | Read buffers | Up to 2,048 | A finished or canceled value returns to the pool after the kernel releases it. |
 | Response buffer budget | 64 MiB | Allocated payloads stay in the pool until shutdown. |
 
@@ -185,6 +185,14 @@ frames to cover the starting admission limit. Allocate an extra frame
 only when a nonempty hit needs one and none is free. A snapshot with
 only empty values needs no initial allocation. Empty hits and misses
 use inline headers. The budget covers the pooled frames alone.
+
+The file ring has space for the smaller of the buffer and channel
+capacities. An empty-only snapshot uses a single entry. Initially allow
+half of the starting GETs to be reading at once, rounded up. The worker
+observes the pending reads plus deferred work with available buffers.
+The [read limit](src/server/width.rs) grows when there is excess demand
+and contracts after repeated underuse. The ring never needs resizing.
+Contraction leaves in-flight reads and their memory alone.
 
 Short or interrupted file reads are resubmitted before the worker
 can sleep. On disconnect the receiver stops reading, the worker cancels

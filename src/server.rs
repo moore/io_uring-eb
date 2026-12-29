@@ -5,6 +5,7 @@ mod receive;
 mod send;
 mod tuning;
 mod wake;
+mod width;
 mod worker;
 
 use std::{
@@ -64,9 +65,6 @@ pub struct Config {
     /// Maximum queued and active requests on each connection.
     #[arg(long)]
     per_connection: Option<usize>,
-    /// Maximum simultaneous io_uring file reads.
-    #[arg(long)]
-    depth: Option<usize>,
     /// Socket writers (1 or 2). Each connection stays with one writer.
     #[arg(long, default_value_t = 2)]
     writers: usize,
@@ -193,7 +191,7 @@ impl Server {
         let plan = tuning::Plan::resolve(&cfg, size, tuning::Calibration::measure(size))?;
         let gets = plan.channel_capacity;
         let admission = Admission::new(&cfg.admission, plan.initial_limit, gets)?;
-        let reads = Reads::new(data, plan.depth, plan.buffers, plan.preallocate, size)?;
+        let reads = Reads::new(data, plan.ring_depth, plan.buffers, plan.preallocate, size)?;
         let (jobs, work) = bounded(gets);
         let (receipts, done) = bounded(gets);
         let (recycle, free) = bounded(plan.buffers);
@@ -212,7 +210,9 @@ impl Server {
                 recycle.clone(),
             )?);
         }
-        let worker = Worker::new(index, reads, work, replies, free)?;
+
+        let depth = width::Width::new(plan.depth, plan.ring_depth, cfg.fixed.depth.is_some());
+        let worker = Worker::new(index, reads, depth, work, replies, free)?;
         let front = Front::new(cfg, plan, admission, jobs, done)?;
         let shared = Shared {
             receive: Bell::new(&front.reactor)?,
@@ -287,6 +287,7 @@ impl Server {
             "{}",
             serde_json::json!({
                 "calibration": self.front.plan.calibration,
+                "read_depth": self.worker.depth,
                 "kind": "final", "threads": 2 + self.writers.len(),
                 "writers": self.writers.iter().map(|w| &w.stats).collect::<Vec<_>>(),
                 "write_batch": self.front.plan.write_batch,

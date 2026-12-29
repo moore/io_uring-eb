@@ -18,6 +18,8 @@ pub(super) struct Fixed {
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub max_outstanding: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub depth: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub buffers: Option<usize>,
 }
 
@@ -101,6 +103,7 @@ pub(super) struct Plan {
     pub buffers: usize,
     pub preallocate: usize,
     pub depth: usize,
+    pub ring_depth: usize,
     pub per_connection: usize,
     pub writers: usize,
     pub write_batch: usize,
@@ -136,11 +139,6 @@ impl Plan {
             (2..=allowed).contains(&buffers),
             "buffers must be 2..{allowed}"
         );
-        let depth = cfg.depth.unwrap_or(32.min(buffers));
-        ensure!(
-            (1..=buffers).contains(&depth),
-            "depth must fit the buffer pool"
-        );
         let per_connection = cfg.per_connection.unwrap_or(16.min(buffers / 2));
         ensure!(
             (1..=buffers / 2).contains(&per_connection),
@@ -150,16 +148,36 @@ impl Plan {
             .fixed
             .max_outstanding
             .unwrap_or_else(|| cfg.max_connections.saturating_mul(per_connection).min(4096));
+        // Separate the ring allocation (fixed for its lifetime) from the
+        // active read limit. Reserve only what the buffers and channels
+        // can support. An empty-only snapshot needs no parallel reads.
+        let ring_depth = cfg.fixed.depth.unwrap_or_else(|| {
+            if frame_bytes == crate::wire::HEADER {
+                1
+            } else {
+                buffers.min(channel_capacity)
+            }
+        });
+        ensure!(
+            (1..=buffers).contains(&ring_depth),
+            "depth must fit the buffer pool"
+        );
         // At startup allow one full dispatch turn. Admitted work also
         // includes replies, so read depth alone must not cap the window.
         let initial_limit = cfg.fixed.initial_limit.unwrap_or_else(|| {
             calibration.initial(
                 cfg.admission.target_us,
                 cfg.writers,
-                depth,
+                ring_depth.isqrt(),
                 channel_capacity.min(buffers).min(BATCH),
             )
         });
+        // Start with room for reads and replies in equal proportions.
+        // A burst of waiting reads can borrow more on the next turn.
+        let depth = cfg
+            .fixed
+            .depth
+            .unwrap_or(initial_limit.div_ceil(2).min(ring_depth));
         let preallocate = if cfg.fixed.buffers.is_some() {
             buffers
         } else if frame_bytes == crate::wire::HEADER {
@@ -173,6 +191,7 @@ impl Plan {
             buffers,
             preallocate,
             depth,
+            ring_depth,
             per_connection,
             writers: cfg.writers,
             write_batch: cfg.write_batch,

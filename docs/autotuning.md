@@ -131,3 +131,12 @@ when the read limit was reached. Empty spins do not repeat a stall.
 The harness also samples the process's resident high-water mark from
 Linux near the end of the measured phase. It includes memory outside
 the pool.
+
+`tuning.ring_depth` is the maximum simultaneous reads the server allows.
+`tuning.depth` is the initial working limit. The final `read_depth`
+includes changes and the last working limit. A full file ring does not
+stall an inline miss unless a prior GET is already waiting for a slot.
+The depth controller counts only turns starting at least one read.
+If runnable demand exceeds the current width, grow by at most a factor
+of two for the next turn. Otherwise, after one sample per physical slot, round
+peak demand up to a power of two and reduce by at most half.

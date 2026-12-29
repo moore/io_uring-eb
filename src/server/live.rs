@@ -1111,3 +1111,25 @@ fn minimal_outbound_runs_and_all_credits_return() -> Result<()> {
     assert!(s.worker.reads.allocated() <= 2);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn depth_can_grow_after_a_burst_without_losing_held_jobs() -> Result<()> {
+    let (_tmp, mut s) = server(4096, &["--initial-limit", "8"])?;
+    assert_eq!(s.worker.depth.limit, 4);
+    let _peer = connect(&s)?;
+    s.front.accept()?;
+    for id in 0..8 {
+        s.admit(0, req(id, 0))?;
+    }
+    s.dispatch()?;
+    assert_eq!(s.worker.reads.pending(), 4);
+    assert_eq!(s.worker.held.len(), 4);
+    assert_eq!(s.worker.stats.depth_stalls, 4);
+    assert_eq!(s.worker.depth.limit, 8);
+    reap_all(&mut s)?;
+    s.step_writer()?;
+    assert_eq!(s.front.stats.completed, 8);
+    drained(&s);
+    Ok(())
+}

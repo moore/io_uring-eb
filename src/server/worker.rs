@@ -11,6 +11,7 @@ use anyhow::{Result, ensure};
 use crossbeam_channel::{Receiver, Sender};
 use serde::Serialize;
 
+use super::width::Width;
 use super::{BATCH, Frame, Job, Peer, Reply, Shared, deliver};
 use crate::{
     fixture::Record,
@@ -33,6 +34,7 @@ pub(super) struct Stats {
 pub(super) struct Worker {
     pub reactor: Reactor,
     pub reads: Reads<Arc<Peer>>,
+    pub depth: Width,
     pub index: HashMap<u64, Record>,
     pub jobs: Receiver<Job>,
     pub held: VecDeque<Job>,
@@ -47,6 +49,7 @@ impl Worker {
     pub(super) fn new(
         index: HashMap<u64, Record>,
         reads: Reads<Arc<Peer>>,
+        depth: Width,
         jobs: Receiver<Job>,
         replies: Vec<Sender<Reply>>,
         free: Receiver<Vec<u8>>,
@@ -56,6 +59,7 @@ impl Worker {
         Ok(Self {
             reactor,
             reads,
+            depth,
             index,
             jobs,
             held: VecDeque::new(),
@@ -124,10 +128,12 @@ impl Worker {
         let waiting = self.jobs.len() + self.held.len();
         self.stats.max_queued = self.stats.max_queued.max(waiting);
         let mut active = self.notify != 0;
+        let before = self.stats.file_reads;
         for _ in 0..waiting.min(BATCH) {
             // Preserve GET order when buffers run out, but keep consuming
             // closed peers' jobs so disconnects can return their credits.
-            let next = if self.reads.can_start() {
+            let room = self.reads.can_start(self.depth.limit);
+            let next = if room {
                 self.held.pop_front().or_else(|| self.jobs.try_recv().ok())
             } else {
                 self.jobs.try_recv().ok()
@@ -137,19 +143,21 @@ impl Worker {
             let id = job.id;
             let frame = if job.peer.closed.load(Acquire) {
                 Frame::Canceled
-            } else if !self.reads.can_start() {
-                if self.reads.available() == 0 {
-                    self.stats.buffer_stalls += 1;
-                } else {
-                    self.stats.depth_stalls += 1;
-                }
-                self.held.push_back(job);
-                continue;
             } else {
+                // A miss or empty hit does not need a read slot. Once
+                // a job really needs to wait, preserve FIFO dispatch.
+                if !room && !self.held.is_empty() {
+                    self.defer(job);
+                    continue;
+                }
                 let record = job.key.and_then(|k| self.index.get(&k).copied());
                 if let Some(record) = record
                     && record.len != 0
                 {
+                    if !room {
+                        self.defer(job);
+                        continue;
+                    }
                     self.reads.start(job.peer, id, record)?;
                     self.stats.file_reads += 1;
                     self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
@@ -168,6 +176,11 @@ impl Worker {
                 frame,
             })?;
         }
+        if self.stats.file_reads != before {
+            // A buffer shortage cannot be relieved by deeper reads.
+            let deferred = self.held.len().min(self.reads.available());
+            self.depth.observe(self.reads.pending() + deferred);
+        }
         // Signal only the writers that received work in this turn.
         while self.notify != 0 {
             let writer = self.notify.trailing_zeros() as usize;
@@ -179,6 +192,15 @@ impl Worker {
             self.reads.flush()?;
         }
         Ok(active)
+    }
+
+    fn defer(&mut self, job: Job) {
+        if self.reads.available() == 0 {
+            self.stats.buffer_stalls += 1;
+        } else {
+            self.stats.depth_stalls += 1;
+        }
+        self.held.push_back(job);
     }
 
     pub(super) fn run(&mut self, shared: &Shared) -> Result<()> {

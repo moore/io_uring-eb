@@ -135,8 +135,9 @@ impl<T> Reads<T> {
         self.pool.capacity - self.pool.unallocated
     }
 
-    pub fn can_start(&self) -> bool {
-        self.pending.len() < self.depth && self.available() != 0
+    pub fn can_start(&self, limit: usize) -> bool {
+        debug_assert!(limit <= self.depth);
+        self.pending.len() < limit && self.available() != 0
     }
 
     pub fn recycle(&mut self, frame: Vec<u8>) {
@@ -144,7 +145,7 @@ impl<T> Reads<T> {
     }
 
     pub fn start(&mut self, conn: T, id: u64, record: Record) -> Result<()> {
-        debug_assert!(self.can_start() && record.len != 0);
+        debug_assert!(self.can_start(self.depth) && record.len != 0);
         let mut frame = self.pool.take();
         debug_assert!(HEADER + record.len as usize <= frame.capacity());
         frame.resize(HEADER + record.len as usize, 0);
