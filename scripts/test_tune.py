@@ -1,11 +1,25 @@
 import tempfile
 import unittest
 from pathlib import Path
-from tune import CASES, check_limits, placement, reached, service_threads, transitions
+from tune import CASES, check_limits, placement, reached, scheduling, service_threads, transitions
 from tune_report import compare, report
 
 
 class Comparison(unittest.TestCase):
+    def test_scheduler_samples_separate_roles_and_support_old_trials(self):
+        self.assertIsNone(scheduling([1, []], [2, []])["rx_runq_ms_s"])
+        start = [0, [], 0, dict(server=[[0, 0, 0]] * 4, client=[[10, 20, 30]])]
+        finish = [500_000_000, [], 0,
+                  dict(server=[[1, 2_000_000, 20], [2, 0, 0], [2, 1_000_000, 20],
+                               [2, 1_000_000, 30]], client=[[5, 50_020, 31]])]
+        result = scheduling(start, finish)
+        self.assertEqual(result["rx_runq_ms_s"], 4)
+        self.assertEqual(result["rx_runq_us_slice"], 100)
+        self.assertIsNone(result["query_runq_us_slice"])
+        self.assertEqual(result["tx_slices_s"], 100)
+        self.assertEqual(result["tx_runq_us_slice"], 40)
+        self.assertEqual(result["client_runq_us_slice"], 50)
+
     def test_reject_out_of_bounds_service_decisions(self):
         plan = dict(writers=1, write_batch=8, gather=dict(frames=2), receive_polls=0)
         counts = dict(max_frames_per_write=2, max_send_batch=6)

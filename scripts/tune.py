@@ -125,13 +125,41 @@ def ready(p, count, server=False):
     raise RuntimeError(f"failed to start {count} threads")
 
 
-def sample(ts, at):
+def schedstat(task):
+    return list(map(int, (task / "schedstat").read_text().split()[:3]))
+
+
+def sample(ts, at, generators):
     time.sleep(max(0, (at - NOW()) / 1e9))
     stamp = NOW()
-    app_ns = [int((d / "schedstat").read_text().split()[0]) for d in ts]
+    server = [schedstat(d) for d in ts]
+    client = [schedstat(d) for d in generators]
+    app_ns = [row[0] for row in server]
     stat = (ts[0].parents[1] / "stat").read_text().rsplit(")", 1)[1].split()
     process_ns = sum(map(int, stat[11:13])) * 1_000_000_000 // os.sysconf("SC_CLK_TCK")
-    return [stamp, app_ns, process_ns]
+    return [stamp, app_ns, process_ns, dict(server=server, client=client)]
+
+
+def scheduling(start, end):
+    """Time runnable but awaiting a CPU, excluding time blocked asleep in epoll."""
+    keys = ("rx", "query", "tx", "client")
+    out = {f"{role}_{metric}": None for role in keys
+           for metric in ("runq_ms_s", "slices_s", "runq_us_slice")}
+    if min(len(start), len(end)) < 4:
+        return out
+    dt = end[0] - start[0]
+    for role, group, slots in (("rx", "server", slice(0, 1)),
+                               ("query", "server", slice(1, 2)),
+                               ("tx", "server", slice(2, None)),
+                               ("client", "client", slice(None))):
+        a, b = start[3][group][slots], end[3][group][slots]
+        check(len(a) == len(b) > 0 and dt > 0, "scheduler sample")
+        wait = sum(y[1] - x[1] for x, y in zip(a, b))
+        runs = sum(y[2] - x[2] for x, y in zip(a, b))
+        out[role + "_runq_ms_s"] = wait * 1_000 / dt
+        out[role + "_slices_s"] = runs * 1e9 / dt
+        out[role + "_runq_us_slice"] = wait / runs / 1_000 if runs else None
+    return out
 
 
 def check(ok, why):
@@ -248,8 +276,10 @@ def trial(config, client, binary, fixture):
                  "--phase-ms", str(ms), "--sample-ms", "100", "--seed", str(config["seed"]),
                  *config.get("client_args", [])]
         with run(clients, bench) as user:
+            generators = [Path(f"/proc/{user.pid}")]
             if g > 1:
                 threads = ready(user, 1 + g)
+                generators = threads[1:]
                 if len(clients) == g:
                     for task, cpu in zip(threads[1:], clients):
                         os.sched_setaffinity(int(task.name), {cpu})
@@ -257,8 +287,8 @@ def trial(config, client, binary, fixture):
             # Measure the middle of the test phase. The single-client case
             # includes its (one socket) setup in this epoch approximation.
             at = epoch + (len(rates) // 2) * ms * 1_000_000
-            a = sample(server_threads, at + 100_000_000)
-            z = sample(server_threads, at + (ms - 100) * 1_000_000)
+            a = sample(server_threads, at + 100_000_000, generators)
+            z = sample(server_threads, at + (ms - 100) * 1_000_000, generators)
             io = Path(f"/proc/{srv.pid}/io").read_text().splitlines()
             disk = next(int(v.split()[1]) for v in io if v.startswith("read_bytes:"))
             status = Path(f"/proc/{srv.pid}/status").read_text().splitlines()
@@ -330,6 +360,7 @@ def summarize(d):
                 clocks=a["clock_reads"], completed=s["completed"], disk_bytes=d.get("disk_bytes"),
                 rss_kib=d.get("rss_kib"), cpu_rx=cpu[0], cpu_query=cpu[1], cpu_tx=sum(cpu[2:]),
                 process_cores=process_cores,
+                **scheduling(*d["cpu"]),
                 process_us_per_completion=(process_cores * 1e6 / max(1, completion_rate)
                                            if process_cores is not None else None),
                 cpu_us_per_completion=cores * 1e6 / max(1, completion_rate),
