@@ -283,7 +283,7 @@ footer .pairs{margin:10px 0;gap:5px 18px}
     </ol>
   </details>
   <details id="busy" data-start="0">
-    <summary>10,000 retirements without a drain</summary>
+    <summary>10,000 retirements without a drain (default)</summary>
     <p>A busy boundary reuses one clock reading to end the current interval and start the next. The table shows only the two selected GETs.</p>
     <ol>
       <li data-label="Still busy">
@@ -296,7 +296,7 @@ footer .pairs{margin:10px 0;gap:5px 18px}
       <li data-label="Retire number 10,000">
         <span class="kicker">Receiver · Clock read</span>
         <h3>The server updates its estimate</h3>
-        <p>Processing the receipt for ID 20 brings the count to 10,000. The controller uses the elapsed time and all 10,000 observed depths to adjust the admission limit. ID 12 keeps its slot.</p>
+        <p>ID 20 reaches the default measurement count of 10,000. The server uses elapsed time and all 10,000 observed depths to estimate mean residence. ID 12 keeps its slot. Set <code>--retire-every</code> to change the count.</p>
         <data value="live reading">GET 12 · Live · Read submitted · 4,109 B</data>
         <data value="live retired">GET 20 · Live · Retired · 0 B</data>
       </li>
@@ -399,7 +399,7 @@ footer .pairs{margin:10px 0;gap:5px 18px}
       <li data-label="Refuse admission">
         <span class="kicker">Receiver · Admission</span>
         <h3>The receiver counts the refusal</h3>
-        <p>The receiver consumes ID 12, increments rejected_full and records pressure. It immediately continues parsing. There is no lookup, clock read, writer job or reply.</p>
+        <p>This stream has room, so the receiver counts a global refusal and records pressure. It consumes ID 12 and immediately continues parsing. There is no lookup, clock read, writer job or reply.</p>
         <data value="live dropped">GET 12 · Live · No reply · 0 B</data>
       </li>
       <li data-label="Wait for expiry">

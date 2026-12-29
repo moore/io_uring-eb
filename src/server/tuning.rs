@@ -1,5 +1,6 @@
 //! Machine-local estimates used only at startup. A probe is a hint for the
 //! first requests, not a measurement of the real client's round trip.
+mod topology;
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
@@ -7,6 +8,9 @@ use std::{
 };
 
 use serde::Serialize;
+
+// The query thread records writers needing a wakeup in one byte.
+const MAX_WRITERS: usize = u8::BITS as usize;
 
 // The normal CLI never registers these arguments. Tests and the separate
 // experiment build can isolate one choice without forking the server.
@@ -17,6 +21,8 @@ pub(super) struct Fixed {
     pub initial_limit: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub max_outstanding: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub writers: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub per_connection: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
@@ -29,17 +35,43 @@ pub(super) struct Fixed {
 pub(super) struct Calibration {
     pub probe_us: u64,
     pub send_ns: Option<u64>,
+    pub receive_ns: Option<u64>,
+    pub parallelism: usize,
+    pub allowed_cores: Option<usize>,
 }
 
 impl Calibration {
     pub fn measure(frame_bytes: usize) -> Self {
         let start = Instant::now();
         let end = start + Duration::from_millis(250);
-        let send_ns = socket_cost(frame_bytes, end).ok();
+        let parallelism = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let allowed_cores = topology::physical(end, parallelism);
+        let (send_ns, receive_ns) = socket_cost(frame_bytes, end)
+            .map(|(send, receive)| (Some(send), Some(receive)))
+            .unwrap_or_default();
         Self {
             probe_us: start.elapsed().as_micros() as u64,
             send_ns,
+            receive_ns,
+            parallelism,
+            allowed_cores,
         }
+    }
+
+    fn writers(&self, connections: usize) -> usize {
+        let (Some(send), Some(receive), Some(cores)) =
+            (self.send_ns, self.receive_ns, self.allowed_cores)
+        else {
+            return 1;
+        };
+        // Reserve a receiver and query worker. Select the smallest set
+        // that can match the estimated pace of one receiver, within the
+        // process's CPU allocation. Never reassign a live socket.
+        let spare = cores.min(self.parallelism).saturating_sub(2).max(1);
+        let demand = send.div_ceil(receive).min(MAX_WRITERS as u64) as usize;
+        demand.min(spare).min(connections).max(1)
     }
 
     // The cost includes draining the peer and is an approximate pace.
@@ -55,7 +87,10 @@ impl Calibration {
     }
 }
 
-fn socket_cost(frame_bytes: usize, end: Instant) -> io::Result<u64> {
+fn socket_cost(frame_bytes: usize, end: Instant) -> io::Result<(u64, u64)> {
+    if Instant::now() >= end {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let left = end.saturating_duration_since(Instant::now());
@@ -69,15 +104,33 @@ fn socket_cost(frame_bytes: usize, end: Instant) -> io::Result<u64> {
     // invalidates the hint. Avoid large, unbounded preflight transfers.
     let data = vec![0; frame_bytes.min(8192)];
     let mut dst = vec![0; data.len()];
-    median_cost(end, || {
+    let send = median_cost(end, || {
         tx.write_all(&data)?;
         rx.read_exact(&mut dst)
-    })
+    })?;
+
+    // Keep the receive queue readable throughout. Charge one readiness
+    // check and one fixed-size GET read. Exclude the peer's writes.
+    let reactor = crate::net::Reactor::new()?;
+    reactor.add(&rx, 1)?;
+    let mut events = Vec::with_capacity(1);
+    let mut query = crate::wire::query(1, 1, 1);
+    tx.write_all(&query.repeat(SAMPLES * GROUP))?;
+    let receive = median_cost(end, || {
+        reactor.wait(&mut events, Some(&Default::default()))?;
+        if events.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        rx.read_exact(&mut query)
+    })?;
+    Ok((send, receive))
 }
 
+const SAMPLES: usize = 5;
+const GROUP: usize = 32;
+
 fn median_cost(end: Instant, mut operation: impl FnMut() -> io::Result<()>) -> io::Result<u64> {
-    const GROUP: u128 = 32;
-    let mut samples = [0; 5];
+    let mut samples = [0; SAMPLES];
     for sample in &mut samples {
         let start = Instant::now();
         if start >= end {
@@ -90,7 +143,7 @@ fn median_cost(end: Instant, mut operation: impl FnMut() -> io::Result<()>) -> i
         if now >= end {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        *sample = ((now - start).as_nanos() / GROUP).max(1) as u64;
+        *sample = ((now - start).as_nanos() / GROUP as u128).max(1) as u64;
     }
     samples.sort_unstable();
     Ok(samples[samples.len() / 2])
@@ -121,7 +174,14 @@ impl Plan {
     ) -> anyhow::Result<Self> {
         use super::{BATCH, MAX_CONNECTIONS};
         use anyhow::ensure;
-        ensure!(matches!(cfg.writers, 1 | 2), "writers must be 1 or 2");
+        let writers = cfg
+            .fixed
+            .writers
+            .unwrap_or_else(|| calibration.writers(cfg.max_connections));
+        ensure!(
+            (1..=MAX_WRITERS).contains(&writers),
+            "writers must be 1..{MAX_WRITERS}"
+        );
         ensure!(
             (1..=BATCH).contains(&cfg.write_batch),
             "write-batch must be 1..{BATCH}"
@@ -169,7 +229,7 @@ impl Plan {
         let initial_limit = cfg.fixed.initial_limit.unwrap_or_else(|| {
             calibration.initial(
                 cfg.admission.target_us,
-                cfg.writers,
+                writers,
                 ring_depth.isqrt(),
                 channel_capacity.min(buffers).min(BATCH),
             )
@@ -195,7 +255,7 @@ impl Plan {
             depth,
             ring_depth,
             per_connection,
-            writers: cfg.writers,
+            writers,
             write_batch: cfg.write_batch,
             channel_capacity,
             initial_limit,
@@ -222,5 +282,31 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn writer_selection_reserves_cpu_and_obeys_the_process_budget() {
+        let mut probe = Calibration {
+            parallelism: 16,
+            allowed_cores: Some(5),
+            send_ns: Some(9000),
+            receive_ns: Some(2000),
+            ..Default::default()
+        };
+        assert_eq!(probe.writers(4096), 3);
+        assert_eq!(probe.writers(1), 1);
+        probe.parallelism = 4;
+        assert_eq!(probe.writers(4096), 2);
+        probe.parallelism = 1;
+        assert_eq!(probe.writers(4096), 1);
+        probe.parallelism = 16;
+        probe.allowed_cores = Some(16);
+        assert_eq!(probe.writers(4096), 5);
+        probe.receive_ns = Some(500);
+        assert_eq!(probe.writers(4096), MAX_WRITERS);
+        probe.send_ns = Some(300);
+        assert_eq!(probe.writers(4096), 1);
+        probe.allowed_cores = None;
+        assert_eq!(probe.writers(4096), 1);
     }
 }

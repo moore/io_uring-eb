@@ -1,4 +1,4 @@
-//! One receiver, one query worker and one or two socket writers.
+//! One receiver, one query worker and a calibrated set of socket writers.
 //! Only admitted GETs occupy queue slots. Each stays live until a writer
 //! reports completion or cancellation to the receiver.
 mod receive;
@@ -62,9 +62,6 @@ pub struct Config {
     #[cfg_attr(any(test, feature = "tuning-lab"), command(flatten))]
     #[cfg_attr(not(any(test, feature = "tuning-lab")), arg(skip))]
     fixed: tuning::Fixed,
-    /// Socket writers (1 or 2). Each connection stays with one writer.
-    #[arg(long, default_value_t = 2)]
-    writers: usize,
     /// Ready sockets per send submission (1..64). Use 1 for direct writes.
     #[arg(long, default_value_t = 8)]
     write_batch: usize,
@@ -243,14 +240,19 @@ impl Server {
                 })?;
             let mut handles = Vec::with_capacity(self.writers.len());
             for (i, writer) in self.writers.iter_mut().enumerate() {
-                let name = if i == 0 { "kv-write" } else { "kv-write2" };
-                handles.push(thread::Builder::new().name(name.into()).spawn_scoped(
-                    scope,
-                    move || {
-                        let _stop = StopOnExit(shared);
-                        writer.run(shared, &shared.write[i])
-                    },
-                )?);
+                let name = if i == 0 {
+                    "kv-write".to_owned()
+                } else {
+                    format!("kv-write{}", i + 1)
+                };
+                handles.push(
+                    thread::Builder::new()
+                        .name(name)
+                        .spawn_scoped(scope, move || {
+                            let _stop = StopOnExit(shared);
+                            writer.run(shared, &shared.write[i])
+                        })?,
+                );
             }
             let result = self.front.run(shared);
             drop(stop);

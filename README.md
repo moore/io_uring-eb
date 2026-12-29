@@ -1,9 +1,9 @@
 # Read-only GETs with io_uring
 
 A Linux server reads immutable values from a file over persistent TCP
-connections. By default `serve` uses four threads. One accepts connections
-and decides admission, one looks up keys and submits `io_uring` file reads,
-and two write replies. Each connection has one writer for its whole
+connections. One thread accepts connections and decides admission,
+one looks up keys and submits `io_uring` file reads, and the server
+selects a set of writers at startup. Each connection has one writer for its whole
 lifetime. Each writer can send to eight ready sockets in one `io_uring`
 submission. A lone socket gets a direct vectored write. Idle threads
 sleep in `epoll`.
@@ -104,19 +104,17 @@ The pool grows on demand and reuses buffers. This budget excludes the
 index, channels, socket memory and other process overhead.
 
 Remove `--initial-limit`, `--max-outstanding`, `--per-connection`,
-`--buffers` and `--depth` from old commands.
+`--buffers`, `--depth` and `--writers` from old commands.
 The [tuning study](docs/autotuning.md)
 describes the startup probe and the fixed settings available for tests.
 
 ### Socket writers
 
-Use `--writers 1` for a three-thread server, or `--writers 2` for the
-default four-thread server. Both share the same admission and buffer
-limits. `--write-batch` caps the number of distinct ready sockets in
+The listen message reports `tuning.writers`. The server considers the
+allowed CPU set, physical cores and local TCP costs. Each writer shares
+the same admission and buffer limits. `--write-batch` caps the number of distinct ready sockets in
 one submission per writer. It defaults to 8 and accepts 1 through 64.
-The writer never waits for a batch to fill. `--writers 1 --write-batch 1`
-selects one writer with direct vectored writes only. This leaves file
-reads on `io_uring`.
+The writer never waits for a batch to fill.
 
 The final JSON contains aggregate `stats` and a `writers` array.
 `output_calls` counts socket send operations and `grouped_calls` counts

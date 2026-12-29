@@ -149,3 +149,20 @@ larger windows. Each variant still uses the same client settings.
 credits, and `stats.max_stream_outstanding` the most GETs held by one.
 The startup `per_connection` figure is the hard bound. The working
 allowance varies with active streams and free global credits.
+
+## Choosing writers
+
+At startup count distinct physical cores in the allowed CPU list,
+accounting for SMT siblings and capping the count at Rust's process
+parallelism estimate. This respects a smaller CPU affinity set or
+CPU-time quota where visible. There is no production thread pinning.
+Reserve a receiver and a query worker. At least one writer runs even
+when that means sharing a core. Use at most eight, the width of the
+notification mask, and at most one per permitted connection.
+
+Estimate writer demand by dividing the measured local send and drain
+cost by the cost of an epoll readiness check and one 26-byte request
+read, rounding up. Take the smaller of that demand and the available
+writer count. Missing topology or socket timing falls back to one
+writer. These probes do not measure external RTT or remote network
+bandwidth. A connection's writer never changes while the server runs.

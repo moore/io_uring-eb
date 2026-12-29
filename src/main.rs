@@ -44,6 +44,7 @@ fn main() -> Result<()> {
             && matches!(
                 arg.as_str(),
                 "--initial-limit"
+                    | "--writers"
                     | "--per-connection"
                     | "--depth"
                     | "--buffers"

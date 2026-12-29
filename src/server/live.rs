@@ -44,6 +44,8 @@ fn config(args: &[&str]) -> Config {
 fn server(size: u32, args: &[&str]) -> Result<(tempfile::TempDir, Server)> {
     let tmp = tempfile::tempdir()?;
     let mut cfg = config(args);
+    // Handoff tests address the first two writers by index.
+    cfg.fixed.writers.get_or_insert(2);
     cfg.dir = tmp.path().join("data");
     fixture::build(&cfg.dir, 4, size)?;
     Ok((tmp, Server::new(cfg)?))
@@ -164,7 +166,7 @@ fn one_policy_and_valid_limits() {
     use clap::CommandFactory;
     Cli::command().debug_assert();
     let cfg = config(&[]);
-    assert_eq!((cfg.writers, cfg.write_batch), (2, 8));
+    assert_eq!((cfg.fixed.writers, cfg.write_batch), (None, 8));
     assert_eq!(
         (
             cfg.admission.target_us,
@@ -194,7 +196,7 @@ fn one_policy_and_valid_limits() {
     for args in [
         &["--depth", "0"][..],
         &["--writers", "0"],
-        &["--writers", "3"],
+        &["--writers", "9"],
         &["--write-batch", "0"],
         &["--write-batch", "65"],
         &["--buffers", "64", "--depth", "65"],
@@ -711,6 +713,7 @@ fn writers_batch_ready_peers_and_skip_excess_gets() -> Result<()> {
         (2, 8, 16, 2),
         (1, 8, 18, 3),
         (2, 3, 18, 6),
+        (3, 3, 18, 6),
         (2, 1, 0, 0),
         (1, 1, 0, 0),
     ] {
@@ -1155,5 +1158,31 @@ fn a_stream_can_borrow_idle_capacity_but_leaves_room_for_a_neighbor() -> Result<
     s.step_writer()?;
     assert_eq!(s.front.stats.completed, 24);
     drained(&s);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires io_uring and loopback TCP"]
+fn every_bit_in_the_writer_wakeup_mask_can_deliver_replies() -> Result<()> {
+    let (_tmp, s) = server(
+        0,
+        &["--writers", "8", "--initial-limit", "16", "--clients", "16"],
+    )?;
+    let handle_addr = s.front.listener.local_addr()?;
+    let thread = thread::spawn(move || s.run());
+    let mut peers = (0..16)
+        .map(|_| TcpStream::connect(handle_addr))
+        .collect::<io::Result<Vec<_>>>()?;
+    for (i, peer) in peers.iter_mut().enumerate() {
+        peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+        peer.write_all(&wire::query(i as u64, 100, 10))?;
+    }
+    for (i, mut peer) in peers.into_iter().enumerate() {
+        let mut bytes = [0; HEADER];
+        peer.read_exact(&mut bytes)?;
+        assert_eq!(bytes, wire::header(i as u64, Status::Miss, 0));
+    }
+    let stats = thread.join().unwrap()?;
+    assert_eq!(stats.rx.completed, 16);
     Ok(())
 }
