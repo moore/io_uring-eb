@@ -233,12 +233,46 @@ def check_history(a):
     check(limit == a["limit"], "last admission decision")
 
 
+def check_overrides(options, plan, srv):
+    """Verify experimental controls on replay, including the last live widths."""
+    a = srv["admission"]
+    expected = {"initial_limit": a["initial"], "max_outstanding": a["ceiling"],
+                "writers": len(srv["writers"])}
+    if "retire_every" in a:
+        expected["retire_every"] = a["retire_every"]
+    if "gather" in plan:
+        expected["frames_per_write"] = plan["gather"]["frames"]
+    widths = {"depth": "read_depth", "event_burst": "event_turn",
+              "read_bytes": "read_bytes", "query_burst": "query_turn",
+              "receipt_burst": "receipt_turn", "accept_burst": "accept_turn",
+              "collect_burst": "collect_turns", "output_burst": "output_turns",
+              "write_batch": "send_widths"}
+    check(len(options) % 2 == 0, "missing override value")
+    for flag, value in zip(options[::2], options[1::2]):
+        key, exact = flag.removeprefix("--").replace("-", "_"), int(value)
+        if key == "fixed_limit":
+            check(a.get("fixed") and a["lowest"] == a["highest"] == exact, flag)
+            continue
+        reported = expected.get(key, plan.get(key))
+        if isinstance(reported, dict):
+            reported = reported["limit"]
+        # Early builds did not export all starting settings.
+        if reported is not None:
+            check(reported == exact, f"startup override {flag}")
+        if key in widths and widths[key] in srv:
+            result = srv[widths[key]]
+            for width in result if isinstance(result, list) else [result]:
+                check(width["limit"] == exact and not width["increases"] and
+                      not width["decreases"], f"changed override {flag}")
+
+
 def validate(d):
     c, srv = d["client"], d["server"]
     a, s, phases = srv["admission"], srv["stats"], d["phases"]
     n, _, _, size, _, target, rates = d["config"]["case"]
     check_limits(d["hello"].get("tuning", {}), srv)
     check_history(a)
+    check_overrides(d["config"]["options"], d["hello"].get("tuning", {}), srv)
     check([x["load"] for x in phases] == rates, "phase mismatch")
     check(c["max_live_total"] is None and c["virtual_clients"] == n == s["max_connections"],
           "independent client or connection count changed")
@@ -389,6 +423,7 @@ def summarize(d):
     trace = a.get("recent", [])
     return dict(case=cfg["name"], variant=cfg["variant"], seed=cfg["seed"],
                 timely=p["goodput"], p99_us=p["answer_p99_us"], sent=p["send_rate"],
+                wire_p99_us=p.get("wire_answer_p99_us"),
                 timeout_pct=100 * p["timeouts"] / max(1, p["sent"]),
                 late=p["late"], silent=p["unanswered"], local=p["local_rejected"],
                 payload_s=p["useful_bytes"] * 1000 / p["ms"], cores=cores,
@@ -417,6 +452,7 @@ def summarize(d):
                 initial=a["initial"], lowest=a["lowest"], highest=a["highest"],
                 limit_changes=a["increases"] + a["decreases"],
                 deferred_shrinks=a.get("deferred_shrinks"),
+                limited_shrinks=a.get("limited_shrinks"),
                 last_change_at=trace[-1]["retired"] if trace else None,
                 refusals=s["rejected_full"], expired=s["expired_on_arrival"],
                 stream_refusals=s.get("rejected_stream"), global_refusals=s.get("rejected_global"),

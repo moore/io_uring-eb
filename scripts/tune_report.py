@@ -56,22 +56,45 @@ def compare(control, variant):
     return changes
 
 
-def report(rows, reference):
+def report(rows, reference, repeat=None):
     for name, variants in rows.items():
         check(reference in variants, f"no {reference} control for {name}")
         control = variants[reference]
+        if repeat:
+            check(repeat != reference and repeat in variants and len(variants) >= 3,
+                  f"need a separate repeat control and candidate for {name}")
+            second = variants[repeat]
+            noise = compare(control, second)
+            for seed, (_, a) in control.items():
+                b = second[seed][1]
+                check(a["server_sha"] == b["server_sha"] and a["options"] == b["options"]
+                      and a.get("pin_server", True) == b.get("pin_server", True),
+                      "repeat must use identical server settings and binary")
         for label, group in variants.items():
-            if label == reference:
+            if label in (reference, repeat):
                 continue
             pairs = compare(control, group)
             change = [p["rate"] for p in pairs]
+            extra = {}
+            if repeat:
+                other = compare(second, group)
+                # Both comparisons are sorted by the same, checked seed set.
+                extra = dict(repeat=repeat,
+                             aa_rate_pct=median(abs(p["rate"]) for p in noise),
+                             aa_p99_us=median(abs(p["delay"]) for p in noise),
+                             vs_repeat_pct=median(p["rate"] for p in other),
+                             vs_repeat_p99_us=median(p["delay"] for p in other),
+                             beat_both=sum(min(p["rate"], q["rate"]) > 0
+                                           for p, q in zip(pairs, other)),
+                             lost_to_both=sum(max(p["rate"], q["rate"]) < 0
+                                              for p, q in zip(pairs, other)))
             yield dict(case=name, reference=reference, variant=label, n=len(pairs),
                        rate_delta_pct=median(change), abs_rate_delta_pct=median(map(abs, change)),
                        rate_wins=sum(c > 0 for c in change),
                        p99_delta_us=median(p["delay"] for p in pairs),
                        lower_p99=sum(p["delay"] < 0 for p in pairs),
                        timeout_delta_pp=median(p["timeout"] for p in pairs),
-                       cores_delta=median(p["cores"] for p in pairs),
+                       cores_delta=median(p["cores"] for p in pairs), **extra,
                        **{tag + "_" + metric: median(v[metric] for v, _ in series.values())
                           for tag, series in [("before", control), ("after", group)]
                           for metric in ("timely", "p99_us", "timeout_pct", "cores", "startup_ms")})
@@ -104,12 +127,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("reference")
+    parser.add_argument("--repeat", help="identical control for a paired A/A noise estimate")
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--trials-csv", type=Path, help="refresh all metrics from compressed records")
     parser.add_argument("--medians-csv", type=Path, help="all metric medians by case and variant")
     args = parser.parse_args()
     records = load(args.directory)
-    rows = list(report(records, args.reference))
+    rows = list(report(records, args.reference, args.repeat))
     check(rows, "need two or more variants")
     if args.csv:
         export(args.csv, rows)
@@ -124,6 +148,12 @@ def main():
         print("{case:10} {variant:10} {after_timely:8.0f} {rate_delta_pct:+7.2f} "
               "{rate_wins:2}/{n:<2} {after_p99_us:8.1f} {p99_delta_us:+8.1f} "
               "{timeout_delta_pp:+9.3f} {cores_delta:+9.2f}".format(**r))
+    if args.repeat:
+        print("case       variant    A/A abs %   abs p99 us   vs repeat %   p99 us    beat both  lost to both")
+        for r in rows:
+            print("{case:10} {variant:10} {aa_rate_pct:8.2f} {aa_p99_us:11.1f} "
+                  "{vs_repeat_pct:+13.2f} {vs_repeat_p99_us:+9.1f} "
+                  "{beat_both:9}/{n:<2} {lost_to_both:9}/{n:<2}".format(**r))
 
 
 if __name__ == "__main__":

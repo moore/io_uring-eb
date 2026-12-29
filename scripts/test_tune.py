@@ -1,12 +1,28 @@
 import tempfile
 import unittest
 from pathlib import Path
-from tune import (CASES, check_history, check_limits, placement, reached, scheduling,
+from tune import (CASES, check_history, check_limits, check_overrides, placement, reached, scheduling,
                   service_threads, transitions)
 from tune_report import compare, medians, report
 
 
 class Comparison(unittest.TestCase):
+    def test_reject_controls_that_changed_during_service(self):
+        width = dict(limit=2, increases=0, decreases=0)
+        srv = dict(writers=[{}, {}], collect_turns=[width, width.copy()],
+                   admission=dict(initial=32, ceiling=96, lowest=32, highest=32,
+                                  fixed=True, retire_every=1234))
+        options = ["--fixed-limit", "32", "--collect-burst", "2", "--retire-every", "1234"]
+        check_overrides(options, {"collect_burst": width}, srv)
+        srv["collect_turns"][1]["decreases"] = 1
+        with self.assertRaisesRegex(ValueError, "changed override --collect-burst"):
+            check_overrides(options, {}, srv)
+        with self.assertRaisesRegex(ValueError, "startup override --retire-every"):
+            check_overrides(["--retire-every", "10"], {}, srv)
+        srv["admission"]["highest"] = 36
+        with self.assertRaisesRegex(ValueError, "fixed-limit"):
+            check_overrides(options, {}, srv)
+
     def test_reject_inconsistent_admission_trace(self):
         a = dict(lowest=3, highest=5, initial=4, limit=3, ceiling=8, retired=100,
                  increases=1, decreases=1,
@@ -115,6 +131,24 @@ class Comparison(unittest.TestCase):
                        dict(seed=seed, client_sha="abc", name="fan", case=CASES["fan"],
                             cpus=[[0], [2]], kernel="x", records=4096, ms=1000))
                 for seed, rate in enumerate(rates)}
+
+    def test_identical_controls_measure_noise_within_each_seed(self):
+        a = self.group([100, 100, 100, 100])
+        repeat = self.group([110, 90, 110, 90])
+        for runs in [a, repeat]:
+            for _, cfg in runs.values():
+                cfg.update(server_sha="same", options=["--writers", "2"])
+        test = self.group([120, 95, 100, 70])
+        variants = dict(a=a, again=dict(reversed(repeat.items())), trial=test)
+        result, = report({"fan": variants}, "a", "again")
+        self.assertAlmostEqual(result["aa_rate_pct"], 10)
+        self.assertEqual((result["beat_both"], result["lost_to_both"]), (1, 1))
+        self.assertAlmostEqual(result["rate_delta_pct"], -2.5)
+        with self.assertRaisesRegex(ValueError, "separate repeat"):
+            list(report({"fan": variants}, "a", "a"))
+        repeat[1][1]["server_sha"] = "different"
+        with self.assertRaisesRegex(ValueError, "repeat must"):
+            list(report({"fan": variants}, "a", "again"))
 
     def test_compute_relative_changes_within_each_pair(self):
         a = self.group([100, 10, 15])
