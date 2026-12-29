@@ -1,6 +1,7 @@
 //! Machine-local estimates used only at startup. The real client's
 //! round trip remains unknown to the server.
 mod query;
+mod rings;
 mod submit;
 mod topology;
 mod wait;
@@ -78,7 +79,16 @@ pub(super) struct Calibration {
 impl Calibration {
     pub fn measure(frame_bytes: usize) -> Self {
         let start = Instant::now();
-        let end = start + Duration::from_millis(250);
+        Self::probe(frame_bytes, start, start + Duration::from_millis(250))
+    }
+
+    fn probe(frame_bytes: usize, start: Instant, end: Instant) -> Self {
+        if start >= end {
+            return Self {
+                parallelism: 1,
+                ..Self::default()
+            };
+        }
         let parallelism = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1);
@@ -398,6 +408,9 @@ impl Plan {
             (1..=super::READ_CAPACITY).contains(&read_bytes),
             "read-bytes out of range"
         );
+        if cfg.fixed.frames_per_write.is_none() && calibration.socket_bytes.is_none() {
+            fallbacks.push("TCP send buffer unavailable, use outbound byte budget");
+        }
         let gather = super::send::Gather::new(
             cfg.fixed.frames_per_write,
             calibration
@@ -449,6 +462,17 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_calibration_cannot_trigger_a_later_probe() {
+        let start = Instant::now();
+        let c = Calibration::probe(crate::wire::HEADER + 64, start, start);
+        assert!(c.allowed_cores.is_none());
+        assert!(c.wait.is_none() && c.submission.is_none());
+        assert!(c.query_ns.is_none() && c.send_ns.is_none() && c.receive_ns.is_none());
+        assert_eq!(c.writers(4096), 1);
+        assert_eq!(c.idle_turns(1, 1, Check::Receiver), 0);
+    }
 
     #[test]
     fn estimate_is_bounded_and_has_a_no_probe_path() {

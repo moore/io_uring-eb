@@ -16,6 +16,9 @@ fn parse_list(input: &str) -> Option<Vec<u32>> {
 }
 
 pub(super) fn physical(end: Instant, allowed: usize) -> Option<usize> {
+    if Instant::now() >= end {
+        return None;
+    }
     let status = fs::read_to_string("/proc/thread-self/status").ok()?;
     let line = status
         .lines()
@@ -46,6 +49,7 @@ mod tests {
     use super::*;
     #[test]
     fn handles_split_affinity_masks() {
+        assert_eq!(physical(Instant::now(), 8), None);
         assert_eq!(
             parse_list(" 0,2-4,8,10-11\n").unwrap(),
             [0, 2, 3, 4, 8, 10, 11]

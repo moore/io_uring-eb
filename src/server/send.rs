@@ -6,7 +6,7 @@ use std::{
     sync::atomic::Ordering::{AcqRel, Acquire, Release},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use crossbeam_channel::{Receiver, Sender};
 use io_uring::IoUring;
 use rustix::event::{Timespec, epoll::Event};
@@ -158,6 +158,7 @@ pub(super) struct Writer {
 impl Writer {
     pub(super) fn new(
         plan: &super::tuning::Plan,
+        ring: Option<IoUring>,
         ready: Receiver<Reply>,
         receipts: Sender<Receipt>,
         recycle: Sender<Vec<u8>>,
@@ -174,10 +175,7 @@ impl Writer {
             output_turn: plan.output_burst,
             gather: plan.gather,
             sockets: super::width::Width::new(plan.write_batch, plan.write_batch, plan.fixed_batch),
-            ring: (plan.write_batch > 1)
-                .then(|| IoUring::new(plan.write_batch as u32))
-                .transpose()
-                .context("create socket send ring")?,
+            ring,
             ready,
             receipts,
             recycle,

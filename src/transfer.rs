@@ -99,20 +99,19 @@ impl Pool {
 impl<T> Reads<T> {
     pub fn new(
         file: File,
+        ring: IoUring,
         depth: usize,
         buffers: usize,
         initial: usize,
         frame_size: usize,
-    ) -> Result<Self> {
-        let ring = IoUring::new(depth as u32)
-            .context("io_uring_setup failed (check kernel and sandbox policy)")?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             ring,
             file,
             depth,
             pending: Slab::with_capacity(depth),
             pool: Pool::new(buffers, initial, frame_size),
-        })
+        }
     }
 
     pub fn fd(&self) -> BorrowedFd<'_> {

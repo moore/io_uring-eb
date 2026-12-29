@@ -214,6 +214,20 @@ read depth can cut the limit immediately, even by more than half.
 `stats.read_contractions` counts these contractions. The hint carries
 no ownership information and never cancels an issued read.
 
+## When a ring allocation fails
+
+Allocate service rings before announcing the listener. On a kernel
+resource error (`ENOMEM`, `ENOSPC` or `EAGAIN`), halve the requested
+capacity and retry. A smaller read ring immediately constrains the
+working read depth. The file ring is required, even at depth one.
+Retry the socket rings as a set. If necessary every writer can do
+single-socket sends directly. No live socket changes owner.
+
+The startup report shows the effective capacities and the reasons in
+`tuning.fallbacks`. A denied operation such as `EPERM` still fails.
+The same applies to an exact ring size requested in the experiment
+build. These retries apply only to resource allocation at startup.
+
 ## Stream sharing
 
 Use the runner's `--max-live 64` to let each client individually test

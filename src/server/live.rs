@@ -1342,3 +1342,23 @@ fn recycled_slots_deliver_only_the_new_streams_frames_after_churn() -> Result<()
     assert_eq!(stats.rx.received, stats.rx.completed + stats.rx.canceled);
     Ok(())
 }
+
+#[test]
+fn fallback_settings_work_without_timing_or_topology() -> Result<()> {
+    for args in [&[][..], &["--max-connections", "1"], &["--target-us", "1"]] {
+        let cfg = config(args);
+        let plan = tuning::Plan::resolve(&cfg, HEADER + 64, Default::default())?;
+        assert_eq!(plan.writers, 1);
+        assert!(plan.write_batch <= cfg.max_connections);
+        assert_eq!(
+            (plan.receive_polls, plan.query_spins, plan.writer_spins),
+            (0, 0, 0)
+        );
+        assert!(!plan.fallbacks.is_empty());
+        assert!(plan.initial_limit <= plan.channel_capacity);
+        assert!(plan.depth <= plan.ring_depth);
+        assert!(plan.ring_depth <= plan.buffers);
+        assert!(plan.per_connection <= plan.buffers / 2);
+    }
+    Ok(())
+}

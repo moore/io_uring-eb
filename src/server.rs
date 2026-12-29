@@ -177,24 +177,33 @@ impl Server {
         let Snapshot { data, index } = Snapshot::open(&cfg.dir)?;
         let largest = index.values().map(|r| r.len as usize).max().unwrap_or(0);
         let size = HEADER + largest;
-        let plan = tuning::Plan::resolve(&cfg, size, tuning::Calibration::measure(size))?;
+        let mut plan = tuning::Plan::resolve(&cfg, size, tuning::Calibration::measure(size))?;
         let gets = plan.channel_capacity;
         let admission = Admission::new(&cfg.admission, plan.initial_limit, gets)?;
         #[cfg(any(test, feature = "tuning-lab"))]
         let admission = admission.fixed(cfg.fixed.fixed_limit.is_some());
-        let reads = Reads::new(data, plan.ring_depth, plan.buffers, plan.preallocate, size)?;
+        let (file_ring, sockets) = plan.rings(&cfg.fixed)?;
+        let reads = Reads::new(
+            data,
+            file_ring,
+            plan.ring_depth,
+            plan.buffers,
+            plan.preallocate,
+            size,
+        );
         let (jobs, work) = bounded(gets);
         let (receipts, done) = bounded(gets);
         let (recycle, free) = bounded(plan.buffers);
 
         let mut writers = Vec::with_capacity(plan.writers);
         let mut replies = Vec::with_capacity(plan.writers);
-        for _ in 0..plan.writers {
+        for ring in sockets {
             // All outstanding GETs could belong to one writer.
             let (tx, ready) = bounded(gets);
             replies.push(tx);
             writers.push(Writer::new(
                 &plan,
+                ring,
                 ready,
                 receipts.clone(),
                 recycle.clone(),
