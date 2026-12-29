@@ -63,18 +63,20 @@ def machine(cores):
                 cpu_groups=cores, page_bytes=os.sysconf("SC_PAGE_SIZE"))
 
 
-def placement(cores, case, rep):
+def placement(cores, case, rep, *, share=False, smt=False):
     _, n, threads, *_ = case
-    if len(cores) < n:
+    if not 1 <= n <= len(cores):
         raise ValueError(f"need {n} server cores")
     order = cores[rep % n:n] + cores[:rep % n]
-    available = cores[n:]
-    client = [g[j] for j in range(max(map(len, available))) for g in available if j < len(g)]
-    if not client:
-        # Deliberately exercise shared cores only in the SMT case.
-        if n != 8 or not all(len(g) > 1 for g in cores):
+    if smt or share:
+        if smt and not all(len(g) > 1 for g in cores[:n]):
+            raise ValueError("the SMT case requires two allowed siblings per server core")
+        client = [g[1] if len(g) > 1 else g[0] for g in cores[:n]]
+    else:
+        available = cores[n:]
+        if not available:
             raise ValueError("no CPUs left for clients")
-        client = [g[1] for g in cores]
+        client = [g[j] for j in range(max(map(len, available))) for g in available if j < len(g)]
     return [[g[0] for g in order], client[:threads]]
 
 
@@ -378,6 +380,9 @@ def main():
     p.add_argument("--seed", type=int, default=61001)
     p.add_argument("--warm", action="store_true", help="add an identical warmup phase")
     p.add_argument("--max-live", type=int, help="per-stream client maximum for all variants")
+    p.add_argument("--server-cores", type=int, help="override the cases' physical server CPU count")
+    p.add_argument("--share-cpus", action="store_true",
+                   help="place generators on server cores, preferring SMT siblings")
     p.add_argument("--variant", action="append", required=True, help="name=binary[,flag=number]")
     args = p.parse_args()
     check(args.ms >= 400 and args.ms % 100 == 0 and args.pairs > 0, "duration or pair count")
@@ -405,6 +410,9 @@ def main():
             jobs = [(name, order[::-1]) for name, order in reversed(jobs)]
         for name, order in jobs:
             case = list(CASES[name])
+            if args.server_cores is not None:
+                case[1] = args.server_cores
+            cpus = placement(cores, case, rep, share=args.share_cpus, smt=name == "smt")
             if args.warm and len(case[-1]) == 1:
                 case[-1] = case[-1] * 2
             size = case[3]
@@ -419,7 +427,7 @@ def main():
             for label in order:
                 exe, digest, opts = servers[label]
                 cfg = dict(variant=label, name=name, server_sha=digest, client_sha=sha,
-                           seed=args.seed + rep, cpus=placement(cores, case, rep), case=case,
+                           seed=args.seed + rep, cpus=cpus, case=case,
                            options=opts, ms=args.ms, records=records, kernel=os.uname().release)
                 if name == "heavy":
                     # Allow the old server's 64 full frames, including 13-byte headers.

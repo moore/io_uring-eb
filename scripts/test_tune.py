@@ -63,6 +63,24 @@ class Comparison(unittest.TestCase):
         with self.assertRaises(ValueError):
             placement(cores[:4], CASES["busy"], 0)
 
+    def test_shared_cores_and_small_machines(self):
+        groups = [[x, x+1] for x in range(0, 20, 2)]
+        for machine in (groups[:8], groups):
+            server, client = placement(machine, CASES["smt"], 1, smt=True)
+            self.assertEqual(server, [2, 4, 6, 8, 10, 12, 14, 0])
+            self.assertEqual(client, [1, 3, 5, 7])
+        case = list(CASES["bulk"])
+        case[1] = 1
+        with self.assertRaisesRegex(ValueError, "no CPUs"):
+            placement([[4]], case, 0)
+        with self.assertRaisesRegex(ValueError, "siblings"):
+            placement([[4]], case, 0, smt=True)
+        self.assertEqual(placement([[4]], case, 0, share=True), [[4], [4]])
+        self.assertEqual(placement([[4], [7]], case, 0), [[4], [7]])
+        case[1] = 0
+        with self.assertRaisesRegex(ValueError, "server cores"):
+            placement([[4]], case, 0)
+
     @staticmethod
     def group(rates):
         return {seed: (dict(timely=rate, p99_us=20, timeout_pct=0, cores=1, startup_ms=5),
