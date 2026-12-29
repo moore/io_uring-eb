@@ -168,6 +168,8 @@ def main():
     parser.add_argument("--independent", action="store_true",
                         help="remove the shared 64 GET ceiling on the 8 busy streams")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/uring-kv")
+    parser.add_argument("--cpu-map", metavar="RX,QUERY,WRITER[,...]",
+                        help="pin the server roles, leaving client affinity unchanged")
     args = parser.parse_args()
     if args.idle_ms < 0 or (args.independent and not args.busy):
         parser.error("use a nonnegative idle duration and --independent only with --busy 8")
@@ -178,10 +180,17 @@ def main():
         subprocess.run([args.binary, "build", snapshot], check=True)
         cmd = [args.binary, "serve", snapshot, "--addr", "127.0.0.1:0",
                "--clients", str(args.connections), "--max-connections", str(args.connections)]
+        if args.cpu_map is not None:
+            cmd.extend(["--cpu-map", args.cpu_map])
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as server:
             try:
-                addr = json.loads(server.stdout.readline())["listen"]
-                result = exercise(args, snapshot, server, addr)
+                ready = server.stdout.readline()
+                if not ready:
+                    raise SystemExit("server failed to start")
+                hello = json.loads(ready)
+                result = exercise(args, snapshot, server, hello["listen"])
+                if args.cpu_map is not None:
+                    result["cpu_map"] = hello["tuning"]["cpu_map"]
                 stdout, _ = server.communicate(timeout=15)
                 if server.returncode:
                     raise RuntimeError("server failed")

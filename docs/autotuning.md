@@ -52,10 +52,10 @@ server cores, preferring siblings. Sharing can move the bottleneck to
 the generator. Each trial records both CPU lists. When cores permit,
 the runner normally pins service roles to separate cores. With
 `--no-server-pinning`, Linux schedules all service threads within
-the same server mask. Production leaves placement to Linux. To test
-placement itself, use two labels for the same binary and options,
-and add `--unpin-variant NAME` for just the unpinned label. This test
-requires enough physical cores to pin every server role separately.
+the same server mask. A standalone server defaults to free placement.
+To test placement itself, use two labels for the same binary and
+options, and add `--unpin-variant NAME` for just the unpinned label.
+Use an [explicit map](#cpu-placement) to assign roles to shared CPUs.
 
 To isolate interference with a local generator on an eight-core host,
 use `--cases apart smt --server-cores 4 --no-server-pinning`. Both
@@ -116,6 +116,112 @@ repeat noise as inconclusive. Check for a throughput plateau during
 overload, recovery, idle CPU cost and starvation. Keep the simpler
 decision when more elaborate adaptation has no reproducible benefit.
 
+## CPU placement
+
+`serve --cpu-map RX,QUERY,W1[,W2,...]` assigns one Linux logical CPU
+to each service thread. Use decimal IDs in role order. An exact map
+chooses the writer count. One to eight writers are supported, up to
+`--max-connections`. Reuse a CPU ID to put two roles on the same CPU.
+The server rejects a map outside its inherited affinity and never
+silently moves a role to a different CPU. Without this flag the server
+keeps its inherited affinity.
+
+| Argument | Receiver | Query worker | Writers |
+| --- | ---: | ---: | --- |
+| `--cpu-map 0,2,4,6,8` | 0 | 2 | Three, in order on 4, 6, 8 |
+| `--cpu-map 8,2,0,6,4` | 8 | 2 | Three, in order on 0, 6, 4 |
+| `--cpu-map 0,2,4,4` | 0 | 2 | Two, both on 4 |
+| `--cpu-map auto:0,2,4,6,8` | 0 | 2 | Up to three, taking 4 first, then 6 and 8 |
+
+Inspect `lscpu -e=CPU,CORE,SOCKET,NODE` and the current
+`Cpus_allowed_list` in `/proc/self/status` before choosing IDs.
+SMT siblings have distinct CPU IDs. A map can cross NUMA nodes. It
+sets [thread affinity](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html)
+only. It provides no exclusive reservation, memory binding, page cache
+placement or IRQ routing. Keep those factors in mind in NUMA experiments.
+
+The startup JSON contains `tuning.cpu_map` with `receiver`, `query`,
+`writers` in service order and `automatic_writers`. The map is `null`
+without a request. For an automatic map only the writer CPUs actually
+used appear in the result. The startup probe sees the union of the
+requested CPUs, including all candidate writer slots. The laboratory
+`--writers` override must agree with an exact map or fit the slots in
+an automatic map.
+
+### Placement experiments
+
+By default `scripts/tune.py` passes a rotating `auto:` map to capable
+servers. For older binaries it applies the same order externally.
+When a case assigns fewer CPUs than service threads the runner leaves
+the threads free within that set. An explicit `--cpu-map` replaces the
+rotation and fixes the server CPU set across seeds. This requires a
+server with native map support. The runner excludes the mapped physical
+cores and their siblings from generator placement unless sharing was
+requested or the case specifically tests SMT. The standalone demo and
+`scripts/slow_streams.py` accept the same flag for their private servers,
+leaving the client processes on their inherited CPUs.
+
+For a paired placement test on our eight-core host, use the same
+binary for both labels. The `linux` variant can schedule freely within
+the five selected CPUs. The other variant uses the exact mapping.
+Both run six generator threads on the remaining three physical cores.
+
+```sh
+cargo build --release --locked
+kv=target/release/uring-kv
+out=$(mktemp -d target/placement.XXXXXXXX)
+python3 scripts/tune.py --client "$kv" --out "$out" \
+  --cases placement busy --cpu-map 0,2,4,6,8 --unpin-variant linux \
+  --warm --ms 1200 --pairs 8 --seed 73601 \
+  --variant linux="$kv" --variant pinned="$kv"
+python3 scripts/tune_report.py "$out" linux
+```
+
+The `placement` case offers 300,000 GETs/s across 1,024 connections.
+`busy` offers 700,000 across 4,000. Each uses 4 KiB values, 5% misses
+and a 2 ms client deadline. Before traffic starts the runner reads
+every service thread's kernel affinity in role order. It saves those
+masks as `server_affinity` in the compressed record and checks them
+against the request and startup report on replay. The paired report
+rejects a change in writer count in a placement comparison. To hold
+that count fixed when calibration varies, use the same `tuning-lab`
+binary and `,writers=3` on both labels.
+
+### Checking the new CPU map on loopback
+
+We tested five workloads on the Ryzen 9 5900HX with the same client
+executable from `74e4656`. Each row compares free scheduling within
+the selected CPU set with an explicit assignment on that same set.
+We checked every thread's affinity and verified that the writer count
+matched in each pair. The first three rows used `--cases bulk light fan`,
+`--cpu-map 0,2,4,6` and `--seed 73701` with four generator threads.
+The last two used the layout and seeds in the example above.
+
+| Clients | Offer/s | Timely GETs/s, free → pinned | Reply p99, µs | Missed deadline |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 700k | 698,839 → 695,855 | 155 → 151 | 0.005% → 0.015% |
+| 128 | 20k | 19,966 → 19,262 | 59 → 1,292 | 0.149% → 0.392% |
+| 128 | 700k | 306,218 → 305,000 | 494 → 481 | 0.092% → 0.119% |
+| 1,024 | 300k | 269,886 → 299,998 | 1,606 → 53 | 1.077% → 0.138% |
+| 4,000 | 700k | 310,390 → 310,340 | 78 → 81 | 0.749% → 0.141% |
+
+Rates and p99 are medians across eight 1.2 s measurements after
+1.2 s of warmup each. The last column pools late and unanswered GETs
+over all sends. Reply p99 includes late answers and excludes unanswered
+GETs.
+
+At 1,024 streams, pinning lowered p99 in seven pairs. The writers'
+combined time runnable but waiting for a CPU fell from a median of
+92.5 ms per second to 0.12 ms. At 128 streams and 20k/s, the same
+measure rose from 1.1 to 22.7 ms per second. A fixed layout can leave
+a writer waiting even when a different CPU could run it.
+
+At 4,000 streams, pinning lowered p99 in four pairs. A single
+free-placement run reached 2,498 µs at p99 and missed 6.32% of its
+deadlines. Keep the per-run measurements when comparing layouts. This
+single-node test cannot establish how a mapping will behave across
+NUMA nodes.
+
 ## Automatic startup
 
 `serve` makes a disposable TCP connection on IPv4 loopback, measures
@@ -149,7 +255,7 @@ python3 scripts/tune_report.py target/tuning/start-example fixed
 
 ## Repeating an isolated measurement
 
-In the normal release `serve` has four performance settings. Give
+The normal release exposes resource, feedback and placement settings. Give
 `--outbound` in bytes. The target is a mean and applies to the time
 between admission and retirement. A budget of zero on a GET still
 means refusal. The service never samples the clock to time an
@@ -161,6 +267,7 @@ individual stage after startup.
 | `--retire-every` | 10,000 | Sample at this many retirements or a full drain, whichever comes first |
 | `--outbound` | 67,108,864 | Maximum pooled response storage |
 | `--max-connections` | 4,096 | Maximum simultaneous streams, including disconnects that still own work |
+| `--cpu-map` | Unpinned | Optional ordered assignment of receiver, query worker and writer CPUs |
 
 Start with the default measurement interval. A lower count gives
 the controller more opportunities to react during sustained load,
@@ -279,7 +386,8 @@ pressure to the admission controller.
 At startup count distinct physical cores in the allowed CPU list,
 accounting for SMT siblings and capping the count at Rust's process
 parallelism estimate. This respects a smaller CPU affinity set or
-CPU-time quota where visible. There is no production thread pinning.
+CPU-time quota where visible. The following rules apply to automatic
+writer selection. An exact CPU map sets the writer count directly.
 Reserve a receiver and a query worker. At least one writer runs even
 when that means sharing a core. Use at most eight, the width of the
 notification mask, and at most one per permitted connection.

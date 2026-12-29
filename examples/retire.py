@@ -123,7 +123,7 @@ class Connection:
 
 
 @contextmanager
-def server(binary, snapshot, clients, target_us=None, retire_every=None):
+def server(binary, snapshot, clients, target_us=None, retire_every=None, cpu_map=None):
     """Start a disposable server and collect its counters after the clients close."""
     args = [binary, "serve", snapshot,
             "--addr", "127.0.0.1:0", "--clients", str(clients)]
@@ -131,6 +131,8 @@ def server(binary, snapshot, clients, target_us=None, retire_every=None):
         args.extend(["--target-us", str(target_us)])
     if retire_every is not None:
         args.extend(["--retire-every", str(retire_every)])
+    if cpu_map is not None:
+        args.extend(["--cpu-map", cpu_map])
     with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as child:
         try:
             ready = child.stdout.readline()
@@ -140,7 +142,12 @@ def server(binary, snapshot, clients, target_us=None, retire_every=None):
                     "io_uring and loopback TCP."
                 )
             final = {}
-            yield json.loads(ready)["listen"], final
+            hello = json.loads(ready)
+            if cpu_map is not None:
+                layout = hello["tuning"]["cpu_map"]
+                print(f"Server CPUs  receiver {layout['receiver']}  query {layout['query']}  "
+                      f"writers {layout['writers']}")
+            yield hello["listen"], final
             output, _ = child.communicate(timeout=10)
             if child.returncode:
                 raise subprocess.CalledProcessError(child.returncode, args)
@@ -150,10 +157,10 @@ def server(binary, snapshot, clients, target_us=None, retire_every=None):
                 child.kill()
 
 
-def demo(binary, path, target_us=None, retire_every=None):
+def demo(binary, path, target_us=None, retire_every=None, cpu_map=None):
     data = path / "data"
     write_snapshot(data, {7: b"coffee", 42: b"tea", 53: b""})
-    with server(binary, data, 1) as (addr, final):
+    with server(binary, data, 1, cpu_map=cpu_map) as (addr, final):
         host, port = addr.split(":")
         with Connection(host, int(port)) as db:
             # Give the correctness check extra scheduling room on a cold start.
@@ -170,7 +177,7 @@ def demo(binary, path, target_us=None, retire_every=None):
     # The Rust benchmark verifies a deterministic pattern, so use its own fixture.
     fixture = path / "fixture"
     subprocess.run([binary, "build", fixture], check=True)
-    with server(binary, fixture, 8, target_us, retire_every) as (addr, final):
+    with server(binary, fixture, 8, target_us, retire_every, cpu_map) as (addr, final):
         raw = subprocess.check_output([binary, "bench", "--addr", addr,
                                        "--rates", "20000,450000,20000"], text=True, timeout=30)
     rows = list(map(json.loads, raw.splitlines()))
@@ -238,6 +245,8 @@ def main():
                         help="server mean target for the spike test (default 700 µs)")
     parser.add_argument("--retire-every", type=int,
                         help="retirements per busy measurement in the spike test (default 10000)")
+    parser.add_argument("--cpu-map", metavar="RX,QUERY,WRITER[,...]",
+                        help="pass a CPU map to both servers, leaving client affinity unchanged")
     args = parser.parse_args()
     if args.target_us is not None and not 1 <= args.target_us <= 60_000_000:
         parser.error("--target-us must be in 1..60000000")
@@ -246,7 +255,8 @@ def main():
     subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT, check=True)
     target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
     with tempfile.TemporaryDirectory(dir=target) as scratch:
-        demo(target / "release/uring-kv", Path(scratch), args.target_us, args.retire_every)
+        demo(target / "release/uring-kv", Path(scratch), args.target_us, args.retire_every,
+             args.cpu_map)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 //! Only admitted GETs occupy queue slots. Each stays live until a writer
 //! reports completion or cancellation to the receiver.
 mod idle;
+mod placement;
 mod receive;
 mod send;
 mod tuning;
@@ -23,7 +24,7 @@ use std::{
     thread,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Args;
 use crossbeam_channel::{Sender, bounded};
 use serde::Serialize;
@@ -54,6 +55,10 @@ pub struct Config {
     /// Maximum simultaneous streams, including those draining a file read.
     #[arg(long, default_value_t = 4096)]
     max_connections: usize,
+    /// Pin threads to Linux CPU IDs in order. List 1-8 writers, or prefix
+    /// the map with auto: to let calibration use a prefix of the writer list.
+    #[arg(long, value_name = "RX,QUERY,WRITER[,...]")]
+    cpu_map: Option<placement::CpuMap>,
     #[command(flatten)]
     admission: admission::Options,
     #[cfg_attr(any(test, feature = "tuning-lab"), command(flatten))]
@@ -159,21 +164,25 @@ struct Stats {
 }
 
 pub fn serve(cfg: Config) -> Result<()> {
-    let server = Server::new(cfg)?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "listen":server.front.listener.local_addr()?,
-            "tuning": server.front.plan
-        })
-    );
-    io::stdout().flush()?;
-    server.run()?;
+    Server::new(cfg)?.run()?;
+    Ok(())
+}
+
+// Drop the sender before entering a service loop. A failed pin closes
+// its sender without reporting ready, and join propagates the error.
+fn started(ready: Sender<()>, cpu: Option<usize>) -> Result<()> {
+    if let Some(cpu) = cpu {
+        placement::pin(cpu)?;
+    }
+    ready.send(())?;
     Ok(())
 }
 
 impl Server {
     fn new(cfg: Config) -> Result<Self> {
+        if let Some(map) = &cfg.cpu_map {
+            map.prepare()?;
+        }
         let Snapshot { data, index } = Snapshot::open(&cfg.dir)?;
         let largest = index.values().map(|r| r.len as usize).max().unwrap_or(0);
         let size = HEADER + largest;
@@ -237,11 +246,18 @@ impl Server {
         let shared = &self.shared;
         thread::scope(|scope| -> Result<()> {
             let stop = StopOnExit(shared);
+            let count = self.writers.len() + 1;
+            let (ready, reports) = bounded(count);
+            let map = self.front.plan.cpu_map.as_ref();
+            let query_cpu = map.map(|m| m.query);
+            let query_ready = ready.clone();
+            let worker = &mut self.worker;
             let query = thread::Builder::new()
                 .name("kv-query".into())
-                .spawn_scoped(scope, || {
+                .spawn_scoped(scope, move || {
                     let _stop = StopOnExit(shared);
-                    self.worker.run(shared)
+                    started(query_ready, query_cpu).context("start query worker")?;
+                    worker.run(shared)
                 })?;
             let mut handles = Vec::with_capacity(self.writers.len());
             for (i, writer) in self.writers.iter_mut().enumerate() {
@@ -250,16 +266,36 @@ impl Server {
                 } else {
                     format!("kv-write{}", i + 1)
                 };
+                let writer_cpu = map.map(|m| m.writers[i]);
+                let writer_ready = ready.clone();
                 handles.push(
                     thread::Builder::new()
                         .name(name)
                         .spawn_scoped(scope, move || {
                             let _stop = StopOnExit(shared);
+                            started(writer_ready, writer_cpu)
+                                .with_context(|| format!("start writer {}", i + 1))?;
                             writer.run(shared, &shared.write[i])
                         })?,
                 );
             }
-            let result = self.front.run(shared);
+            drop(ready);
+            // Spawn all siblings before narrowing the receiver's inherited
+            // mask. Publish readiness only after every role has confirmed.
+            if let Some(map) = map {
+                placement::pin(map.receiver).context("start receiver")?;
+            }
+            let result = if reports.iter().count() == count {
+                let hello = serde_json::json!({
+                    "listen": self.front.listener.local_addr()?,
+                    "tuning": self.front.plan
+                });
+                writeln!(io::stdout(), "{hello}")?;
+                io::stdout().flush()?;
+                self.front.run(shared)
+            } else {
+                Err(anyhow::anyhow!("service thread failed to start"))
+            };
             drop(stop);
             query.join().expect("query thread panicked")?;
             for handle in handles {

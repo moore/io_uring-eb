@@ -23,6 +23,7 @@ fn serve_exposes_contracts_and_explains_obsolete_flags() {
         [
             "--addr",
             "--clients",
+            "--cpu-map",
             "--help",
             "--max-connections",
             "--outbound",
@@ -48,4 +49,35 @@ fn serve_exposes_contracts_and_explains_obsolete_flags() {
             "{message}"
         );
     }
+}
+
+#[test]
+fn cpu_map_is_checked_before_the_listener_is_advertised() {
+    for map in [
+        "1,2",
+        "0,,1",
+        "0,1,-2",
+        "auto:2,4,",
+        "1,2,3,4,5,6,7,8,9,10,11",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_uring-kv"))
+            .args(["serve", "unused", "--cpu-map", map])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{map}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--cpu-map"));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_uring-kv"))
+        .args([
+            "serve",
+            "unused",
+            "--cpu-map",
+            &format!("0,0,{}", usize::MAX),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("inherited CPU affinity"));
 }

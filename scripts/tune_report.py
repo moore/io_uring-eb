@@ -20,7 +20,11 @@ def load(root):
             data = json.load(f)
         validate(data)
         cfg = data["config"]
-        identity = (cfg["server_sha"], cfg["options"], cfg["client_sha"],
+        spec = cfg.get("cpu_map")
+        # Automatic assignments rotate with the seed. An exact map fixes
+        # the writer count and order for every trial of that variant.
+        fixed_map = spec if spec and not spec.startswith("auto:") else None
+        identity = (cfg["server_sha"], cfg["options"], cfg["client_sha"], fixed_map,
                     cfg.get("pin_server", True), cfg.get("placement_test"),
                     cfg.get("inherit_affinity", False))
         check(binaries.setdefault(cfg["variant"], identity) == identity, "changed variant")
@@ -49,8 +53,16 @@ def compare(control, variant):
             check(ca.get("placement_test") == cb.get("placement_test") and not same_placement
                   and ca["server_sha"] == cb["server_sha"] and ca["options"] == cb["options"],
                   "placement must be the only change")
+            check(a.get("writers") == b.get("writers"),
+                  "writer count changed in placement comparison")
         else:
             check(same_placement, "unmatched thread placement")
+            # An older binary can use the same rotated order via the
+            # external affinity setter. Exact maps must match verbatim.
+            ma, mb = ca.get("cpu_map"), cb.get("cpu_map")
+            if ma != mb:
+                rotated = "auto:" + ",".join(map(str, ca["cpus"][0][:10]))
+                check({ma, mb} == {None, rotated}, "unmatched CPU map")
         check(a["timely"] > 0 and a["p99_us"] and b["p99_us"], "no measured answers")
         changes.append(dict(rate=100 * (b["timely"] / a["timely"] - 1),
                             delay=b["p99_us"] - a["p99_us"],

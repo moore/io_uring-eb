@@ -44,6 +44,8 @@ CASES = {
     # Run this alongside smt with --server-cores 4. Only the generators'
     # CPU set differs, so the normal release makes its own writer choice.
     "apart": (1024, 4, 4, 4096, 20, 700, [700000]),
+    # Match the 1,024-stream CPU placement study at 300k/s offered.
+    "placement": (1024, 5, 6, 4096, 20, 700, [300000]),
     "cold": (32, 5, 6, 65536, 2, 1400, [60000]),
     "disk": (128, 4, 4, 4096, 0, 1400, [250000]),
     # Fresh validation workloads after examining the initial results.
@@ -108,6 +110,68 @@ def placement(cores, case, rep, *, share=False, smt=False, inherit=False):
             raise ValueError("no CPUs left for clients")
         client = [g[j] for j in range(max(map(len, available))) for g in available if j < len(g)]
     return [[g[0] for g in order], client[:threads]]
+
+
+def map_ids(spec):
+    """Ordered role assignments. Repetitions explicitly share a logical CPU."""
+    ids = spec.removeprefix("auto:").split(",")
+    check(3 <= len(ids) <= 10 and all(re.fullmatch("[0-9]+", cpu) for cpu in ids),
+          "--cpu-map expects [auto:]RX,QUERY,WRITER[,...] with 1 to 8 writers")
+    return list(map(int, ids))
+
+
+def mapped_placement(cores, case, spec, *, share=False, smt=False):
+    """Keep all siblings of mapped CPUs off the generator by default."""
+    cpus = list(dict.fromkeys(map_ids(spec)))
+    wanted = set(cpus)
+    outside = wanted.difference(cpu for group in cores for cpu in group)
+    check(not outside, f"--cpu-map IDs outside the inherited affinity: {sorted(outside)}")
+    used, unused = [], []
+    # Prefer a genuinely free sibling even when the server uses the
+    # second hardware thread or a noncontiguous set of physical cores.
+    for group in cores:
+        if not wanted.intersection(group):
+            unused.append(group)
+            continue
+        sibling = next((cpu for cpu in group if cpu not in wanted), None)
+        check(not smt or sibling is not None, "no free SMT sibling for the generator")
+        first = next(cpu for cpu in group if cpu in wanted)
+        used.append([first, sibling] if sibling is not None else [first])
+    case[1] = len(used)
+    _, client = placement(used + unused, case, 0, share=share, smt=smt)
+    return [cpus, client]
+
+
+def server_map(cpus, options):
+    """Preserve automatic writer selection and the per-seed CPU rotation."""
+    writers = int(options[options.index("--writers") + 1]) if "--writers" in options else 1
+    if len(cpus) < 2 + writers:
+        return None  # Do not invent a sharing policy for undersized CPU sets.
+    return "auto:" + ",".join(map(str, cpus[:10]))
+
+
+def check_placement(config, plan, count, observed):
+    """Compare the requested layout, startup report and actual kernel masks."""
+    spec = config.get("cpu_map")
+    cpus = config["cpus"][0]
+    mapped = plan.get("cpu_map")
+    if spec is not None:
+        ids = map_ids(spec)
+        auto = spec.startswith("auto:")
+        check(config.get("pin_server", True) and set(ids).issubset(cpus), "invalid CPU map")
+        check(count <= len(ids) and (auto or count == len(ids)), "mapped thread count")
+        check(mapped == dict(receiver=ids[0], query=ids[1], writers=ids[2:count],
+                             automatic_writers=auto), "reported CPU map")
+        expected = [[cpu] for cpu in ids[:count]]
+    else:
+        check(mapped is None, "unexpected CPU map")
+        if observed is None and "cpu_map" not in plan:
+            return  # Records from before kernel affinity verification.
+        if config.get("pin_server", True) and count <= len(cpus):
+            expected = [[cpu] for cpu in cpus[:count]]
+        else:
+            expected = [sorted(cpus)] * count
+    check(observed == expected, "service thread affinity does not match the requested placement")
 
 
 @contextmanager
@@ -280,7 +344,7 @@ def check_history(a):
     check(limit == a["limit"], "last admission decision")
 
 
-def check_writer_plan(options, plan):
+def check_writer_plan(options, plan, cpu_map=None):
     """Recompute the startup estimate and check CPU and stream constraints."""
     if "writer_hint" not in plan:
         return  # Older revisions did not publish this estimate.
@@ -297,8 +361,12 @@ def check_writer_plan(options, plan):
         flags = dict(zip(options[::2], options[1::2]))
         connections = int(flags.get("--max-connections", 4096))
         cores = min(cost["allowed_cores"] or 1, cost["parallelism"])
-        check(plan["writers"] == min(hint or 1, max(1, cores - 2), connections),
-              "automatic writer count")
+        expected = min(hint or 1, max(1, cores - 2), connections)
+        if cpu_map:
+            slots = len(map_ids(cpu_map)) - 2
+            expected = min(expected, slots) if cpu_map.startswith("auto:") else slots
+            check(expected <= connections, "mapped writer count exceeds connection limit")
+        check(plan["writers"] == expected, "automatic writer count or CPU map")
 
 
 def check_overrides(options, plan, srv):
@@ -364,7 +432,8 @@ def validate(d):
     plan = d["hello"].get("tuning", {})
     flags = d["config"].get("common", []) + d["config"]["options"]
     check_limits(plan, srv)
-    check_writer_plan(flags, plan)
+    check_placement(d["config"], plan, 2 + len(srv["writers"]), d.get("server_affinity"))
+    check_writer_plan(flags, plan, d["config"].get("cpu_map"))
     check_history(a)
     check_overrides(d["config"]["options"], plan, srv)
     check([x["load"] for x in phases] == rates, "phase mismatch")
@@ -428,6 +497,8 @@ def trial(config, client, binary, fixture):
     opts = config["options"]
     cmd = [binary, "serve", fixture, "--addr", "127.0.0.1:0", "--clients", str(n),
            "--target-us", str(target), *config.get("common", []), *opts]
+    if "cpu_map" in config:
+        cmd.extend(["--cpu-map", config["cpu_map"]])
     if config["name"] in EVICT_MIB:
         # Request eviction of just this generated data file, never drop system caches.
         with (fixture / "records.bin").open("rb") as f:
@@ -442,12 +513,16 @@ def trial(config, client, binary, fixture):
         if "--writers" in opts:
             writers = int(opts[opts.index("--writers") + 1])
         server_threads = ready(srv, 2 + writers, server=True)
-        if "placement_test" in config:
+        if "placement_test" in config and config["pin_server"] and "cpu_map" not in config:
             check(len(server_threads) <= len(server_cpus),
                   "a placement comparison needs one available core per server thread")
-        if config.get("pin_server", True) and len(server_threads) <= len(server_cpus):
+        # Older reference executables predate the native --cpu-map option.
+        if ("cpu_map" not in config and config.get("pin_server", True)
+                and len(server_threads) <= len(server_cpus)):
             for task, cpu in zip(server_threads, server_cpus):
                 os.sched_setaffinity(int(task.name), {cpu})
+        affinity = [sorted(os.sched_getaffinity(int(task.name))) for task in server_threads]
+        check_placement(config, hello.get("tuning", {}), len(server_threads), affinity)
         bench = [client, "bench", "--addr", hello["listen"], "--connections", str(n),
                  "--generators", str(g), "--bytes", str(b), "--records", str(config["records"]),
                  "--rates", ",".join(map(str, rates)), "--miss-every", str(miss),
@@ -484,7 +559,7 @@ def trial(config, client, binary, fixture):
     data = dict(config=config, startup_us=startup_us, client_ready_ms=client_ready_ms,
                 hello=hello, disk_bytes=disk, sample_read_bytes=disk - initial_bytes,
                 rss_kib=rss, server=json.loads(final),
-                client=row, cpu=[a, z], epoch=epoch,
+                client=row, cpu=[a, z], server_affinity=affinity, epoch=epoch,
                 phases=[v for v in bins if v["kind"] == "phase"],
                 samples=[v for v in bins if v["kind"] == "sample"])
     validate(data)
@@ -611,6 +686,8 @@ def main():
     p.add_argument("--batch-size", type=int, choices=range(1, 65), metavar="N",
                    help="per-stream GETs per client write for all variants")
     p.add_argument("--server-cores", type=int, help="override the cases' physical server CPU count")
+    p.add_argument("--cpu-map", metavar="RX,QUERY,WRITER[,...]",
+                   help="pass a fixed server layout across seeds (optional auto: prefix)")
     p.add_argument("--share-cpus", action="store_true",
                    help="place generators on server cores, preferring SMT siblings")
     pinning = p.add_mutually_exclusive_group()
@@ -622,6 +699,13 @@ def main():
                          help="start both processes directly with the caller's full CPU set")
     p.add_argument("--variant", action="append", required=True, help="name=binary[,flag=number]")
     args = p.parse_args()
+    if args.cpu_map is not None:
+        if args.server_cores is not None or args.no_server_pinning or args.inherit_affinity:
+            p.error("--cpu-map conflicts with --server-cores, --no-server-pinning and --inherit-affinity")
+        try:
+            map_ids(args.cpu_map)
+        except ValueError as error:
+            p.error(str(error))
     if args.inherit_affinity and (args.server_cores is not None or args.share_cpus):
         p.error("--inherit-affinity cannot change the CPU set with --server-cores or --share-cpus")
     check(args.ms >= 400 and args.ms % 100 == 0 and args.pairs > 0, "duration or pair count")
@@ -639,6 +723,14 @@ def main():
     else:
         host.write_text(json.dumps(info, indent=2) + "\n")
     servers = variants(args.variant)
+    native = set()
+    if not (args.no_server_pinning or args.inherit_affinity):
+        for binary in {entry[0] for entry in servers.values()}:
+            help_text = subprocess.check_output([binary, "serve", "--help"], text=True)
+            if "--cpu-map" in help_text.split():
+                native.add(binary)
+            elif args.cpu_map is not None:
+                p.error(f"{binary} does not support --cpu-map")
     if args.unpin_variant:
         check(len(servers) == 2 and args.unpin_variant in servers,
               "--unpin-variant requires two labels including the unpinned label")
@@ -661,8 +753,15 @@ def main():
                 case[1] = len(cores)
             if args.server_cores is not None:
                 case[1] = args.server_cores
-            cpus = placement(cores, case, rep, share=args.share_cpus, smt=name in SMT_CASES,
-                             inherit=args.inherit_affinity)
+            if args.cpu_map is not None:
+                try:
+                    cpus = mapped_placement(cores, case, args.cpu_map, share=args.share_cpus,
+                                            smt=name in SMT_CASES)
+                except ValueError as error:
+                    p.error(str(error))
+            else:
+                cpus = placement(cores, case, rep, share=args.share_cpus, smt=name in SMT_CASES,
+                                 inherit=args.inherit_affinity)
             if args.warm and len(case[-1]) == 1:
                 case[-1] = case[-1] * 2
             size = case[3]
@@ -686,6 +785,10 @@ def main():
                 if args.unpin_variant:
                     cfg["placement_test"] = args.unpin_variant
                     cfg["pin_server"] = label != args.unpin_variant
+                if exe in native and cfg.get("pin_server", True):
+                    spec = args.cpu_map or server_map(cpus[0], opts)
+                    if spec is not None:
+                        cfg["cpu_map"] = spec
                 if name == "heavy":
                     # Allow the old server's 64 full frames, including 13-byte headers.
                     cfg["common"] = ["--outbound", str(64 * (size + 13))]
@@ -707,8 +810,13 @@ def main():
                     tmp.replace(file)
                 row = summarize(d)
                 rows.append(row)
+                masks = d.get("server_affinity", [])
+                layout = "free"
+                if masks and all(len(mask) == 1 for mask in masks):
+                    layout = ",".join(str(mask[0]) for mask in masks)
                 print(f"{file.stem}  {row['timely']:.0f}/s  p99 {row['p99_us']} us  "
-                      f"timeouts {row['timeout_pct']:.3f}%  cores {row['cores']:.2f}", flush=True)
+                      f"timeouts {row['timeout_pct']:.3f}%  cores {row['cores']:.2f}  "
+                      f"CPUs {layout if masks else 'unrecorded'}", flush=True)
     with (args.out / "trials.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()

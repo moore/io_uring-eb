@@ -162,7 +162,7 @@ Use the same `--addr` on both ends to change the address. If you change
 
 ### Server settings
 
-Startup probes estimate local TCP and lookup costs. The server chooses
+Startup probes estimate local TCP and lookup costs. By default the server chooses
 one to eight writers based on those costs, available cores and connection
 limits. Check `tuning.writers` in the startup line. The server also sizes
 the rings and adapts read concurrency, send groups and polling as it runs.
@@ -173,10 +173,32 @@ the rings and adapts read concurrency, send groups and polling as it runs.
 | `--retire-every` | 10,000 | Retirements between measurements while busy. A full drain always ends the interval. |
 | `--max-connections` | 4,096 | Simultaneous streams, including those draining work. Maximum 65,536. |
 | `--outbound` | 67,108,864 | Bytes for pooled replies. Allow at least `2 × (largest value in bytes + 13)`. |
+| `--cpu-map` | Unpinned | Ordered Linux CPU IDs for the receiver, query worker and writers. |
 
 The pool grows on demand. Budget separately for the index, queues,
 socket memory and page cache. A stalled reader can hold a buffer and
 a slot until the write progresses or the connection closes.
+
+### Pin server threads
+
+Linux normally schedules the threads within the inherited CPU set.
+For a repeatable layout, check `lscpu -e=CPU,CORE,SOCKET,NODE` and
+`grep Cpus_allowed_list /proc/self/status`. For example, on our test
+host the following logical CPUs belong to five different physical cores.
+
+```sh
+target/release/uring-kv serve "$work/fixture" --cpu-map 0,2,4,6,8
+```
+
+This puts the receiver on CPU 0, the query worker on 2 and three
+writers on 4, 6 and 8 in that order. Stop this server before the next
+example. You can repeat IDs to share a CPU. Prefix the list with
+`auto:` to let calibration choose how many writer slots to use.
+The startup line reports the actual assignments in `tuning.cpu_map`.
+
+The [benchmark runner](docs/autotuning.md#cpu-placement) pins threads
+by default when it has enough cores. It also accepts explicit layouts.
+Pinning controls where the threads run. NUMA memory policy is separate.
 
 ## Measure backpressure
 

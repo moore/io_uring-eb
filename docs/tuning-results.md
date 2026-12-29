@@ -17,10 +17,12 @@ cores, handled 4.4–5.5% fewer timely GETs, and cut p99 from 629 to
 38 µs. At eight connections with a high enough offer to find the
 peak, the original server was faster in every block.
 
-The server now exposes four performance controls. They set the
+The server used in this study exposed four performance controls. They set the
 estimated mean residence target, response memory, maximum connections
 and measurement interval. Keep the default interval of 10,000
-retirements or a full drain. See the [operator guide](autotuning.md),
+retirements or a full drain. The current server also supports
+[explicit CPU placement](autotuning.md#cpu-placement).
+See the [operator guide](autotuning.md),
 [decision log](tuning-trials.md) and [GET lifecycle](../DESIGN.md).
 
 The results below come from 45 workload and CPU combinations,
@@ -353,8 +355,8 @@ At 20k/s, separate median p99 rose from 74 to 598 µs while the
 median **paired** change was only +8 µs against A and +14 µs
 against B. The controls themselves differed by 531 µs in median
 absolute p99. The automatic server saved 0.90 core. At 1,000/s,
-even the control failed to sustain the offer in some runs. Production
-leaves thread placement to Linux.
+even the control failed to sustain the offer in some runs. The
+default server leaves thread placement to Linux.
 
 | Case | Timely GETs/s | Paired rate vs A / B | A/A | Won / lost to both | Answer p99, µs | Timeout % | Server cores |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

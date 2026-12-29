@@ -15,7 +15,7 @@ use wait::{Check, WaitCost};
 use serde::Serialize;
 
 // The query thread records writers needing a wakeup in one byte.
-const MAX_WRITERS: usize = u8::BITS as usize;
+pub(super) const MAX_WRITERS: usize = u8::BITS as usize;
 
 // The normal CLI never registers these arguments. Tests and the separate
 // experiment build can isolate one choice without forking the server.
@@ -250,6 +250,7 @@ pub(super) struct Plan {
     pub per_connection: usize,
     pub writer_hint: Option<usize>,
     pub writers: usize,
+    pub cpu_map: Option<super::placement::CpuMap>,
     pub write_batch: usize,
     pub fixed_batch: bool,
     pub gather: super::send::Gather,
@@ -265,10 +266,16 @@ impl Plan {
     ) -> anyhow::Result<Self> {
         use super::{BATCH, MAX_CONNECTIONS};
         use anyhow::ensure;
-        let writers = cfg
-            .fixed
-            .writers
-            .unwrap_or_else(|| calibration.writers(cfg.max_connections));
+        let automatic = calibration.writers(cfg.max_connections);
+        let cpu_map = cfg
+            .cpu_map
+            .as_ref()
+            .map(|m| m.resolve(automatic, cfg.fixed.writers, cfg.max_connections))
+            .transpose()?;
+        let writers = cpu_map.as_ref().map_or_else(
+            || cfg.fixed.writers.unwrap_or(automatic),
+            |m| m.writers.len(),
+        );
         ensure!(
             (1..=MAX_WRITERS).contains(&writers),
             "writers must be 1..{MAX_WRITERS}"
@@ -361,6 +368,7 @@ impl Plan {
         };
         let mut fallbacks = Vec::new();
         if cfg.fixed.writers.is_none()
+            && cpu_map.as_ref().is_none_or(|m| m.automatic_writers)
             && (calibration.allowed_cores.is_none() || calibration.receive_ns.is_none())
         {
             fallbacks.push("CPU or TCP estimate unavailable, use one writer");
@@ -453,6 +461,7 @@ impl Plan {
             gather,
             fallbacks,
             writer_hint: calibration.writer_hint(),
+            cpu_map,
             calibration,
             frame_bytes,
             buffers,

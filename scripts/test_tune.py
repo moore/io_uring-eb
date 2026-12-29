@@ -2,13 +2,64 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from tune import (CASES, SMT_CASES, check_history, check_limits, check_overrides, check_samples,
-                  check_writer_plan, placement, reached, run, scheduling, send_paths,
-                  service_threads, stream_counts, transitions)
+from tune import (CASES, SMT_CASES, check_history, check_limits, check_overrides, check_placement,
+                  check_samples, check_writer_plan, map_ids, mapped_placement, placement, reached,
+                  run, scheduling, send_paths, server_map, service_threads, stream_counts, transitions)
 from tune_report import compare, medians, report
 
 
 class Comparison(unittest.TestCase):
+    def test_explicit_layout_uses_physical_groups_and_preserves_role_order(self):
+        cores = [[2, 11], [3, 12], [51], [60, 69], [80], [110, 112]]
+        case = list(CASES["placement"])
+        servers, clients = mapped_placement(cores, case, "69,11,80,69")
+        self.assertEqual((case[1], servers), (3, [69, 11, 80]))
+        self.assertEqual(clients, [3, 51, 110, 12, 112])
+        self.assertEqual(mapped_placement(cores, case, "69,11,80", share=True)[1], [2, 60, 80])
+        self.assertEqual(mapped_placement(cores, case, "69,11,12", smt=True)[1], [2, 3, 60])
+        with self.assertRaisesRegex(ValueError, "no free SMT sibling"):
+            mapped_placement(cores, case, "69,11,2", smt=True)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            mapped_placement(cores, case, "69,11,71")
+        for invalid in ("", "1", "0,0", "1,-2,3", "1,2,3,", "1,,2", "0-2,3,4",
+                        "1,2,3,4,5,6,7,8,9,10,11", "auto:,1,2"):
+            with self.assertRaises(ValueError):
+                map_ids(invalid)
+
+    def test_native_map_preserves_automatic_writer_count_unless_explicit(self):
+        cpus = [4, 6, 0, 2, 8]
+        self.assertEqual(server_map(cpus, []), "auto:4,6,0,2,8")
+        self.assertIsNone(server_map(cpus[:2], []))
+        self.assertIsNone(server_map(cpus, ["--writers", "4"]))
+        self.assertEqual(len(map_ids(server_map(list(range(50)), []))), 10)
+        cost = dict(send_ns=1500, receive_ns=1000, query_ns=500, allowed_cores=5, parallelism=5)
+        plan = dict(calibration=cost, writer_hint=2, writers=2)
+        check_writer_plan([], plan, "auto:4,6,0,2,8")
+        check_writer_plan([], dict(plan, writers=3), "4,6,0,2,8")
+        with self.assertRaisesRegex(ValueError, "writer count"):
+            check_writer_plan([], plan, "4,6,0,2,8")
+        with self.assertRaisesRegex(ValueError, "writer count"):
+            check_writer_plan([], dict(plan, writers=3), "auto:4,6,0,2,8")
+
+    def test_recorded_masks_must_match_requested_and_reported_roles(self):
+        cpus = [[2, 0, 4, 6], [10]]
+        cfg = dict(cpu_map="auto:2,0,4,6", cpus=cpus)
+        plan = dict(cpu_map=dict(receiver=2, query=0, writers=[4], automatic_writers=True))
+        expected = [[2], [0], [4]]
+        check_placement(cfg, plan, 3, expected)
+        check_placement(dict(cpus=cpus), {}, 3, expected)  # External on older releases.
+        check_placement(dict(cpus=cpus), {}, 3, None)  # Old archive.
+        check_placement(dict(cpus=cpus, pin_server=False), {}, 3, [[0, 2, 4, 6]] * 3)
+        with self.assertRaisesRegex(ValueError, "affinity"):
+            check_placement(dict(cpus=cpus, pin_server=False), {"cpu_map": None}, 3, None)
+        for masks in (None, [[0], [2], [4]], [[2], [0], [4, 6]]):
+            with self.assertRaisesRegex(ValueError, "affinity"):
+                check_placement(cfg, plan, 3, masks)
+        with self.assertRaisesRegex(ValueError, "reported CPU map"):
+            check_placement(cfg, {}, 3, expected)
+        with self.assertRaisesRegex(ValueError, "mapped thread count"):
+            check_placement(dict(cfg, cpu_map="2,0,4,6"), plan, 3, expected)
+
     def test_writer_cost_estimate_and_resource_caps(self):
         cost = dict(send_ns=12000, receive_ns=500, query_ns=1000, allowed_cores=8,
                     parallelism=5)
@@ -274,9 +325,25 @@ class Comparison(unittest.TestCase):
         for g, pinned in [(a, True), (b, False)]:
             g[0][1].update(server_sha="123", options=[], placement_test="free", pin_server=pinned)
         self.assertEqual(compare(a, b)[0]["rate"], 25)
+        a[0][0]["writers"] = 3
+        b[0][0]["writers"] = 2
+        with self.assertRaisesRegex(ValueError, "writer count changed"):
+            compare(a, b)
+        b[0][0]["writers"] = 3
         b[0][1]["options"] = ["--writers", "1"]
         with self.assertRaisesRegex(ValueError, "only change"):
             compare(a, b)
         b[0][1].update(server_sha="456", options=[])
         with self.assertRaisesRegex(ValueError, "only change"):
             compare(a, b)
+
+    def test_comparison_keeps_legacy_rotation_and_rejects_a_different_layout(self):
+        a, b = self.group([100]), self.group([110])
+        for trial in (a, b):
+            trial[0][1]["cpus"] = [[4, 0, 2], [6]]
+        b[0][1]["cpu_map"] = "auto:4,0,2"
+        self.assertEqual(len(compare(a, b)), 1)
+        for spec in ("auto:0,2,4", "4,0,2"):
+            b[0][1]["cpu_map"] = spec
+            with self.assertRaisesRegex(ValueError, "unmatched CPU map"):
+                compare(a, b)

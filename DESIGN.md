@@ -119,6 +119,13 @@ disposable TCP sockets and an anonymous memory file. It reserves CPU for
 the first two roles, counts physical cores in the allowed set, respects
 the process parallelism estimate and starts at least one writer.
 One byte tracks writers needing notification, limiting the set to eight.
+An optional [CPU map](docs/autotuning.md#cpu-placement) sets the exact
+writer count or provides an ordered list for automatic selection. At
+startup the server checks the inherited CPU mask and calibrates within
+the requested set. Each service thread then pins itself and reads back
+its mask. The receiver publishes readiness after every thread confirms
+startup. Placement requires no work on the GET path.
+
 The receiver assigns each connection ID to a writer by taking the
 remainder modulo the number of writers. Each socket has one reader
 and one writer. Their level-triggered [epoll reactors](src/net.rs)
