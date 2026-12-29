@@ -3,9 +3,9 @@
 A Linux server reads immutable values from a file over persistent TCP
 connections. One thread accepts connections and decides admission,
 one looks up keys and submits `io_uring` file reads, and the server
-selects a set of writers at startup. Each connection has one writer for its whole
-lifetime. Each writer can send to eight ready sockets in one `io_uring`
-submission. A lone socket gets a direct vectored write. Idle threads
+selects a set of writers at startup. Each connection has one writer
+for its whole lifetime. Writers submit ready sockets together through
+`io_uring`. A lone socket gets a direct vectored write. Idle threads
 sleep in `epoll`.
 
 One admission policy limits GETs across the entire pipeline. The
@@ -104,17 +104,16 @@ The pool grows on demand and reuses buffers. This budget excludes the
 index, channels, socket memory and other process overhead.
 
 Remove `--initial-limit`, `--max-outstanding`, `--per-connection`,
-`--buffers`, `--depth` and `--writers` from old commands.
+`--buffers`, `--depth`, `--writers` and `--write-batch` from old commands.
 The [tuning study](docs/autotuning.md)
 describes the startup probe and the fixed settings available for tests.
 
 ### Socket writers
 
 The listen message reports `tuning.writers`. The server considers the
-allowed CPU set, physical cores and local TCP costs. Each writer shares
-the same admission and buffer limits. `--write-batch` caps the number of distinct ready sockets in
-one submission per writer. It defaults to 8 and accepts 1 through 64.
-The writer never waits for a batch to fill.
+allowed CPU set, physical cores and local TCP costs. Writers share
+the admission and buffer limits. Each sizes its send groups from
+the number of ready sockets and never waits for a batch to fill.
 
 The final JSON contains aggregate `stats` and a `writers` array.
 `output_calls` counts socket send operations and `grouped_calls` counts

@@ -62,9 +62,6 @@ pub struct Config {
     #[cfg_attr(any(test, feature = "tuning-lab"), command(flatten))]
     #[cfg_attr(not(any(test, feature = "tuning-lab")), arg(skip))]
     fixed: tuning::Fixed,
-    /// Ready sockets per send submission (1..64). Use 1 for direct writes.
-    #[arg(long, default_value_t = 8)]
-    write_batch: usize,
     /// Memory budget in bytes for the pooled full response frames.
     #[arg(long, default_value_t = 67_108_864)]
     outbound: usize,
@@ -197,8 +194,7 @@ impl Server {
             let (tx, ready) = bounded(gets);
             replies.push(tx);
             writers.push(Writer::new(
-                plan.buffers,
-                plan.write_batch,
+                &plan,
                 ready,
                 receipts.clone(),
                 recycle.clone(),
@@ -290,6 +286,7 @@ impl Server {
                 "kind": "final", "threads": 2 + self.writers.len(),
                 "writers": self.writers.iter().map(|w| &w.stats).collect::<Vec<_>>(),
                 "write_batch": self.front.plan.write_batch,
+                "send_widths": self.writers.iter().map(|w| &w.sockets).collect::<Vec<_>>(),
                 "admission": self.front.admission, "stats": stats
             })
         );

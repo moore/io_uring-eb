@@ -11,9 +11,8 @@ The [current server](../src/server.rs) splits TCP reception, query
 execution and socket writes across a receiver, query worker and a
 [calibrated number of writers](autotuning.md). Each has its own
 `epoll` instance. The query worker owns the file `io_uring`.
-Each writer owns a separate send ring. It submits sends to
-up to eight ready sockets together and uses a direct vectored write
-for a lone socket.
+Each writer can use a separate send ring for groups of ready sockets
+and uses a direct vectored write for a lone socket.
 The [design](../DESIGN.md#bounded-resources) describes the handoffs
 and resource limits.
 
@@ -86,6 +85,8 @@ rate. Each connection had a ceiling of 16 live GETs and at most 16 GETs
 per write. There was no shared client limit. To repeat the 4,000-client
 case, build each version with `cargo build --locked --release`, create
 the same fixture and start a fresh matching server for each run.
+The command below is for the historical revisions. Omit `--writers 2`
+when running the current release.
 
 ```sh
 taskset -c 0,2,4,6 target/release/uring-kv serve target/example --clients 4000 --writers 2

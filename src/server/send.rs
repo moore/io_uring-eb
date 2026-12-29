@@ -80,7 +80,7 @@ pub(super) struct Writer {
     pub blocked_buffers: usize,
     pub blocked_streams: usize,
     buffers: usize,
-    write_batch: usize,
+    pub sockets: super::width::Width,
     ring: Option<IoUring>,
     ready: Receiver<Reply>,
     receipts: Sender<Receipt>,
@@ -93,8 +93,7 @@ pub(super) struct Writer {
 
 impl Writer {
     pub(super) fn new(
-        buffers: usize,
-        write_batch: usize,
+        plan: &super::tuning::Plan,
         ready: Receiver<Reply>,
         receipts: Sender<Receipt>,
         recycle: Sender<Vec<u8>>,
@@ -105,10 +104,10 @@ impl Writer {
             active: VecDeque::new(),
             blocked_buffers: 0,
             blocked_streams: 0,
-            buffers,
-            write_batch,
-            ring: (write_batch > 1)
-                .then(|| IoUring::new(write_batch as u32))
+            buffers: plan.buffers,
+            sockets: super::width::Width::new(plan.write_batch, plan.write_batch, plan.fixed_batch),
+            ring: (plan.write_batch > 1)
+                .then(|| IoUring::new(plan.write_batch as u32))
                 .transpose()
                 .context("create socket send ring")?,
             ready,
@@ -271,9 +270,10 @@ impl Writer {
     fn write_replies(&mut self, shared: &Shared, batch: &mut Batch) -> Result<()> {
         // Snapshot the round so a partial write cannot starve other peers.
         let mut left = self.active.len().min(BATCH);
+        self.sockets.observe(left);
         let mut ids = [0; BATCH];
         while left != 0 {
-            let take = left.min(self.write_batch);
+            let take = left.min(self.sockets.limit);
             left -= take;
             if take == 1 {
                 let id = self.active.pop_front().unwrap();
@@ -328,11 +328,11 @@ impl Writer {
 
     #[cfg(test)]
     pub(super) fn step(&mut self, shared: &Shared) -> Result<()> {
-        self.write_replies(shared, &mut Batch::new(self.write_batch))
+        self.write_replies(shared, &mut Batch::new(self.sockets.bound))
     }
 
     pub(super) fn run(&mut self, shared: &Shared, bell: &Bell) -> Result<()> {
-        let mut batch = Batch::new(self.write_batch);
+        let mut batch = Batch::new(self.sockets.bound);
         let mut events = Vec::with_capacity(BATCH);
         let mut spins = 0;
         while !shared.stopping.load(Acquire) {

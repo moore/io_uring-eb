@@ -13,16 +13,26 @@ fn serve_exposes_contracts_and_explains_obsolete_flags() {
     let result = serve().arg("--help").output().unwrap();
     assert!(result.status.success());
     let help = String::from_utf8(result.stdout).unwrap();
-    for key in [
-        "--target-us",
-        "--outbound",
-        "--max-connections",
-        "--retire-every",
-    ] {
-        assert!(help.contains(key), "{help}");
-    }
+    let mut flags: Vec<_> = help
+        .split_whitespace()
+        .filter(|s| s.starts_with("--"))
+        .collect();
+    flags.sort_unstable();
+    assert_eq!(
+        flags,
+        [
+            "--addr",
+            "--clients",
+            "--help",
+            "--max-connections",
+            "--outbound",
+            "--retire-every",
+            "--target-us"
+        ]
+    );
     for key in [
         "--initial-limit",
+        "--write-batch",
         "--writers",
         "--per-connection",
         "--depth",

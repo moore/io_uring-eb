@@ -1,5 +1,6 @@
-//! Machine-local estimates used only at startup. A probe is a hint for the
-//! first requests, not a measurement of the real client's round trip.
+//! Machine-local estimates used only at startup. The real client's
+//! round trip remains unknown to the server.
+mod submit;
 mod topology;
 use std::{
     io::{self, Read, Write},
@@ -22,6 +23,8 @@ pub(super) struct Fixed {
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub max_outstanding: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub write_batch: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub writers: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub per_connection: Option<usize>,
@@ -34,6 +37,7 @@ pub(super) struct Fixed {
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Calibration {
     pub probe_us: u64,
+    submission: Option<submit::Submission>,
     pub send_ns: Option<u64>,
     pub receive_ns: Option<u64>,
     pub parallelism: usize,
@@ -51,7 +55,9 @@ impl Calibration {
         let (send_ns, receive_ns) = socket_cost(frame_bytes, end)
             .map(|(send, receive)| (Some(send), Some(receive)))
             .unwrap_or_default();
+        let submission = submit::Submission::measure(end).ok();
         Self {
+            submission,
             probe_us: start.elapsed().as_micros() as u64,
             send_ns,
             receive_ns,
@@ -154,6 +160,7 @@ fn median_cost(end: Instant, mut operation: impl FnMut() -> io::Result<()>) -> i
 #[derive(Debug, Serialize)]
 pub(super) struct Plan {
     pub calibration: Calibration,
+    pub fallbacks: Vec<&'static str>,
     pub frame_bytes: usize,
     pub buffers: usize,
     pub preallocate: usize,
@@ -162,6 +169,7 @@ pub(super) struct Plan {
     pub per_connection: usize,
     pub writers: usize,
     pub write_batch: usize,
+    pub fixed_batch: bool,
     pub channel_capacity: usize,
     pub initial_limit: usize,
 }
@@ -182,8 +190,17 @@ impl Plan {
             (1..=MAX_WRITERS).contains(&writers),
             "writers must be 1..{MAX_WRITERS}"
         );
+        let write_batch = cfg.fixed.write_batch.unwrap_or_else(|| {
+            let sockets = cfg.max_connections.div_ceil(writers);
+            let sends = calibration.initial(cfg.admission.target_us, 1, BATCH, BATCH);
+            let economical = calibration
+                .submission
+                .as_ref()
+                .map_or_else(|| sends.isqrt(), |s| s.width);
+            economical.min(sockets).min(sends).max(1)
+        });
         ensure!(
-            (1..=BATCH).contains(&cfg.write_batch),
+            (1..=BATCH).contains(&write_batch),
             "write-batch must be 1..{BATCH}"
         );
         ensure!(
@@ -247,7 +264,20 @@ impl Plan {
         } else {
             initial_limit.min(buffers)
         };
+        let mut fallbacks = Vec::new();
+        if cfg.fixed.writers.is_none()
+            && (calibration.allowed_cores.is_none() || calibration.receive_ns.is_none())
+        {
+            fallbacks.push("CPU or TCP estimate unavailable, use one writer");
+        }
+        if cfg.fixed.initial_limit.is_none() && calibration.send_ns.is_none() {
+            fallbacks.push("TCP estimate unavailable, seed from ring capacity");
+        }
+        if cfg.fixed.write_batch.is_none() && calibration.submission.is_none() {
+            fallbacks.push("ring costs unavailable, use square root of estimated sends");
+        }
         Ok(Self {
+            fallbacks,
             calibration,
             frame_bytes,
             buffers,
@@ -256,7 +286,8 @@ impl Plan {
             ring_depth,
             per_connection,
             writers,
-            write_batch: cfg.write_batch,
+            write_batch,
+            fixed_batch: cfg.fixed.write_batch.is_some(),
             channel_capacity,
             initial_limit,
         })

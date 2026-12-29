@@ -46,6 +46,7 @@ fn server(size: u32, args: &[&str]) -> Result<(tempfile::TempDir, Server)> {
     let mut cfg = config(args);
     // Handoff tests address the first two writers by index.
     cfg.fixed.writers.get_or_insert(2);
+    cfg.fixed.write_batch.get_or_insert(8);
     cfg.dir = tmp.path().join("data");
     fixture::build(&cfg.dir, 4, size)?;
     Ok((tmp, Server::new(cfg)?))
@@ -166,7 +167,7 @@ fn one_policy_and_valid_limits() {
     use clap::CommandFactory;
     Cli::command().debug_assert();
     let cfg = config(&[]);
-    assert_eq!((cfg.fixed.writers, cfg.write_batch), (None, 8));
+    assert_eq!((cfg.fixed.writers, cfg.fixed.write_batch), (None, None));
     assert_eq!(
         (
             cfg.admission.target_us,

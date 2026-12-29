@@ -166,3 +166,51 @@ read, rounding up. Take the smaller of that demand and the available
 writer count. Missing topology or socket timing falls back to one
 writer. These probes do not measure external RTT or remote network
 bandwidth. A connection's writer never changes while the server runs.
+
+## Sends across sockets
+
+Time submission and completion of groups of 1, 2, 4, 8, 16, 32 and
+64 no-ops on a disposable ring. Divide each median cost by its group
+size. Choose the width with the smallest sum of two fractions, the
+remaining cost above the best as a fraction of all measured savings
+and the fraction of the width range used. Break ties toward smaller
+groups. Flat costs select direct writes. The probe measures the cost
+of entering and draining the ring, excluding TCP.
+
+Limit that choice by the estimated sends in a target interval, the
+possible socket count per writer and the 64 result slots. If the
+probe fails, use the square root of the bounded send estimate.
+The runtime width follows the writer's own ready counts. With one ready
+socket, bypass the ring. The final `send_widths` are per writer. Look at
+`ring_sends / ring_groups` for the actual mean multi-socket group, which
+can be much smaller than the cap.
+
+### Reading a trial record
+
+Run `python3 scripts/tune_report.py DIRECTORY REFERENCE --trials-csv metrics.csv`
+to recompute metrics and recheck the original observations. Keep
+`machine.json` with the compressed records. It records the CPU model,
+allowed core groups, page size and kernel. The runner rejects a changed
+machine description on resume. All raw records include the selected
+CPU lists, workload, kernel, seed, client and server hashes and overrides.
+
+- Report `p99_us` is the client's `answer_p99_us`. It includes verified
+  late responses and measured pacing. A missing response contributes a
+  timeout and has no answer time. `timeout_pct` uses sent GETs as its
+  denominator. `payload_s` counts useful bytes per second.
+- `cpu_us` divides sampled server CPU time by timely goodput.
+  `cpu_us_per_completion` also includes late verified replies in the
+  denominator. These estimates combine mid-phase CPU with phase rates.
+- `convergence_ms` is the start of the first two consecutive 100 ms bins
+  reaching 95% of the median rate over the measured phase's latter half.
+  It starts at the first phase for a repeated load or at the up-step
+  for a spike. `recovery_ms` applies the same two-bin rule to 95% of
+  the offered load after a down-step. Missing values indicate no such
+  interval or no recovery phase. A value of zero means the first two
+  bins qualified. This is a throughput measure, independent of the
+  receiver's bounded decision history.
+- Refusals, peak queued GETs, allocated frames and the admission trace
+  cover the entire server run. `buffer_pct` is peak simultaneous use
+  divided by the hard capacity. A blank diagnostic means that build did
+  not report the counter. `rss_kib` and the machine file were added
+  during the study and are absent on the earliest records.
