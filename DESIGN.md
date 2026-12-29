@@ -163,7 +163,13 @@ the hard per-stream limits at maximum connections. There are no extra
 slots for refusals. The admission limit can move within this allocation
 without resizing channels.
 
-After a brief spin, an idle thread sleeps in `epoll_wait`. Each thread
+The receiver estimates the cost of an empty poll and a wakeup at
+startup. After admitting work, it can poll briefly before going to
+sleep. A [local counter](src/server/idle.rs) compares checks spent
+with the cost of the wakes they avoided. Each adjustment takes effect
+in the next gap, without timing individual GETs.
+
+An idle thread sleeps in `epoll_wait`. Each thread
 arms its own [eventfd](src/server/wake.rs) and rechecks its queues
 before sleeping. Producers signal once per batch when the consumer
 has armed the wakeup. File completions and socket readiness can also

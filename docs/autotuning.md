@@ -38,8 +38,11 @@ The default is eight matched repetitions. Shuffle a block and reverse its
 order in the following block. Rotate physical server cores per seed.
 Give clients their own cores, using siblings for extra generators as
 needed. The explicit eight-core SMT test on an eight-core machine places
-clients on server siblings. Keep resource-constrained, oversubscribed
-threads within the allowed CPU set. Use `--warm` for an identical warmup
+clients on server siblings, even on a larger host. On smaller machines
+use `--server-cores N` to change the affinity budget for every variant.
+Leave a core for generators or use `--share-cpus` to put them on
+server cores, preferring siblings. Sharing can move the bottleneck to
+the generator. Each trial records both CPU lists. Use `--warm` for an identical warmup
 phase before a single steady phase, and omit it to measure startup and
 convergence. For a spike the comparison uses the middle phase, retaining
 the other phases for recovery analysis.
@@ -209,6 +212,34 @@ Check `stats.completed / stats.output_calls` for replies per attempted
 send and `max_frames_per_write` for the largest vector. A single clock
 sample or a single send can cover many GETs. Admission and retirement
 still count each GET.
+
+## How long to poll
+
+On an empty reactor, measure a zero-timeout epoll wait. Separately
+measure an empty channel check and spin hint. Time a one-byte exchange
+over a private Unix socket pair with a temporary helper thread. Half
+a round trip estimates one wake, including socket overhead. The helper
+exits before service. These measurements share the same startup
+deadline as the other probes.
+
+Budget for a full exchange, covering a handoff and the return of a
+receipt. When threads share physical cores, scale the time by the
+ratio of usable cores to service threads. Cap the time at the latency
+target and divide by the cost of one check to obtain a ceiling in
+polls. Without measurements or a second core, park immediately.
+
+After doing work, try a bounded number of checks. Count a hit if work
+returns before the thread parks. At the end of a sample of gaps, compare
+the number of checks spent with the number of hits times the cost of one
+wake in checks. Double a profitable budget up to the ceiling, otherwise
+halve it. Use a full trial once per sample so a short budget can still
+discover a longer gap. The poll count of an individual gap needs no
+timestamps.
+
+The final `receiver_idle` report gives the limit, the last budget, the
+number of checks, hits and decisions. A park is an attempt to sleep.
+The race check after arming the eventfd may find more work and return
+immediately.
 
 ## Reading a trial record
 

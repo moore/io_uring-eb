@@ -54,6 +54,7 @@ pub(super) struct Connection {
 pub(super) struct Front {
     pub cfg: Config,
     pub plan: super::tuning::Plan,
+    pub idle: super::idle::Idle,
     pub listener: TcpListener,
     pub reactor: Reactor,
     listening: bool,
@@ -89,6 +90,7 @@ impl Front {
                 .clamp(1, plan.per_connection)
         };
         Ok(Self {
+            idle: super::idle::Idle::new(plan.receive_polls, cfg.fixed.receive_polls.is_some()),
             cfg,
             plan,
             listener,
@@ -317,7 +319,6 @@ impl Front {
 
     pub(super) fn run(&mut self, shared: &Shared) -> Result<()> {
         let mut events = Vec::with_capacity(EVENT_BURST);
-        let mut spins = 0;
         while !shared.stopping.load(Acquire) {
             self.retire(shared)?;
             if self.cfg.clients != 0 && self.accepted == self.cfg.clients && self.conns.is_empty() {
@@ -332,8 +333,7 @@ impl Front {
                 }
             }
 
-            if spins != 0 {
-                spins -= 1;
+            if self.idle.poll() {
                 shared
                     .receive
                     .poll(&self.reactor, &mut events, Some(&Timespec::default()))?;
@@ -356,7 +356,7 @@ impl Front {
             }
             if self.stats.admitted != before {
                 shared.query.notify();
-                spins = super::RECEIVE_POLLS;
+                self.idle.worked();
             }
         }
         Ok(())

@@ -1,6 +1,7 @@
 //! One receiver, one query worker and a calibrated set of socket writers.
 //! Only admitted GETs occupy queue slots. Each stays live until a writer
 //! reports completion or cancellation to the receiver.
+mod idle;
 mod receive;
 mod send;
 mod tuning;
@@ -43,7 +44,6 @@ const BATCH: usize = 64;
 // Briefly poll the cross-thread channels after useful work. The receiver
 // performs a syscall per poll, so it has a smaller spin budget.
 const CHANNEL_SPINS: usize = 1024;
-const RECEIVE_POLLS: usize = 32;
 const READ_BYTES: usize = 1024;
 
 #[derive(Args, Debug)]
@@ -285,6 +285,7 @@ impl Server {
             serde_json::json!({
                 "calibration": self.front.plan.calibration,
                 "read_depth": self.worker.depth,
+                "receiver_idle": self.front.idle,
                 "kind": "final", "threads": 2 + self.writers.len(),
                 "writers": self.writers.iter().map(|w| &w.stats).collect::<Vec<_>>(),
                 "write_batch": self.front.plan.write_batch,

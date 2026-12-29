@@ -202,6 +202,7 @@ fn one_policy_and_valid_limits() {
         &["--write-batch", "65"],
         &["--frames-per-write", "33"],
         &["--frames-per-write", "0"],
+        &["--receive-polls", "65536"],
         &["--buffers", "64", "--depth", "65"],
         &["--buffers", "64", "--per-connection", "33"],
         &["--buffers", "2049"],

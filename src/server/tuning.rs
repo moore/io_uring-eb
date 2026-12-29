@@ -3,11 +3,13 @@
 mod query;
 mod submit;
 mod topology;
+mod wait;
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     time::{Duration, Instant},
 };
+use wait::WaitCost;
 
 use serde::Serialize;
 
@@ -34,12 +36,15 @@ pub(super) struct Fixed {
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub buffers: Option<usize>,
     #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
+    pub receive_polls: Option<usize>,
+    #[cfg_attr(any(test, feature = "tuning-lab"), arg(long))]
     pub frames_per_write: Option<usize>,
 }
 
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Calibration {
     pub probe_us: u64,
+    pub wait: Option<WaitCost>,
     pub query_ns: Option<u64>,
     submission: Option<submit::Submission>,
     pub send_ns: Option<u64>,
@@ -66,7 +71,9 @@ impl Calibration {
             None
         };
         let submission = submit::Submission::measure(end).ok();
+        let wait = WaitCost::measure(end).ok();
         Self {
+            wait,
             submission,
             query_ns,
             probe_us: start.elapsed().as_micros() as u64,
@@ -183,6 +190,7 @@ pub(super) struct Plan {
     pub preallocate: usize,
     pub depth: usize,
     pub ring_depth: usize,
+    pub receive_polls: usize,
     pub per_connection: usize,
     pub writers: usize,
     pub write_batch: usize,
@@ -297,6 +305,23 @@ impl Plan {
         if cfg.fixed.write_batch.is_none() && calibration.submission.is_none() {
             fallbacks.push("ring costs unavailable, use square root of estimated sends");
         }
+        let cpus = calibration
+            .allowed_cores
+            .unwrap_or(0)
+            .min(calibration.parallelism);
+        if calibration.wait.is_none() || cpus <= 1 {
+            fallbacks.push("wake estimate or second CPU unavailable, park on idle");
+        } else if cpus < 2 + writers {
+            fallbacks.push("CPU shared across roles, prorate polling budgets");
+        }
+        let receive_polls = cfg
+            .fixed
+            .receive_polls
+            .unwrap_or_else(|| calibration.idle_turns(writers, cfg.admission.target_us, true));
+        ensure!(
+            receive_polls <= u16::MAX as usize,
+            "receive-polls is too large"
+        );
         let gather = super::send::Gather::new(
             cfg.fixed.frames_per_write,
             calibration
@@ -313,6 +338,7 @@ impl Plan {
             preallocate,
             depth,
             ring_depth,
+            receive_polls,
             per_connection,
             writers,
             write_batch,
