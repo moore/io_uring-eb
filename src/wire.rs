@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 
-pub const MAX_KEY: usize = 256;
-pub const MAX_BODY: u32 = 16 * 1024 * 1024;
+pub const MAX_KEY: usize = lsm_reader::KEY_LIMIT;
+pub const MAX_BODY: u32 = lsm_reader::VALUE_LIMIT;
 pub const REQUEST: usize = 18;
 pub const HEADER: usize = 13;
 pub const QUERY: usize = REQUEST + 8;
@@ -17,7 +17,7 @@ pub enum Status {
 pub struct Request {
     pub id: u64,
     pub budget: u64,
-    // The generated fixture contains only 8-byte keys. Other valid keys miss.
+    // Numeric fast path. Other keys stay in the receive buffer until admission.
     pub key: Option<u64>,
 }
 
@@ -28,6 +28,19 @@ pub fn query(id: u64, budget: u64, key: u64) -> [u8; QUERY] {
     bytes[16..18].copy_from_slice(&8u16.to_be_bytes());
     bytes[18..].copy_from_slice(&key.to_be_bytes());
     bytes
+}
+
+pub fn binary_query(id: u64, budget: u64, key: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=MAX_KEY).contains(&key.len()),
+        "key must have 1..={MAX_KEY} bytes"
+    );
+    let mut bytes = Vec::with_capacity(REQUEST + key.len());
+    bytes.extend_from_slice(&id.to_be_bytes());
+    bytes.extend_from_slice(&budget.to_be_bytes());
+    bytes.extend_from_slice(&(key.len() as u16).to_be_bytes());
+    bytes.extend_from_slice(key);
+    Ok(bytes)
 }
 
 pub fn request(bytes: &[u8]) -> Result<Option<(Request, usize)>> {

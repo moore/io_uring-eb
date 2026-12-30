@@ -1,0 +1,327 @@
+--- a/src/server/worker.rs
++++ b/src/server/worker.rs
+@@ -1,17 +1,8 @@
+ //! One owner for the index, in-flight traversals and file ring.
+-#[cfg(feature = "ebpf")]
+-mod ebpf;
+-#[cfg(feature = "ebpf")]
+-use ebpf as runs;
+-#[cfg(not(feature = "ebpf"))]
++mod bpf;
+ mod runs;
+ 
+-use runs::Runs;
+-pub(super) const ENGINE: &str = if cfg!(feature = "ebpf") {
+-    "ebpf"
+-} else {
+-    "rust"
+-};
++use runs::{End, Runs};
+ use std::{
+     collections::{HashMap, VecDeque},
+     sync::{
+@@ -46,14 +37,7 @@
+ 
+ pub(super) enum Token {
+     Value(Arc<Peer>),
+-    #[cfg(not(feature = "ebpf"))]
+     Lookup(usize),
+-}
+-
+-enum End {
+-    Empty(Status),
+-    Disconnected,
+-    Failed,
+ }
+ 
+ #[derive(Debug, Default, Serialize)]
+@@ -62,9 +46,9 @@
+     pub file_reads: u64,
+     #[serde(flatten)]
+     pub io: crate::transfer::Counters,
+-    #[cfg(feature = "ebpf")]
+-    #[serde(flatten)]
+-    bpf: runs::Counters,
++    pub bpf_jit_bytes: u32,
++    pub bpf_enters: u64,
++    pub bpf_submits: u64,
+     pub searches: u64,
+     pub max_searches: usize,
+     pub tables_visited: u64,
+@@ -94,6 +78,7 @@
+     free: Receiver<Vec<u8>>,
+     pub stats: Stats,
+     pub io_errors: u64,
++    bpf: bpf::Batch,
+ }
+ 
+ impl Worker {
+@@ -122,6 +107,7 @@
+             free,
+             stats: Stats::default(),
+             io_errors: 0,
++            bpf: bpf::Batch::default(),
+         })
+     }
+ 
+@@ -137,27 +123,8 @@
+         deliver(&self.replies[writer], reply)
+     }
+ 
+-    fn answer(&mut self, job: Job, outcome: End) -> Result<()> {
+-        let frame = match outcome {
+-            End::Failed => {
+-                self.io_errors += 1;
+-                job.peer.close();
+-                Frame::Canceled
+-            }
+-            End::Disconnected => Frame::Canceled,
+-            End::Empty(status) => Frame::Empty(wire::header(job.id, status, 0)),
+-        };
+-        self.publish(Reply {
+-            peer: job.peer,
+-            frame,
+-        })
+-    }
+-
+     fn complete(&mut self) -> Result<()> {
+         while let Some(done) = self.reads.reap()? {
+-            #[cfg(feature = "ebpf")]
+-            let Token::Value(peer) = done.conn;
+-            #[cfg(not(feature = "ebpf"))]
+             let peer = match done.conn {
+                 Token::Value(peer) => peer,
+                 Token::Lookup(slot) => {
+@@ -171,7 +138,19 @@
+                         &mut self.reads,
+                         &mut self.stats,
+                     )? {
+-                        self.answer(job, outcome)?;
++                        let frame = match outcome {
++                            End::Failed => {
++                                self.io_errors += 1;
++                                job.peer.close();
++                                Frame::Canceled
++                            }
++                            End::Disconnected => Frame::Canceled,
++                            End::Empty(status) => Frame::Empty(wire::header(job.id, status, 0)),
++                        };
++                        self.publish(Reply {
++                            peer: job.peer,
++                            frame,
++                        })?;
+                     }
+                     continue;
+                 }
+@@ -246,7 +225,9 @@
+     fn can_dispatch(&self) -> bool {
+         match &self.index {
+             Index::Hash(_) => self.reads.can_start(self.depth.limit),
+-            Index::Lsm(runs) => self.reads.pending() + runs.reserved() < self.depth.limit,
++            Index::Lsm(runs) => {
++                self.reads.pending() + runs.ready.len() + self.bpf.jobs.len() < self.depth.limit
++            }
+         }
+     }
+ 
+@@ -299,15 +280,15 @@
+                             self.defer(job);
+                             continue;
+                         }
+-                        #[cfg(not(feature = "ebpf"))]
+-                        {
+-                            runs.start(job, &mut self.reads, &mut self.stats)?;
+-                            self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
++                        if self.bpf.limit > 0 {
++                            self.bpf.jobs.push_back(job);
++                            if self.bpf.jobs.len() == self.bpf.limit {
++                                self.flush_bpf()?;
++                            }
++                            continue;
+                         }
+-                        #[cfg(feature = "ebpf")]
+-                        if runs.stage(job) {
+-                            self.flush_search()?;
+-                        }
++                        runs.start(job, &mut self.reads, &mut self.stats)?;
++                        self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
+                         continue;
+                     }
+                 };
+@@ -333,8 +314,9 @@
+                 frame,
+             })?;
+         }
+-        #[cfg(feature = "ebpf")]
+-        self.flush_search()?;
++        if !self.bpf.jobs.is_empty() {
++            self.flush_bpf()?;
++        }
+         if self.stats.file_reads + self.stats.searches != before {
+             // A buffer shortage cannot be relieved by deeper reads.
+             let deferred = self.held.len().min(self.reads.available());
+@@ -397,6 +379,7 @@
+         ensure!(
+             self.jobs.is_empty()
+                 && self.held.is_empty()
++                && self.bpf.jobs.is_empty()
+                 && self.reads.pending() == 0
+                 && self.reads.available() == buffers,
+             "query work or buffers left at shutdown"
+--- a/src/server/worker/runs.rs
++++ b/src/server/worker/runs.rs
+@@ -1,10 +1,16 @@
+ //! One reusable pair of scratch buffers per active traversal. While a
+ //! read is outstanding its Vec lives in Reads, never in two places.
+-use super::{End, Job, Reads, Record, Stats, Status, Token};
++use super::{Job, Reads, Record, Stats, Status, Token};
+ use anyhow::{Context, Result, bail};
+ use lsm_reader::{Action, Header, KEY_READ, PAGE, Search};
+ use slab::Slab;
+ use std::{collections::VecDeque, mem, sync::atomic::Ordering::Acquire};
++
++pub(super) enum End {
++    Empty(Status),
++    Disconnected,
++    Failed,
++}
+ 
+ struct Scratch {
+     page: Vec<u8>,
+@@ -18,7 +24,7 @@
+ }
+ 
+ pub(in crate::server) struct Runs {
+-    file: Header,
++    pub(super) file: Header,
+     active: Slab<Lookup>,
+     spare: Vec<Scratch>,
+     // Already resolved hits retain their read slot while waiting for a
+@@ -127,11 +133,6 @@
+         job
+     }
+ 
+-    pub(super) fn reserved(&self) -> usize {
+-        // In-flight lookups already count toward Reads::pending().
+-        self.ready.len()
+-    }
+-
+     pub(super) fn drained(&self) -> bool {
+         self.active.is_empty() && self.ready.is_empty()
+     }
+--- a/src/transfer.rs
++++ b/src/transfer.rs
+@@ -7,7 +7,7 @@
+ };
+ 
+ use anyhow::{Context, Result, ensure};
+-use io_uring::{IoUring, opcode, types::Fixed};
++use io_uring::{IoUring, opcode, types::Fd};
+ use slab::Slab;
+ 
+ use crate::{
+@@ -49,7 +49,6 @@
+ /// The handle can keep the socket alive across a concurrent disconnect.
+ pub struct Reads<T = usize> {
+     ring: IoUring,
+-    #[cfg(feature = "ebpf")]
+     file: File,
+     depth: usize,
+     pending: Slab<Read<T>>,
+@@ -114,26 +113,19 @@
+         buffers: usize,
+         initial: usize,
+         frame_size: usize,
+-    ) -> Result<Self> {
+-        // One immutable file for the life of the ring. Slot zero holds
+-        // its own reference, also for continuations after a short read.
+-        ring.submitter()
+-            .register_files(&[file.as_raw_fd()])
+-            .context("register snapshot on file ring")?;
+-        Ok(Self {
++    ) -> Self {
++        Self {
+             ring,
+-            #[cfg(feature = "ebpf")]
+             file,
+             depth,
+             pending: Slab::with_capacity(depth),
+             pool: Pool::new(buffers, initial, frame_size),
+             counters: Counters::default(),
+-        })
+-    }
+-
+-    #[cfg(feature = "ebpf")]
+-    pub fn snapshot(&self) -> BorrowedFd<'_> {
+-        self.file.as_fd()
++        }
++    }
++
++    pub(crate) fn snapshot_fd(&self) -> i32 {
++        self.file.as_raw_fd()
+     }
+ 
+     pub fn fd(&self) -> BorrowedFd<'_> {
+@@ -182,7 +174,6 @@
+ 
+     /// Move an independently owned scratch allocation into the ring.
+     /// Its caller recovers it only through the terminal completion.
+-    #[cfg(not(feature = "ebpf"))]
+     pub fn scratch(&mut self, conn: T, offset: u64, frame: Vec<u8>) -> Result<()> {
+         ensure!(
+             self.pending.len() < self.depth && !frame.is_empty(),
+@@ -200,10 +191,14 @@
+     fn enqueue(&mut self, slot: usize) -> Result<()> {
+         let read = &mut self.pending[slot];
+         let dst = &mut read.frame[read.filled..];
+-        let entry = opcode::Read::new(Fixed(0), dst.as_mut_ptr(), dst.len() as u32)
+-            .offset(read.offset)
+-            .build()
+-            .user_data(slot as u64);
++        let entry = opcode::Read::new(
++            Fd(self.file.as_raw_fd()),
++            dst.as_mut_ptr(),
++            dst.len() as u32,
++        )
++        .offset(read.offset)
++        .build()
++        .user_data(slot as u64);
+         // SAFETY: each pending read owns a distinct allocation, which stays
+         // untouched until its CQE, even when the client has disconnected.
+         unsafe { self.ring.submission().push(&entry) }.context("submission queue full")?;
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -222,7 +222,7 @@
+             plan.buffers,
+             plan.preallocate,
+             size,
+-        )?;
++        );
+         let (jobs, work) = bounded(gets);
+         let (receipts, done) = bounded(gets);
+         let (recycle, free) = bounded(plan.buffers);
+@@ -279,13 +279,8 @@
+                 .name("kv-query".into())
+                 .spawn_scoped(scope, move || {
+                     let _stop = StopOnExit(shared);
+-                    if let Some(cpu) = query_cpu {
+-                        placement::pin(cpu).context("pin query worker")?;
+-                    }
+-                    #[cfg(feature = "ebpf")]
+-                    worker.attach().context("attach eBPF LSM reader")?;
+-                    query_ready.send(())?;
+-                    drop(query_ready);
++                    worker.open_bpf()?;
++                    started(query_ready, query_cpu).context("start query worker")?;
+                     worker.run(shared)
+                 })?;
+             let mut handles = Vec::with_capacity(self.writers.len());
+@@ -317,8 +312,6 @@
+             let result = if reports.iter().count() == count {
+                 let hello = serde_json::json!({
+                     "listen": self.front.listener.local_addr()?,
+-                    "lookup": if self.front.plan.lsm_tables == 0 { "hash" } else { worker::ENGINE },
+-                    "fixed_file": true,
+                     "tuning": self.front.plan
+                 });
+                 writeln!(io::stdout(), "{hello}")?;

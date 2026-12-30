@@ -8,18 +8,84 @@ big-endian. TCP has no message boundaries.
 
 ## Snapshot
 
-The directory contains two files. Keep both unchanged for the lifetime
-of the server. The [loader](src/fixture.rs) reads the index into memory
-and keeps the data file open for positional reads.
+Pass a hash fixture directory or a single static LSM file to `serve`.
+Keep the snapshot unchanged for the lifetime of the server. Both formats
+allow zero-byte values and values up to 16 MiB. The server checks the
+[buffer budget](DESIGN.md#bounded-resources) against the largest value.
+Both the default Rust build and the optional `ebpf` build use the
+format and wire semantics below. Engine selection happens at build time.
+Clients do not negotiate a reader. The hash directory always uses the
+resident index.
+
+### Hash fixture directory
+
+The [loader](src/fixture.rs) reads the index into memory and keeps
+the data file open for positional reads.
 
 - `records.bin` contains the value bytes.
 - `index.bin` begins with the eight bytes `UKV1IDX\n`, ending in a
   single line feed. Every following 20-byte entry contains a key
   (8 bytes), offset in `records.bin` (8 bytes) and length (4 bytes).
 
-Keys are unique. Each range must fit the data file and each length
-must be at most 16 MiB. A zero length is a valid hit. The server also
-checks the configured [buffer budget](DESIGN.md#bounded-resources).
+Keys are unique. Each range must fit the data file.
+
+### Static LSM file
+
+The [format implementation](lsm-reader/src/format.rs) uses 4,096-byte
+pages. All offsets are byte offsets from the start of the file except
+the record offsets in index entries. Ranges are half open. Writers
+zero-fill padding. Readers ignore padding and require reserved fields
+to be zero.
+
+| File offset | Bytes | Meaning |
+| ---: | ---: | --- |
+| 0 | 8 | Magic `UKVLSM1\n` including the final line feed |
+| 8 | 4 | Number of tables, 1 through 8 |
+| 12 | 4 | Largest value length in any table, zero if none |
+| 16 | 8 | First table offset, always 4,096 |
+| 24 | 8 | Exact file size including padding between tables |
+
+Tables run from newest to oldest. Each starts with a 32-byte header,
+then a fixed-width sorted index, page padding and packed records.
+The first index page includes the header.
+
+| Table offset | Bytes | Meaning |
+| ---: | ---: | --- |
+| 0 | 8 | Absolute offset of the next table, zero only for the last |
+| 8 | 4 | Row count, 0 through 1,048,575 |
+| 12 | 4 | Reserved |
+| 16 | 8 | Length in bytes of the packed record area |
+| 24 | 8 | Reserved |
+| 32 | 16 per row | Index entries in strictly increasing full-key order |
+
+Entry `i` starts at `table + 32 + 16 * i`. Its first eight bytes are
+the first eight key bytes, padded on the right with zeros for shorter
+keys. Its last eight bytes give the offset from the start of the record
+area to the record header. The record area starts at the first page
+boundary at or after `table + 32 + 16 * rows`. There are 254 entries
+on the first page and up to 256 per subsequent page.
+
+| Record offset | Bytes | Meaning |
+| ---: | ---: | --- |
+| 0 | 2 | Key length, 1 through 256 |
+| 2 | 1 | Kind, 0 for put and 1 for tombstone |
+| 3 | 1 | Reserved |
+| 4 | 4 | Value length, zero for a tombstone |
+| 8 | variable | Full key followed immediately by the value |
+
+Records occur in index order with no gaps or trailing bytes. The next
+table starts at the first page boundary at or after the end of the
+record area. The last area ends at EOF. An empty table occupies one
+index page. The [loader](src/lsm.rs) checks the entire chain, index
+ordering, prefix agreement, record spans and maximum value at startup.
+
+Compare full keys lexicographically as unsigned bytes. A shorter key
+sorts before any longer key that starts with it. Equal prefixes require
+a full-key comparison, even for an eight-byte query. Within each table
+keys are unique. The same key can occur in several tables. The newest
+exact match wins. A put returns a hit even for an empty value. A
+tombstone returns a miss and prevents a search of older tables.
+Exhausting all tables also returns a miss.
 
 ## Request
 
@@ -30,9 +96,11 @@ checks the configured [buffer budget](DESIGN.md#bounded-resources).
 | 16 | 2 | Key length, 1 through 256 |
 | 18 | variable | Key bytes |
 
-An eight-byte numeric key makes a 26-byte request. Other valid key
-lengths miss. An invalid length closes the connection. A zero budget
-causes a silent refusal. Use distinct IDs on each stream, including
+An eight-byte numeric key makes a 26-byte request. Encode it as a
+big-endian integer. Other valid lengths miss in the hash fixture.
+The LSM accepts all valid lengths and treats the bytes literally,
+including embedded zeros. An invalid length closes the connection.
+A zero budget causes a silent refusal. Use distinct IDs on each stream, including
 for repeated keys. A timed-out request can still produce a late reply.
 
 ## Reply
@@ -86,6 +154,12 @@ slot once and treats the outcome as unknown. The server may still be
 working on the GET. Only status 1 confirms a miss. An expired ID must
 remain distinguishable from new requests. A late answer cannot free a
 second slot. The benchmark backs off on expiry and never retries.
+
+On a file I/O or traversal error the server closes the affected
+connection. An incomplete lookup cannot establish a miss. An eBPF
+startup failure prevents the server from announcing readiness. If a
+ring fails and the server cannot validate the outstanding completions,
+the server stops. Clients must treat unfinished GETs as unknown.
 
 Ready hits and misses on a connection can share a write. Independent
 sockets can share a submission. Each TCP stream has at most one send in

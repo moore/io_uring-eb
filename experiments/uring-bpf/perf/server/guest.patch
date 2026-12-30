@@ -1,0 +1,136 @@
+--- a/main.rs
++++ b/main.rs
+@@ -1,4 +1,5 @@
+ //! Runs only as PID 1 in the diskless guest. Suppress serial traffic during trials.
++mod check;
+ mod pmu;
+ mod redis;
+ use anyhow::{Context, Result, ensure};
+@@ -19,6 +20,7 @@
+ struct Case {
+     name: String,
+     mode: String,
++    variant: String,
+     connections: usize,
+     records: u64,
+     bytes: usize,
+@@ -142,15 +144,11 @@
+     Ok(ids)
+ }
+ 
+-fn sample(tids: &[i32], cli: u32, epoch: Instant) -> Result<Value> {
++fn sample(tids: &[i32], servers: usize, cli: u32, epoch: Instant) -> Result<Value> {
+     let mut threads = Vec::new();
+     let elapsed = epoch.elapsed().as_nanos() as u64;
+     for (i, t) in tids.iter().enumerate() {
+-        let pid = if i < SERVER.len() {
+-            tids[0]
+-        } else {
+-            cli as i32
+-        };
++        let pid = if i < servers { tids[0] } else { cli as i32 };
+         let s = fs::read_to_string(format!("/proc/{pid}/task/{t}/stat"))?;
+         let (name, fields) = s.rsplit_once(')').context("bad stat")?;
+         let fields: Vec<_> = fields.split_whitespace().collect();
+@@ -207,7 +205,7 @@
+ }
+ 
+ fn trial(c: &Case, file: &str) -> Result<Value> {
+-    let mut cmd = kv(SERVER);
++    let mut cmd = check::server(c)?;
+     cmd.args([
+         "serve",
+         file,
+@@ -217,12 +215,8 @@
+         &c.connections.to_string(),
+         "--target-us",
+         "700",
+-        "--cpu-map",
+-        "0,2,4,6,8",
+     ]);
+-    if !matches!(c.mode.as_str(), "rust" | "hash") {
+-        cmd.env("UKV_LOOKUP", &c.mode);
+-    }
++    check::options(c, &mut cmd)?;
+     let mut srv = cmd.spawn().context("serve")?;
+     let mut server = BufReader::new(srv.stdout.take().unwrap()).lines();
+     let hello: Value = serde_json::from_str(&server.next().context("missing ready")??)?;
+@@ -240,10 +234,14 @@
+     } else {
+         None
+     };
++    let pressure = check::Pressure::start(c)?;
+     let (rows, cpu) = bench(c, tasks, hello["listen"].as_str().context("addr")?)?;
+     let final_row: Value = serde_json::from_str(&server.next().context("missing final")??)?;
+     ensure!(srv.wait()?.success(), "server failure");
+     let mut result = json!({"config":c,"hello":hello,"server":final_row,"rows":rows,"cpu":cpu});
++    if let Some(p) = pressure {
++        result["pressure"] = p.finish();
++    }
+     if let Some(counters) = &mut pmu {
+         result["pmu"] = counters.read()?;
+     }
+@@ -251,7 +249,8 @@
+ }
+ 
+ fn bench(c: &Case, mut tasks: Vec<i32>, addr: &str) -> Result<(Vec<Value>, Vec<Value>)> {
+-    ensure!(tasks.len() == SERVER.len(), "server threads {tasks:?}");
++    let servers = tasks.len();
++    ensure!((3..=5).contains(&servers), "server threads {tasks:?}");
+     let n = CLIENT.len().min(c.connections);
+     let exe = if c.mode == "redis" {
+         "/bench-redis"
+@@ -287,25 +286,29 @@
+     let launch = Instant::now();
+     let threads = loop {
+         let threads = ids(cli.id())?;
+-        if threads.len() == n + 1 {
++        if n == 1 && threads.len() == 1 {
++            // The only generator runs on the client process's main thread.
+             break threads;
+         }
++        if threads.len() == n + 1 {
++            break threads[1..].to_vec();
++        }
+         ensure!(
+             cli.try_wait()?.is_none() && launch.elapsed().as_secs() < 20,
+             "load generator startup"
+         );
+         sleep(Duration::from_millis(1));
+     };
+-    for (&t, &cpu) in threads[1..].iter().zip(CLIENT) {
++    for (&t, &cpu) in threads.iter().zip(CLIENT) {
+         pin(t, &[cpu])?;
+     }
+-    tasks.extend_from_slice(&threads[1..]);
++    tasks.extend_from_slice(&threads);
+     // Generators start together after all sockets connect. Stay inside phase 2.
+     let epoch = Instant::now();
+     let mut cpu = Vec::new();
+     for ms in [c.ms + 100, 2 * c.ms - 100] {
+         sleep(Duration::from_millis(ms).saturating_sub(epoch.elapsed()));
+-        cpu.push(sample(&tasks, cli.id(), epoch)?);
++        cpu.push(sample(&tasks, servers, cli.id(), epoch)?);
+     }
+     let out = cli.wait_with_output()?;
+     ensure!(out.status.success(), "client {}", out.status);
+@@ -347,6 +350,7 @@
+ 
+ fn run() -> Result<()> {
+     setup()?;
++    check::verify()?;
+     let plan: Vec<Case> = serde_json::from_slice(&fs::read("/ukv-plan.json")?)?;
+     let mut control = if plan.iter().any(|c| c.name.starts_with("pmu-")) {
+         Some(pmu::check()?)
+@@ -391,6 +395,11 @@
+                 .stdout(Stdio::null())
+                 .status()?;
+             ensure!(status.success(), "create {file}");
++            if c.tables == 0 {
++                check::warm(&format!("{file}/records.bin"))?;
++            } else {
++                check::warm(&file)?;
++            }
+         }
+         println!("UKV_START {i} {} {} {}", c.name, c.mode, c.seed);
+         if trace {

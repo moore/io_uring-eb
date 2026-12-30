@@ -1,0 +1,166 @@
+--- a/lsm-reader/src/lib.rs
++++ b/lsm-reader/src/lib.rs
+@@ -111,13 +111,5 @@
+                         let (stored, value) = entry.parse(record, t, self.file.max_value)?;
+                         #[cfg(target_arch = "bpf")]
+-                        let order = if key.len() <= 8 || stored.len() <= 8 {
+-                            // parse validated prefix(stored). Zero padding preserves
+-                            // order, with length breaking ties for short keys.
+-                            u64::from_be_bytes(target)
+-                                .cmp(&u64::from_be_bytes(entry.prefix))
+-                                .then(key.len().cmp(&stored.len()))
+-                        } else {
+-                            compare_keys(key, stored)
+-                        };
++                        let order = compare_keys(key, stored);
+                         #[cfg(not(target_arch = "bpf"))]
+                         let order = key.cmp(stored);
+--- a/lsm-reader/src/format.rs
++++ b/lsm-reader/src/format.rs
+@@ -39,9 +39,5 @@
+ #[inline(always)]
+ pub fn prefix(key: &[u8]) -> [u8; 8] {
+-    if let Some(p) = key.first_chunk::<8>() {
+-        *p
+-    } else {
+-        core::array::from_fn(|i| key.get(i).copied().unwrap_or_default())
+-    }
++    core::array::from_fn(|i| key.get(i).copied().unwrap_or_default())
+ }
+ 
+--- a/lsm-reader/src/checkpoint.rs
++++ b/lsm-reader/src/checkpoint.rs
+@@ -23,32 +23,28 @@
+ 
+ impl Search {
+-    /// Save only live fields. A first page supplies a new table header.
+-    /// Every page read restarts at its first slot, so only ReadKey needs
+-    /// a position within the retained page.
+-    pub fn save_cursor(&self, c: &mut Cursor) {
+-        c.base = self.base;
+-        c.ordinal = self.ordinal;
+-        c.page = self.page;
+-        if let Action::ReadPage { first: true, .. } = self.action {
+-            return;
+-        }
+-        c.page_lo = self.page_lo;
+-        c.page_hi = self.page_hi;
+-        if let Some(t) = self.table {
+-            c.next = t.next;
+-            c.rows = t.rows;
+-            c.data = t.data;
+-            c.end = t.end;
+-        }
+-        if let Action::ReadKey { .. } = self.action {
+-            c.probe = match self.probe {
++    pub fn cursor(&self) -> Cursor {
++        let mut saved = Cursor {
++            base: self.base,
++            ordinal: self.ordinal,
++            page: self.page,
++            page_lo: self.page_lo,
++            page_hi: self.page_hi,
++            probe: match self.probe {
+                 Probe::First => 0,
+                 Probe::Last => 1,
+                 Probe::Interior => 2,
+-            };
+-            c.slot = self.slot;
+-            c.lo = self.lo;
+-            c.hi = self.hi;
++            },
++            slot: self.slot,
++            lo: self.lo,
++            hi: self.hi,
++            ..Cursor::default()
++        };
++        if let Some(t) = self.table {
++            saved.next = t.next;
++            saved.rows = t.rows;
++            saved.data = t.data;
++            saved.end = t.end;
+         }
++        saved
+     }
+ 
+@@ -86,4 +82,7 @@
+             || c.page_lo > c.page_hi
+             || c.page_hi > pages(c.rows)
++            || c.slot >= PAGE_ENTRIES
++            || c.lo > PAGE_ENTRIES
++            || c.hi > PAGE_ENTRIES
+         {
+             return None;
+@@ -98,10 +97,4 @@
+         s.page_lo = c.page_lo;
+         s.page_hi = c.page_hi;
+-        if matches!(action, Action::ReadPage { .. }) {
+-            return Some(s);
+-        }
+-        if c.slot >= PAGE_ENTRIES || c.lo > PAGE_ENTRIES || c.hi > PAGE_ENTRIES {
+-            return None;
+-        }
+         s.probe = match c.probe {
+             0 => Probe::First,
+@@ -130,6 +123,5 @@
+     let action = search.resume(&[0], &page, &[]);
+     assert!(matches!(action, Action::ReadKey { .. }));
+-    let mut c = Cursor::default();
+-    search.save_cursor(&mut c);
++    let c = search.cursor();
+     assert!(Search::restore_cursor(file, &c, action).is_some());
+     for bad in [
+@@ -158,29 +150,2 @@
+     assert!(Search::restore_cursor(file, &c, Action::Miss).is_none());
+ }
+-
+-#[cfg(test)]
+-#[test]
+-fn page_resume_ignores_stale_probe_fields() {
+-    let file = Header {
+-        size: PAGE as u64 * 4,
+-        tables: 1,
+-        max_value: 0,
+-    };
+-    let search = Search::new(file);
+-    let mut page = [0; PAGE];
+-    page[..HEADER].copy_from_slice(&Table::encode(255, PAGE as u64, 0));
+-    let mut c = Cursor {
+-        probe: 3,
+-        slot: u32::MAX,
+-        lo: u32::MAX,
+-        hi: u32::MAX,
+-        ..Cursor::default()
+-    };
+-    search.save_cursor(&mut c);
+-    let mut resumed = Search::restore_cursor(file, &c, search.action()).unwrap();
+-    let action = resumed.resume(&[1], &page, &[]);
+-    assert!(matches!(action, Action::ReadPage { first: false, .. }));
+-    resumed.save_cursor(&mut c);
+-    let mut second = Search::restore_cursor(file, &c, action).unwrap();
+-    assert_eq!(second.resume(&[1], &[0; PAGE], &[]), Action::Miss);
+-}
+--- a/lsm-reader/src/tests.rs
++++ b/lsm-reader/src/tests.rs
+@@ -18,5 +18,4 @@
+     let mut key = [0; 12];
+     key[8..].copy_from_slice(&target.to_be_bytes());
+-    let mut saved = checkpoint::Cursor::default();
+     let mut visits = [0u64; 14];
+     let (mut n, mut comparisons, mut ordinal) = (0, 0, 0);
+@@ -75,5 +74,5 @@
+             }
+         }
+-        search.save_cursor(&mut saved);
++        let saved = search.cursor();
+         let mut resumed = Search::restore_cursor(file, &saved, search.action()).unwrap();
+         let expected = search.resume(&key, &page, &record[..length]);
+--- a/experiments/uring-bpf/search.rs
++++ b/experiments/uring-bpf/search.rs
+@@ -73,5 +73,5 @@
+     };
+     if matches!(next, Action::ReadPage { .. } | Action::ReadKey { .. }) {
+-        s.save_cursor(&mut r.cursor);
++        r.cursor = s.cursor();
+     }
+     Some(next)

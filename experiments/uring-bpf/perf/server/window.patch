@@ -1,0 +1,19 @@
+--- a/main.rs
++++ b/main.rs
+@@ -21,6 +21,7 @@
+     name: String,
+     mode: String,
+     variant: String,
++    live: usize,
+     connections: usize,
+     records: u64,
+     bytes: usize,
+@@ -264,6 +265,8 @@
+             addr,
+             "--connections",
+             &c.connections.to_string(),
++            "--max-live",
++            &c.live.to_string(),
+             "--generators",
+             &n.to_string(),
+             "--bytes",

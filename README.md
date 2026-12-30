@@ -13,13 +13,20 @@ of the socket write and adjusts how many GETs it admits based on how
 quickly they finish. A load generator measures what reaches each client
 before its deadline.
 
-The server reads one immutable snapshot of 64-bit keys and byte strings.
-Keeping the data fixed lets us isolate queueing, file I/O and TCP costs.
-Use a trusted network. There are no updates, replication, authentication
-or TLS.
+The server reads one immutable snapshot. A directory uses a resident
+hash index for 64-bit keys. A single **static LSM file** holds sorted
+tables of binary keys up to 256 bytes. By default the query thread
+searches those tables in Rust. The optional [`ebpf` Cargo feature](docs/lsm.md#choose-the-lsm-reader)
+runs the same search inside `io_uring`. Both builds use the same snapshot,
+TCP protocol, admission policy, payload reads and response writers.
+Use a trusted network. There are no online updates, replication,
+authentication or TLS.
 
 [Quick start](#try-it-locally) · [Request path](#follow-one-get) ·
 [Run a benchmark](#measure-backpressure) · [Results](docs/tuning-results.md) ·
+[Static LSM baseline](docs/lsm.md) · [Test the eBPF search](experiments/uring-bpf/README.md) ·
+[Benchmark Rust and eBPF search](experiments/uring-bpf/perf/search/README.md) ·
+[Compare Rust, eBPF and Redis over TCP](experiments/uring-bpf/perf/server/README.md) ·
 [Use your own data](#serve-your-own-values)
 
 ## Try it locally
@@ -53,10 +60,16 @@ The server needs a working file ring even on loopback.
 
 ## Follow one GET
 
-At startup the server loads `index.bin` into a hash map from key to
-file offset and length. Values stay in `records.bin`. The server opens
-that file for buffered reads, so a hot value can come from the Linux
-page cache. Keep both files unchanged while the server runs.
+The server accepts either a directory or a file. Keep the snapshot
+unchanged while serving it. Both formats use the Linux page cache.
+
+* **Directory** — At startup the server loads `index.bin` into a hash map
+  of offsets and lengths. Values stay in `records.bin`.
+* **LSM file** — Startup validates the table chain, ordering and record
+  boundaries. The server retains only the file header. For each GET it
+  searches newest to oldest, comparing eight-byte key prefixes in 4 KiB
+  pages. A prefix match triggers a full key check. A matching tombstone
+  stops the search and returns a miss.
 
 ```text
 TCP → receiver → admitted GETs → query worker → replies → writers → TCP
@@ -74,7 +87,10 @@ TCP → receiver → admitted GETs → query worker → replies → writers → 
    output. Each accepted GET gets its own entry in a bounded FIFO,
    even if several arrived in one read.
 3. **Look up.** One [query worker](src/server/worker.rs) checks the
-   index. A miss or an empty hit needs only a 13-byte reply header.
+   index. For an LSM, each page or candidate read determines the next
+   step. The default worker handles these completions in userspace.
+   The eBPF build drives up to 16 admitted searches in a kernel call.
+   A miss or an empty hit needs only a 13-byte reply.
    For a nonempty hit, the worker submits a positional read through
    [the file ring](src/transfer.rs) into a reusable response buffer.
    It can process other lookups while that read is in flight. A later
@@ -95,7 +111,9 @@ poll for more work before sleeping in `epoll_wait`. An `eventfd` wakes
 a sleeping consumer when another thread has work for it.
 
 Open the [two-GET walkthrough](docs/get-lifecycle.html) locally in a
-browser to step through the queues. The page embeds its data.
+browser to step through the hash example. The page embeds its data.
+[Trace the same GETs through four tables](docs/lsm.md#two-gets-through-the-file-ring)
+to see which file reads depend on earlier completions.
 
 ## What happens under load?
 
@@ -160,6 +178,48 @@ and exits after all ten connections close and their work drains. Omit
 Use the same `--addr` on both ends to change the address. If you change
 `--records` or `--bytes` at build time, pass the same values to `bench`.
 
+### Compare the same keys in sorted tables
+
+After the first server exits, use the same first terminal and run
+
+```sh
+target/release/uring-kv lsm-build "$work/menu.lsm" --tables 4
+target/release/uring-kv serve "$work/menu.lsm" --clients 10
+```
+
+Repeat the two `get` commands and the `bench` command in the second
+terminal. They verify the same values. The new file distributes key
+`k` to table `k % 4`, starting with table zero. Compare `index_pages`,
+`key_reads`, `file_reads` (payloads) and `file_enters` in the final
+server report. The [LSM experiment](docs/lsm.md) compares one, two,
+four and eight tables with the hash index.
+
+Choose the LSM engine when compiling the server. The ordinary build
+needs no BPF tools. For the experimental build, first prepare the
+[Linux headers, libbpf and toolchain](docs/lsm.md#choose-the-lsm-reader).
+
+```sh
+cargo build --locked --release
+cargo build --locked --release --features ebpf --target-dir target/ebpf
+```
+
+These commands leave two executables, `target/release/uring-kv` and
+`target/ebpf/release/uring-kv`. The same `serve` command works with either.
+The startup JSON reports `lookup` as `rust`, `ebpf` or `hash`. Loading the
+kernel program requires a compatible kernel and BPF permissions. The
+[full comparison](experiments/uring-bpf/perf/server/README.md) runs both
+binaries and Redis inside KVM without loading a program on the host.
+
+In the [six-second measurements](experiments/uring-bpf/perf/server/README.md#six-second-measurements)
+at 128 connections with one table, Rust returned 200k timely GETs/s,
+eBPF 230k and Redis 430k. Answer p99 was 647, 751 and 808 µs respectively,
+including late replies. This was a warm-cache, 4 KiB loopback test on one
+machine. [Controlling CPU contention](experiments/uring-bpf/perf/server/README.md#does-the-limiting-stage-change-with-writer-count)
+identified the query worker as the main eBPF throughput limit with three
+writers. With 4,000 connections and only one writer, sending became the
+limit. The [offline comparison](experiments/uring-bpf/perf/server/results/index.html)
+includes every connection count and all recorded rates.
+
 ### Server settings
 
 Startup probes estimate local TCP and lookup costs. By default the server chooses
@@ -175,8 +235,8 @@ the rings and adapts read concurrency, send groups and polling as it runs.
 | `--outbound` | 67,108,864 | Bytes for pooled replies. Allow at least `2 × (largest value in bytes + 13)`. |
 | `--cpu-map` | Unpinned | Ordered Linux CPU IDs for the receiver, query worker and writers. |
 
-The pool grows on demand. Budget separately for the index, queues,
-socket memory and page cache. A stalled reader can hold a buffer and
+The pool grows on demand. Budget separately for the hash index or
+LSM search buffers, queues, socket memory and page cache. A stalled reader can hold a buffer and
 a slot until the write progresses or the connection closes.
 
 ### Pin server threads
@@ -236,7 +296,7 @@ slot separately in `window_wait_pct`, which also includes backoff.
 | `local_rejected` | Submissions the generator predicted would miss the budget. These never get a wire ID. |
 | `goodput` | Verified hits and confirmed misses received on time per second. |
 | `p99_us` | Submission to complete reply for timely answers only. |
-| `answer_p99_us` | Same interval for all verified answers, including late replies. |
+| `answer_p50_us`, `answer_p99_us`, `answer_p999_us` | Median, p99 and p99.9 for all verified answers, including late replies. |
 | `wire_answer_p99_us` | First write to complete reply for those same answers. |
 | `timeouts` | Late replies plus GETs still unanswered after the final drain. |
 
@@ -256,10 +316,37 @@ generator threads, three-second phases and the caller's CPU affinity.
 
 ## Serve your own values
 
-Use unsigned 64-bit keys and byte strings up to 16 MiB. The Rust
-`get` and `bench` clients check the pattern generated by `build`. For
-arbitrary data, try the [Python client](examples/retire.py) with the
-release binary from above.
+### Binary keys and tombstones
+
+Write one JSON object per line. Keys and values are hex strings.
+An empty string stores a zero-byte value. JSON `null` deletes the key
+from view. List the newest table first.
+
+```sh
+work=$(mktemp -d target/runs.XXXXXXXX)
+printf '%s\n' '{"key":"00ff","value":"6162"}' '{"key":"01","value":"cc"}' > "$work/old"
+printf '%s\n' '{"key":"01","value":null}' '{"key":"02","value":""}' > "$work/new"
+target/release/uring-kv lsm-build "$work/db.lsm" --run "$work/new" --run "$work/old"
+target/release/uring-kv serve "$work/db.lsm" --clients 3
+```
+
+Once the server is listening, run in a second terminal
+
+```sh
+target/release/uring-kv get --key-hex 00ff
+target/release/uring-kv get --key-hex 01
+target/release/uring-kv get --key-hex 02
+```
+
+Expect a hit with `value_hex=6162`, a miss and a hit with `bytes=0`.
+Use `--key-hex` for custom values even if the key is eight bytes.
+The positional numeric `get` and `bench` verify generated payloads.
+
+### Numeric keys in a directory
+
+Use unsigned 64-bit keys and byte strings up to 16 MiB. For arbitrary
+data, try the [Python client](examples/retire.py) with the release
+binary from above.
 
 ```sh
 python3 - <<'PY'
@@ -311,6 +398,8 @@ python3 scripts/slow_streams.py --connections 4096 --busy 8 --independent
   trials](docs/tuning-trials.md) explain the decisions behind the defaults.
 * [Network experiments](docs/network.md) cover slow clients, reactor
   choices and the tradeoff between explicit and silent refusals.
+* [LSM read path decisions](docs/storage-research.md) connect the TCP
+  measurements and page-cache experiments to the next proposed test.
 
 <details>
 <summary>Updating commands from earlier experiments</summary>

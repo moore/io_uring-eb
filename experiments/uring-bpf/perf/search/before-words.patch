@@ -1,0 +1,117 @@
+--- a/lsm-reader/src/lib.rs
++++ b/lsm-reader/src/lib.rs
+@@ -72,11 +72,11 @@
+     /// Resume exactly the requested read. Retain the page while reading key
+     /// bytes. The same immutable query must be passed on every resumption.
+-    pub fn resume(&mut self, key: &[u8], page: &IndexPage, record: &[u8]) -> Action {
++    pub fn resume(&mut self, key: &[u8], page: &[u8], record: &[u8]) -> Action {
+         self.action = self.advance(key, page, record).unwrap_or(Action::Corrupt);
+         self.action
+     }
+ 
+-    fn advance(&mut self, key: &[u8], page: &IndexPage, record: &[u8]) -> Option<Action> {
+-        if !(1..=KEY_LIMIT).contains(&key.len()) || core::mem::size_of_val(page) != PAGE {
++    fn advance(&mut self, key: &[u8], page: &[u8], record: &[u8]) -> Option<Action> {
++        if !(1..=KEY_LIMIT).contains(&key.len()) || page.len() != PAGE {
+             return None;
+         }
+--- a/lsm-reader/src/format.rs
++++ b/lsm-reader/src/format.rs
+@@ -14,24 +14,4 @@
+ pub const PAGE_ENTRIES: u32 = (PAGE / ENTRY) as u32;
+ pub const FIRST_ENTRIES: u32 = ((PAGE - HEADER) / ENTRY) as u32;
+-
+-// The guest supplies an aligned page. Giving the BPF compiler the word
+-// alignment here avoids assembling each prefix and offset from eight loads.
+-// Native callers can still supply an unaligned slice of the on-disk bytes.
+-#[cfg(target_arch = "bpf")]
+-pub type IndexPage = [u64; PAGE / 8];
+-#[cfg(not(target_arch = "bpf"))]
+-pub type IndexPage = [u8];
+-
+-#[inline(always)]
+-fn word(page: &IndexPage, n: usize) -> Option<u64> {
+-    #[cfg(target_arch = "bpf")]
+-    {
+-        Some(u64::from_be(*page.get(n)?))
+-    }
+-    #[cfg(not(target_arch = "bpf"))]
+-    Some(u64::from_be_bytes(
+-        page.get(n * 8..n * 8 + 8)?.try_into().ok()?,
+-    ))
+-}
+ 
+ // BPF has no libc for a variable-length memcpy.
+@@ -111,9 +91,9 @@
+ 
+     /// The contiguous, increasing chain also rules out cycles and aliases.
+-    pub fn parse(file: Header, table: u64, ordinal: u32, bytes: &IndexPage) -> Option<Self> {
+-        let next = word(bytes, 0)?;
+-        let counts = word(bytes, 1)?;
+-        let rows = (counts >> 32) as u32;
+-        let length = word(bytes, 2)?;
++    pub fn parse(file: Header, table: u64, ordinal: u32, bytes: &[u8]) -> Option<Self> {
++        let b: &[u8; HEADER] = bytes.get(..HEADER)?.try_into().ok()?;
++        let next = u64::from_be_bytes(b[..8].try_into().ok()?);
++        let rows = u32::from_be_bytes(b[8..12].try_into().ok()?);
++        let length = u64::from_be_bytes(b[16..24].try_into().ok()?);
+         if ordinal >= file.tables
+             || rows > ROW_LIMIT
+@@ -122,6 +102,6 @@
+             || length > u64::from(rows) * (KEY_READ as u64 + u64::from(file.max_value))
+             // Both reserved fields must be zero.
+-            || counts as u32 != 0
+-            || word(bytes, 3)? != 0
++            || u32::from_be_bytes(b[12..16].try_into().ok()?) != 0
++            || u64::from_be_bytes(b[24..32].try_into().ok()?) != 0
+         {
+             return None;
+@@ -154,10 +134,13 @@
+     }
+ 
+-    pub fn entry(self, page: u32, slot: u32, bytes: &IndexPage) -> Option<Entry> {
++    pub fn entry(self, page: u32, slot: u32, bytes: &[u8]) -> Option<Entry> {
+         if slot >= self.page_rows(page)? {
+             return None;
+         }
+-        let start = (if page == 0 { HEADER / 8 } else { 0 }) + slot as usize * (ENTRY / 8);
+-        let offset = self.data.checked_add(word(bytes, start + 1)?)?;
++        let start = if page == 0 { HEADER } else { 0 } + slot as usize * ENTRY;
++        let b = bytes.get(start..start + ENTRY)?;
++        let offset = self
++            .data
++            .checked_add(u64::from_be_bytes(b[8..].try_into().ok()?))?;
+         let remaining = self.end.checked_sub(offset)?;
+         if remaining <= META as u64 {
+@@ -165,5 +148,5 @@
+         }
+         Some(Entry {
+-            prefix: word(bytes, start)?.to_be_bytes(),
++            prefix: b[..8].try_into().ok()?,
+             offset,
+             read_len: remaining.min(KEY_READ as u64) as u16,
+--- a/experiments/uring-bpf/search.rs
++++ b/experiments/uring-bpf/search.rs
+@@ -5,7 +5,5 @@
+ #![cfg(target_arch = "bpf")]
+ 
+-use lsm_reader::{
+-    Action, Cursor, Header, IndexPage, KEY_LIMIT, KEY_READ, PAGE, Search, TABLE_LIMIT,
+-};
++use lsm_reader::{Action, Cursor, Header, KEY_LIMIT, KEY_READ, PAGE, Search, TABLE_LIMIT};
+ 
+ const BEGIN: u32 = 0;
+@@ -36,5 +34,5 @@
+ 
+ #[inline(always)]
+-fn transition(r: &mut Request, page: &IndexPage, probe: &[u8; KEY_READ]) -> Option<Action> {
++fn transition(r: &mut Request, page: &[u8; PAGE], probe: &[u8; KEY_READ]) -> Option<Action> {
+     let file = Header {
+         size: r.size,
+@@ -79,5 +77,5 @@
+ 
+ #[unsafe(no_mangle)]
+-pub extern "C" fn rust_next(r: &mut Request, page: &IndexPage, probe: &[u8; KEY_READ]) -> u32 {
++pub extern "C" fn rust_next(r: &mut Request, page: &[u8; PAGE], probe: &[u8; KEY_READ]) -> u32 {
+     let (op, offset, len) = match transition(r, page, probe).unwrap_or(Action::Corrupt) {
+         Action::ReadPage { offset, first } => {

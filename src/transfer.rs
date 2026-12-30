@@ -1,5 +1,5 @@
-//! One independent io_uring READ per nonempty hit. A buffer moves from
-//! the free pool to the ring, then to a connection until the final write.
+//! One file ring for lookup scratch reads and final payloads. Only the
+//! latter borrow from the response pool until the last socket write.
 use std::{
     fs::File,
     io,
@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use io_uring::{IoUring, opcode, types::Fd};
+use io_uring::{IoUring, opcode, types::Fixed};
 use slab::Slab;
 
 use crate::{
@@ -49,10 +49,20 @@ pub struct Completion<T = usize> {
 /// The handle can keep the socket alive across a concurrent disconnect.
 pub struct Reads<T = usize> {
     ring: IoUring,
+    #[cfg(feature = "ebpf")]
     file: File,
     depth: usize,
     pending: Slab<Read<T>>,
     pool: Pool,
+    pub counters: Counters,
+}
+
+#[derive(Default, Debug, serde::Serialize)]
+pub struct Counters {
+    pub file_sqes: u64,
+    pub file_enters: u64,
+    pub file_cqes: u64,
+    pub file_bytes: u64,
 }
 
 // A credit may be unallocated, free, in the ring or owned by a writer.
@@ -104,14 +114,26 @@ impl<T> Reads<T> {
         buffers: usize,
         initial: usize,
         frame_size: usize,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        // One immutable file for the life of the ring. Slot zero holds
+        // its own reference, also for continuations after a short read.
+        ring.submitter()
+            .register_files(&[file.as_raw_fd()])
+            .context("register snapshot on file ring")?;
+        Ok(Self {
             ring,
+            #[cfg(feature = "ebpf")]
             file,
             depth,
             pending: Slab::with_capacity(depth),
             pool: Pool::new(buffers, initial, frame_size),
-        }
+            counters: Counters::default(),
+        })
+    }
+
+    #[cfg(feature = "ebpf")]
+    pub fn snapshot(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
     }
 
     pub fn fd(&self) -> BorrowedFd<'_> {
@@ -158,24 +180,40 @@ impl<T> Reads<T> {
         self.enqueue(slot)
     }
 
+    /// Move an independently owned scratch allocation into the ring.
+    /// Its caller recovers it only through the terminal completion.
+    #[cfg(not(feature = "ebpf"))]
+    pub fn scratch(&mut self, conn: T, offset: u64, frame: Vec<u8>) -> Result<()> {
+        ensure!(
+            self.pending.len() < self.depth && !frame.is_empty(),
+            "invalid scratch read"
+        );
+        let slot = self.pending.insert(Read {
+            conn,
+            frame,
+            offset,
+            filled: 0,
+        });
+        self.enqueue(slot)
+    }
+
     fn enqueue(&mut self, slot: usize) -> Result<()> {
         let read = &mut self.pending[slot];
         let dst = &mut read.frame[read.filled..];
-        let entry = opcode::Read::new(
-            Fd(self.file.as_raw_fd()),
-            dst.as_mut_ptr(),
-            dst.len() as u32,
-        )
-        .offset(read.offset)
-        .build()
-        .user_data(slot as u64);
+        let entry = opcode::Read::new(Fixed(0), dst.as_mut_ptr(), dst.len() as u32)
+            .offset(read.offset)
+            .build()
+            .user_data(slot as u64);
         // SAFETY: each pending read owns a distinct allocation, which stays
         // untouched until its CQE, even when the client has disconnected.
-        unsafe { self.ring.submission().push(&entry) }.context("submission queue full")
+        unsafe { self.ring.submission().push(&entry) }.context("submission queue full")?;
+        self.counters.file_sqes += 1;
+        Ok(())
     }
 
     pub fn flush(&mut self) -> Result<()> {
         while !self.ring.submission().is_empty() {
+            self.counters.file_enters += 1;
             match self.ring.submit() {
                 Ok(0) => anyhow::bail!("io_uring_enter made no progress"),
                 Ok(_) => (),
@@ -192,6 +230,8 @@ impl<T> Reads<T> {
             ensure!(cq.overflow() == 0, "completion queue overflow");
             cq.next()
         } {
+            self.counters.file_cqes += 1;
+            self.counters.file_bytes += cqe.result().max(0) as u64;
             let slot = cqe.user_data() as usize;
             let read = self
                 .pending

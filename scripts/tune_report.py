@@ -26,7 +26,7 @@ def load(root):
         fixed_map = spec if spec and not spec.startswith("auto:") else None
         identity = (cfg["server_sha"], cfg["options"], cfg["client_sha"], fixed_map,
                     cfg.get("pin_server", True), cfg.get("placement_test"),
-                    cfg.get("inherit_affinity", False))
+                    cfg.get("inherit_affinity", False), cfg.get("lsm_tables", 0))
         check(binaries.setdefault(cfg["variant"], identity) == identity, "changed variant")
         row = summarize(data)
         case = rows[cfg["name"]][cfg["variant"]]
@@ -44,6 +44,7 @@ def compare(control, variant):
         (a, ca), (b, cb) = control[seed], variant[seed]
         for key in ("client_sha", "name", "case", "ms", "records", "cpus", "seed", "kernel"):
             check(ca[key] == cb[key], f"unmatched {key}")
+        check(ca.get("cache") == cb.get("cache"), "unmatched file cache preparation")
         check(ca.get("common") == cb.get("common"), "unmatched common settings")
         check(ca.get("client_args") == cb.get("client_args"), "unmatched client settings")
         check(ca.get("inherit_affinity", False) == cb.get("inherit_affinity", False),
@@ -83,6 +84,7 @@ def report(rows, reference, repeat=None):
             for seed, (_, a) in control.items():
                 b = second[seed][1]
                 check(a["server_sha"] == b["server_sha"] and a["options"] == b["options"]
+                      and a.get("lsm_tables", 0) == b.get("lsm_tables", 0)
                       and a.get("pin_server", True) == b.get("pin_server", True),
                       "repeat must use identical server settings and binary")
         for label, group in variants.items():
@@ -133,7 +135,7 @@ def medians(rows):
 
 def export(path, rows):
     with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]), lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
 

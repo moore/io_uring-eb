@@ -1,0 +1,20 @@
+--- a/check.rs
++++ b/check.rs
+@@ -47,6 +47,17 @@
+ }
+ 
+ pub(super) fn options(c: &Case, cmd: &mut Command) -> Result<()> {
++    // A follow-up to the two-writer SMT control. The default load
++    // generator and release server are identical to the main sweep.
++    if c.name.starts_with("single-") || c.name.starts_with("triple-") {
++        let map = if c.name.starts_with("single-") {
++            "0,2,4"
++        } else {
++            "0,2,4,6,8"
++        };
++        cmd.args(["--cpu-map", map]);
++        return Ok(());
++    }
+     let map = match c.variant.as_str() {
+         "one" => "0,2,4",
+         "two" | "spare" | "rx" | "query" | "tx" => "0,2,4,6",

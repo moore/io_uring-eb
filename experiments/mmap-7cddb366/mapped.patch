@@ -1,0 +1,519 @@
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -201,7 +201,8 @@
+         }
+         let (data, index, largest, tables) = if cfg.dir.is_file() {
+             let (file, h) = crate::lsm::open(&cfg.dir)?;
+-            (file, Index::lsm(h), h.max_value as usize, h.tables)
++            let index = Index::lsm(h, &file)?;
++            (file, index, h.max_value as usize, h.tables)
+         } else {
+             let Snapshot { data, index } = Snapshot::open(&cfg.dir)?;
+             let largest = index.values().map(|r| r.len as usize).max().unwrap_or(0);
+--- a/src/server/worker.rs
++++ b/src/server/worker.rs
+@@ -1,4 +1,5 @@
+ //! One owner for the index, in-flight traversals and file ring.
++mod mapped;
+ mod runs;
+ 
+ use runs::{End, Runs};
+@@ -29,8 +30,12 @@
+ }
+ 
+ impl Index {
+-    pub(super) fn lsm(header: lsm_reader::Header) -> Self {
+-        Self::Lsm(Box::new(Runs::new(header)))
++    pub(super) fn lsm(header: lsm_reader::Header, fd: &std::fs::File) -> Result<Self> {
++        let mode = std::env::var("KV_INDEX_TEST").unwrap_or_else(|_| "ring".into());
++        // SAFETY: this experiment uses only immutable, privately generated
++        // fixtures. There is no writer or truncation during the server run.
++        let pages = unsafe { mapped::Mapped::open(fd, header, &mode)? };
++        Ok(Self::Lsm(Box::new(Runs::new(header, pages))))
+     }
+ }
+ 
+@@ -49,6 +54,8 @@
+     pub max_searches: usize,
+     pub tables_visited: u64,
+     pub index_pages: u64,
++    pub mapped_pages: u64,
++    pub copied_pages: u64,
+     pub key_reads: u64,
+     pub tombstones: u64,
+     pub max_reads: usize,
+@@ -117,6 +124,22 @@
+         deliver(&self.replies[writer], reply)
+     }
+ 
++    fn end_search(&mut self, job: Job, outcome: End) -> Result<()> {
++        let frame = match outcome {
++            End::Failed => {
++                self.io_errors += 1;
++                job.peer.close();
++                Frame::Canceled
++            }
++            End::Disconnected => Frame::Canceled,
++            End::Empty(status) => Frame::Empty(wire::header(job.id, status, 0)),
++        };
++        self.publish(Reply {
++            peer: job.peer,
++            frame,
++        })
++    }
++
+     fn complete(&mut self) -> Result<()> {
+         while let Some(done) = self.reads.reap()? {
+             let peer = match done.conn {
+@@ -132,19 +155,7 @@
+                         &mut self.reads,
+                         &mut self.stats,
+                     )? {
+-                        let frame = match outcome {
+-                            End::Failed => {
+-                                self.io_errors += 1;
+-                                job.peer.close();
+-                                Frame::Canceled
+-                            }
+-                            End::Disconnected => Frame::Canceled,
+-                            End::Empty(status) => Frame::Empty(wire::header(job.id, status, 0)),
+-                        };
+-                        self.publish(Reply {
+-                            peer: job.peer,
+-                            frame,
+-                        })?;
++                        self.end_search(job, outcome)?;
+                     }
+                     continue;
+                 }
+@@ -272,8 +283,12 @@
+                             self.defer(job);
+                             continue;
+                         }
+-                        runs.start(job, &mut self.reads, &mut self.stats)?;
+-                        self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
++                        self.stats.max_reads = self.stats.max_reads.max(self.reads.pending() + 1);
++                        if let Some((job, outcome)) =
++                            runs.start(job, &mut self.reads, &mut self.stats)?
++                        {
++                            self.end_search(job, outcome)?;
++                        }
+                         continue;
+                     }
+                 };
+--- a/src/server/worker/runs.rs
++++ b/src/server/worker/runs.rs
+@@ -1,7 +1,7 @@
+-//! One reusable pair of scratch buffers per active traversal. While a
+-//! read is outstanding its Vec lives in Reads, never in two places.
+-use super::{Job, Reads, Record, Stats, Status, Token};
+-use anyhow::{Context, Result, bail};
++//! A search can consume borrowed index pages inline. The ring still owns
++//! every full-key probe and value read. No mapping reference crosses a CQE.
++use super::{Job, Reads, Record, Stats, Status, Token, mapped::Mapped};
++use anyhow::{Context, Result, bail, ensure};
+ use lsm_reader::{Action, Header, KEY_READ, PAGE, Search};
+ use slab::Slab;
+ use std::{collections::VecDeque, mem, sync::atomic::Ordering::Acquire};
+@@ -21,21 +21,22 @@
+     job: Job,
+     state: Search,
+     scratch: Scratch,
++    page_at: u64,
+ }
+ 
+ pub(in crate::server) struct Runs {
+     file: Header,
++    mapping: Option<Mapped>,
+     active: Slab<Lookup>,
+     spare: Vec<Scratch>,
+-    // Already resolved hits retain their read slot while waiting for a
+-    // response buffer. They never need to restart a binary search.
+     pub(super) ready: VecDeque<(Job, Record)>,
+ }
+ 
+ impl Runs {
+-    pub(super) fn new(file: Header) -> Self {
++    pub(super) fn new(file: Header, mapping: Option<Mapped>) -> Self {
+         Self {
+             file,
++            mapping,
+             active: Slab::new(),
+             spare: Vec::new(),
+             ready: VecDeque::new(),
+@@ -47,41 +48,30 @@
+         job: Job,
+         io: &mut Reads<Token>,
+         stats: &mut Stats,
+-    ) -> Result<()> {
++    ) -> Result<Option<(Job, End)>> {
+         let scratch = self.spare.pop().unwrap_or_else(|| Scratch {
+-            page: vec![0; PAGE],
++            page: if self.mapping.as_ref().is_some_and(|m| !m.copy) {
++                Vec::new()
++            } else {
++                vec![0; PAGE]
++            },
+             key: Vec::with_capacity(KEY_READ),
+         });
+         let slot = self.active.insert(Lookup {
+             job,
+             state: Search::new(self.file),
+             scratch,
++            page_at: 0,
+         });
+         stats.searches += 1;
+         stats.max_searches = stats.max_searches.max(self.active.len());
+-        self.issue(slot, io, stats)
+-    }
+-
+-    fn issue(&mut self, slot: usize, io: &mut Reads<Token>, stats: &mut Stats) -> Result<()> {
+-        let q = &mut self.active[slot];
+-        let (offset, buffer) = match q.state.action() {
+-            Action::ReadPage { offset, first } => {
+-                stats.tables_visited += u64::from(first);
+-                stats.index_pages += 1;
+-                (offset, mem::take(&mut q.scratch.page))
+-            }
+-            Action::ReadKey { offset, len } => {
+-                stats.key_reads += 1;
+-                q.scratch.key.resize(usize::from(len), 0);
+-                (offset, mem::take(&mut q.scratch.key))
+-            }
+-            _ => bail!("terminal search scheduled for I/O"),
+-        };
+-        io.scratch(Token::Lookup(slot), offset, buffer)
++        if self.mapping.as_ref().is_some_and(|m| m.nop) {
++            io.nop(Token::Lookup(slot))?;
++            return Ok(None);
++        }
++        self.advance(slot, false, io, stats)
+     }
+ 
+-    /// Submit the dependent read, queue a resolved payload, or return a
+-    /// terminal job for the normal receipt path (including cancellation).
+     pub(super) fn resume(
+         &mut self,
+         slot: usize,
+@@ -91,23 +81,70 @@
+         stats: &mut Stats,
+     ) -> Result<Option<(Job, End)>> {
+         let q = self.active.get_mut(slot).context("unknown search slot")?;
+-        match q.state.action() {
+-            Action::ReadPage { .. } => q.scratch.page = bytes,
+-            Action::ReadKey { .. } => q.scratch.key = bytes,
+-            _ => bail!("duplicate search completion"),
++        let nop = bytes.is_empty();
++        if nop {
++            ensure!(
++                q.page_at == 0 && self.mapping.as_ref().is_some_and(|m| m.nop),
++                "unexpected empty completion"
++            );
++        } else {
++            match q.state.action() {
++                Action::ReadPage { .. } if self.mapping.is_none() => q.scratch.page = bytes,
++                Action::ReadKey { .. } => q.scratch.key = bytes,
++                _ => bail!("unexpected search completion"),
++            }
+         }
+-        let outcome = if let Err(e) = result {
++        if let Err(e) = result {
+             eprintln!("index read failed on connection {}: {e}", q.job.peer.id);
+-            End::Failed
+-        } else if q.job.peer.closed.load(Acquire) {
+-            End::Disconnected
++            return Ok(Some((self.release(slot), End::Failed)));
++        }
++        self.advance(slot, !nop, io, stats)
++    }
++
++    fn advance(
++        &mut self,
++        slot: usize,
++        resume: bool,
++        io: &mut Reads<Token>,
++        stats: &mut Stats,
++    ) -> Result<Option<(Job, End)>> {
++        let q = &mut self.active[slot];
++        if q.job.peer.closed.load(Acquire) {
++            return Ok(Some((self.release(slot), End::Disconnected)));
++        }
++        let mut action = if resume {
++            // A colliding prefix may need more probes on this very page.
++            let page = match &self.mapping {
++                Some(m) if !m.copy => m.page(q.page_at)?,
++                _ => &q.scratch.page,
++            };
++            q.state.resume(q.job.key.bytes(), page, &q.scratch.key)
+         } else {
+-            match q
+-                .state
+-                .resume(q.job.key.bytes(), &q.scratch.page, &q.scratch.key)
+-            {
+-                Action::ReadPage { .. } | Action::ReadKey { .. } => {
+-                    self.issue(slot, io, stats)?;
++            q.state.action()
++        };
++        let end = loop {
++            match action {
++                Action::ReadPage { offset, first } => {
++                    q.page_at = offset;
++                    stats.tables_visited += u64::from(first);
++                    stats.index_pages += 1;
++                    let Some(m) = &self.mapping else {
++                        io.scratch(Token::Lookup(slot), offset, mem::take(&mut q.scratch.page))?;
++                        return Ok(None);
++                    };
++                    stats.mapped_pages += 1;
++                    let mut page = m.page(offset)?;
++                    if m.copy {
++                        stats.copied_pages += 1;
++                        q.scratch.page.copy_from_slice(page);
++                        page = &q.scratch.page;
++                    }
++                    action = q.state.resume(q.job.key.bytes(), page, &q.scratch.key);
++                }
++                Action::ReadKey { offset, len } => {
++                    stats.key_reads += 1;
++                    q.scratch.key.resize(usize::from(len), 0);
++                    io.scratch(Token::Lookup(slot), offset, mem::take(&mut q.scratch.key))?;
+                     return Ok(None);
+                 }
+                 Action::Found(record) if record.len != 0 => {
+@@ -115,16 +152,16 @@
+                     self.ready.push_back((job, record));
+                     return Ok(None);
+                 }
+-                Action::Found(_) => End::Empty(Status::Hit),
++                Action::Found(_) => break End::Empty(Status::Hit),
+                 Action::Tombstone => {
+                     stats.tombstones += 1;
+-                    End::Empty(Status::Miss)
++                    break End::Empty(Status::Miss);
+                 }
+-                Action::Miss => End::Empty(Status::Miss),
+-                Action::Corrupt => End::Failed,
++                Action::Miss => break End::Empty(Status::Miss),
++                Action::Corrupt => break End::Failed,
+             }
+         };
+-        Ok(Some((self.release(slot), outcome)))
++        Ok(Some((self.release(slot), end)))
+     }
+ 
+     fn release(&mut self, slot: usize) -> Job {
+@@ -132,7 +169,6 @@
+         self.spare.push(scratch);
+         job
+     }
+-
+     pub(super) fn drained(&self) -> bool {
+         self.active.is_empty() && self.ready.is_empty()
+     }
+--- /dev/null
++++ b/src/server/worker/mapped.rs
+@@ -0,0 +1,141 @@
++//! Benchmark only. Use privately generated, immutable fixtures. No writer may
++//! modify or truncate a file while it is mapped, even via a different fd.
++use anyhow::{Context, Result, bail, ensure};
++use lsm_reader::{Header, PAGE, Table};
++use std::{
++    fs::File,
++    os::{fd::AsRawFd, unix::fs::FileExt},
++    ptr::NonNull,
++};
++
++struct Region {
++    base: NonNull<u8>,
++    first: u64,
++    len: usize,
++}
++
++// SAFETY: this private, read-only mapping has a single owner. It is made
++// before the worker starts, moved into the query thread and never mutated.
++unsafe impl Send for Region {}
++
++impl Drop for Region {
++    fn drop(&mut self) {
++        // SAFETY: exactly the original range. The only slices borrow self.
++        let rc = unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) };
++        debug_assert_eq!(rc, 0);
++    }
++}
++
++pub(super) struct Mapped {
++    regions: Vec<Region>,
++    pub(super) copy: bool,
++    pub(super) nop: bool,
++}
++
++impl Mapped {
++    /// # Safety
++    /// The input must be an immutable snapshot for the entire mapping lifetime.
++    pub(super) unsafe fn open(fd: &File, h: Header, mode: &str) -> Result<Option<Self>> {
++        if mode == "ring" {
++            return Ok(None);
++        }
++        ensure!(
++            matches!(mode, "map" | "copy" | "nop"),
++            "unknown index test mode"
++        );
++        // SAFETY: read a constant system configuration value.
++        ensure!(
++            unsafe { libc::sysconf(libc::_SC_PAGESIZE) } == PAGE as libc::c_long,
++            "this lab needs 4096-byte Linux pages"
++        );
++        let mut regions = Vec::with_capacity(h.tables as usize);
++        let mut first = PAGE as u64;
++        for i in 0..h.tables {
++            let mut page = [0; PAGE];
++            fd.read_exact_at(&mut page, first)?;
++            let t = Table::parse(h, first, i, &page).context("mapping invalid table")?;
++            let len = usize::try_from(t.data.checked_sub(first).context("index extent")?)?;
++            ensure!(
++                len > 0 && len <= isize::MAX as usize && t.data <= h.size,
++                "bad mapping length"
++            );
++            // SAFETY: validated file and aligned in-bounds index region.
++            // MAP_PRIVATE and PROT_READ do not pre-fault or pin these pages.
++            let ptr = unsafe {
++                libc::mmap(
++                    std::ptr::null_mut(),
++                    len,
++                    libc::PROT_READ,
++                    libc::MAP_PRIVATE,
++                    fd.as_raw_fd(),
++                    first.try_into()?,
++                )
++            };
++            if ptr == libc::MAP_FAILED {
++                return Err(std::io::Error::last_os_error()).context("mmap index");
++            }
++            let Some(base) = NonNull::new(ptr.cast::<u8>()) else {
++                // SAFETY: mmap succeeded, but a Rust slice cannot start at zero.
++                unsafe { libc::munmap(ptr, len) };
++                bail!("mapping at zero");
++            };
++            regions.push(Region { base, first, len });
++            first = t.next;
++        }
++        Ok(Some(Self {
++            regions,
++            copy: mode == "copy",
++            nop: mode == "nop",
++        }))
++    }
++
++    pub(super) fn page(&self, offset: u64) -> Result<&[u8]> {
++        ensure!(offset.is_multiple_of(PAGE as u64), "unaligned index read");
++        for r in &self.regions {
++            let Some(rel) = offset.checked_sub(r.first) else {
++                continue;
++            };
++            if rel <= (r.len - PAGE) as u64 {
++                // SAFETY: full page in a live immutable region. The slice
++                // cannot escape the borrow of the mapping. No I/O owns it.
++                return Ok(unsafe {
++                    std::slice::from_raw_parts(r.base.as_ptr().add(rel as usize), PAGE)
++                });
++            }
++        }
++        bail!("read outside mapped index");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn maps_only_indexes_and_checks_offsets() -> Result<()> {
++        let tmp = tempfile::tempdir()?;
++        let path = tmp.path().join("private");
++        crate::lsm::build(crate::lsm::Build {
++            file: path.clone(),
++            records: 8200,
++            tables: 8,
++            bytes: 210,
++            runs: vec![],
++        })?;
++        let (fd, h) = crate::lsm::open(&path)?;
++        // SAFETY: this test controls the only copy and does not mutate it.
++        let m = unsafe { Mapped::open(&fd, h, "map")? }.unwrap();
++        assert_eq!(m.regions.len(), 8);
++        for r in &m.regions {
++            let mut expected = [0; PAGE];
++            for off in (r.first..r.first + r.len as u64).step_by(PAGE) {
++                fd.read_exact_at(&mut expected, off)?;
++                assert_eq!(m.page(off)?, expected);
++            }
++            assert!(m.page(r.first + r.len as u64).is_err());
++        }
++        for off in [0, PAGE as u64 + 1, h.size, u64::MAX, u64::MAX - 4095] {
++            assert!(m.page(off).is_err())
++        }
++        Ok(())
++    }
++}
+--- a/src/transfer.rs
++++ b/src/transfer.rs
+@@ -62,6 +62,8 @@
+     pub file_enters: u64,
+     pub file_cqes: u64,
+     pub file_bytes: u64,
++    pub nop_sqes: u64,
++    pub nop_cqes: u64,
+ }
+ 
+ // A credit may be unallocated, free, in the ring or owned by a writer.
+@@ -184,6 +186,23 @@
+         self.enqueue(slot)
+     }
+ 
++    // Lab only. An empty frame unambiguously tags a NOP. Both actual
++    // scratch reads and value reads always carry a nonempty buffer.
++    pub fn nop(&mut self, conn: T) -> Result<()> {
++        ensure!(self.pending.len() < self.depth, "no room for NOP");
++        let slot = self.pending.insert(Read {
++            conn,
++            frame: Vec::new(),
++            filled: 0,
++            offset: 0,
++        });
++        let entry = opcode::Nop::new().build().user_data(slot as u64);
++        // SAFETY: the NOP references no memory and retains its slot until reap.
++        unsafe { self.ring.submission().push(&entry) }.context("submission queue full")?;
++        self.counters.nop_sqes += 1;
++        Ok(())
++    }
++
+     fn enqueue(&mut self, slot: usize) -> Result<()> {
+         let read = &mut self.pending[slot];
+         let dst = &mut read.frame[read.filled..];
+@@ -221,6 +240,27 @@
+             ensure!(cq.overflow() == 0, "completion queue overflow");
+             cq.next()
+         } {
++            let index = cqe.user_data() as usize;
++            if self
++                .pending
++                .get(index)
++                .context("unknown completion")?
++                .frame
++                .is_empty()
++            {
++                self.counters.nop_cqes += 1;
++                let Read { conn, frame, .. } = self.pending.remove(index);
++                let result = if cqe.result() == 0 {
++                    Ok(())
++                } else {
++                    Err(io::Error::other("NOP failed"))
++                };
++                return Ok(Some(Completion {
++                    conn,
++                    frame,
++                    result,
++                }));
++            }
+             self.counters.file_cqes += 1;
+             self.counters.file_bytes += cqe.result().max(0) as u64;
+             let slot = cqe.user_data() as usize;

@@ -1,0 +1,8 @@
+libbpf: prog 'lookup_loop': BPF program load failed: -E2BIG
+libbpf: prog 'lookup_loop': failed to load: -E2BIG
+BPF program is too large. Processed 1000001 insn
+verification time 1415589 usec
+stack depth max 0
+subprog 0 (lookup_loop) main insns_self 572 insns_total 572 stack 64
+subprog 1 (advance) global insns_self 999429 insns_total 999429 stack 280
+processed 1000001 insns (limit 1000000) max_states_per_insn 13 total_states 17984 peak_states 379 mark_read 0

@@ -1,0 +1,268 @@
+--- a/lsm-reader/src/lib.rs
++++ b/lsm-reader/src/lib.rs
+@@ -10,12 +10,21 @@
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum Action {
+-    ReadPage { offset: u64, first: bool },
+-    ReadKey { offset: u64, len: u16 },
++    ReadPage {
++        offset: u64,
++        first: bool,
++    },
++    ReadKey {
++        offset: u64,
++        len: u16,
++    },
+     Found(Record),
+     Miss,
+     Tombstone,
+     Corrupt,
++    /// Continue at the new slot of the retained page, without doing I/O.
++    #[cfg(target_arch = "bpf")]
++    Compare,
+ }
+ 
+ #[derive(Clone, Copy, Debug)]
+@@ -80,7 +89,7 @@
+         if !(1..=KEY_LIMIT).contains(&key.len()) || page.len() != PAGE {
+             return None;
+         }
+-        let from_record = match self.action {
++        let mut from_record = match self.action {
+             Action::ReadPage { first, .. } => {
+                 if first {
+                     let t = Table::parse(self.file, self.base, self.ordinal, page)?;
+@@ -96,98 +105,75 @@
+                 false
+             }
+             Action::ReadKey { len, .. } if record.len() == usize::from(len) => true,
++            #[cfg(target_arch = "bpf")]
++            Action::Compare => false,
+             _ => return None,
+         };
+         let t = self.table?;
+         let n = t.page_rows(self.page)?;
+         let target = prefix(key);
+-        // A read may have supplied a candidate for the first probe only.
+-        // Any subsequent probes here use prefixes from the retained page.
+-        macro_rules! probe {
+-            ($from_record:expr) => {
+-                'pass: {
+-                    let entry = t.entry(self.page, self.slot, page)?;
+-                    let cmp = if $from_record {
+-                        let (stored, value) = entry.parse(record, t, self.file.max_value)?;
+-                        #[cfg(target_arch = "bpf")]
+-                        let order = compare_keys(key, stored);
+-                        #[cfg(not(target_arch = "bpf"))]
+-                        let order = key.cmp(stored);
+-                        if order == Ordering::Equal {
+-                            return Some(value.map_or(Action::Tombstone, Action::Found));
+-                        }
+-                        order
++        // Two edges and at most eight interior comparisons. In BPF the
++        // ring callback runs the loop and the verifier checks a single step.
++        const STEPS: usize = if cfg!(target_arch = "bpf") { 1 } else { 10 };
++        for _ in 0..STEPS {
++            let entry = t.entry(self.page, self.slot, page)?;
++            let cmp = if from_record {
++                from_record = false;
++                let (stored, value) = entry.parse(record, t, self.file.max_value)?;
++                #[cfg(target_arch = "bpf")]
++                let order = compare_keys(key, stored);
++                #[cfg(not(target_arch = "bpf"))]
++                let order = key.cmp(stored);
++                if order == Ordering::Equal {
++                    return Some(value.map_or(Action::Tombstone, Action::Found));
++                }
++                order
++            } else {
++                let order = u64::from_be_bytes(target).cmp(&u64::from_be_bytes(entry.prefix));
++                if order == Ordering::Equal {
++                    return Some(Action::ReadKey {
++                        offset: entry.offset,
++                        len: entry.read_len,
++                    });
++                }
++                order
++            };
++            match self.probe {
++                Probe::First if cmp == Ordering::Less => {
++                    self.page_hi = self.page;
++                    return self.next_page(t);
++                }
++                Probe::First if n > 1 => {
++                    self.probe = Probe::Last;
++                    self.slot = n - 1;
++                    continue;
++                }
++                Probe::First | Probe::Last if cmp == Ordering::Greater => {
++                    self.page_lo = self.page + 1;
++                    return self.next_page(t);
++                }
++                Probe::Last => {
++                    self.probe = Probe::Interior;
++                    self.lo = 1;
++                    self.hi = n - 1;
++                }
++                Probe::Interior => {
++                    if cmp == Ordering::Less {
++                        self.hi = self.slot;
+                     } else {
+-                        let order =
+-                            u64::from_be_bytes(target).cmp(&u64::from_be_bytes(entry.prefix));
+-                        if order == Ordering::Equal {
+-                            return Some(Action::ReadKey {
+-                                offset: entry.offset,
+-                                len: entry.read_len,
+-                            });
+-                        }
+-                        order
+-                    };
+-                    match self.probe {
+-                        Probe::First if cmp == Ordering::Less => {
+-                            self.page_hi = self.page;
+-                            return self.next_page(t);
+-                        }
+-                        Probe::First if n > 1 => {
+-                            self.probe = Probe::Last;
+-                            self.slot = n - 1;
+-                            break 'pass;
+-                        }
+-                        Probe::First | Probe::Last if cmp == Ordering::Greater => {
+-                            self.page_lo = self.page + 1;
+-                            return self.next_page(t);
+-                        }
+-                        Probe::Last => {
+-                            self.probe = Probe::Interior;
+-                            self.lo = 1;
+-                            self.hi = n - 1;
+-                        }
+-                        Probe::Interior => {
+-                            if cmp == Ordering::Less {
+-                                self.hi = self.slot;
+-                            } else {
+-                                self.lo = self.slot + 1;
+-                            }
+-                        }
+-                        Probe::First => return None,
++                        self.lo = self.slot + 1;
+                     }
+-                    if self.lo >= self.hi {
+-                        return self.next_table(t);
+-                    }
+-                    self.slot = (self.lo + self.hi) / 2;
+                 }
+-            };
++                Probe::First => return None,
++            }
++            if self.lo >= self.hi {
++                return self.next_table(t);
++            }
++            self.slot = (self.lo + self.hi) / 2;
+         }
+-        // Two edges leave at most 254 entries, covered by eight bisections.
+-        // Keep the bound in sync with the on-disk format.
+-        const _: () = assert!(PAGE_ENTRIES <= 256 && FIRST_ENTRIES <= PAGE_ENTRIES);
+         #[cfg(target_arch = "bpf")]
+-        {
+-            // The verifier can analyze these straight-line probes within its
+-            // budget. Only an actual read needs to suspend the search.
+-            probe!(from_record);
+-            probe!(false);
+-            probe!(false);
+-            probe!(false);
+-            probe!(false);
+-            probe!(false);
+-            probe!(false);
+-            probe!(false);
+-            probe!(false);
+-            probe!(false);
+-        }
++        return Some(Action::Compare);
+         #[cfg(not(target_arch = "bpf"))]
+-        {
+-            let mut candidate = from_record;
+-            for _ in 0..10 {
+-                probe!(core::mem::take(&mut candidate));
+-            }
+-        }
+         None
+     }
+ 
+--- a/lsm-reader/src/checkpoint.rs
++++ b/lsm-reader/src/checkpoint.rs
+@@ -73,6 +73,8 @@
+                 if offset >= c.data
+                     && (META + 1..=KEY_READ).contains(&usize::from(len))
+                     && offset.checked_add(u64::from(len))? <= c.end => {}
++            #[cfg(target_arch = "bpf")]
++            Action::Compare => {}
+             _ => return None,
+         }
+         if c.rows > ROW_LIMIT
+--- a/experiments/uring-bpf/search.rs
++++ b/experiments/uring-bpf/search.rs
+@@ -13,6 +13,7 @@
+ const MISS: u32 = 4;
+ const DELETED: u32 = 5;
+ const CORRUPT: u32 = 6;
++const COMPARE: u32 = 8;
+ 
+ #[repr(C)]
+ pub struct Request {
+@@ -63,13 +64,17 @@
+                 },
+                 probe.get(..r.len as usize)?,
+             ),
++            COMPARE => (Action::Compare, &probe[..0]),
+             _ => return None,
+         };
+         let mut s = Search::restore_cursor(file, &r.cursor, action)?;
+         let action = s.resume(key, page, bytes);
+         (s, action)
+     };
+-    if matches!(next, Action::ReadPage { .. } | Action::ReadKey { .. }) {
++    if matches!(
++        next,
++        Action::Compare | Action::ReadPage { .. } | Action::ReadKey { .. }
++    ) {
+         r.cursor = s.cursor();
+     }
+     Some(next)
+@@ -86,6 +91,7 @@
+         Action::Found(v) => (HIT, v.offset, v.len),
+         Action::Miss => (MISS, 0, 0),
+         Action::Tombstone => (DELETED, 0, 0),
++        Action::Compare => (COMPARE, 0, 0),
+         Action::Corrupt => (CORRUPT, 0, 0),
+     };
+     r.offset = offset;
+--- a/experiments/uring-bpf/loop.bpf.c
++++ b/experiments/uring-bpf/loop.bpf.c
+@@ -95,9 +95,11 @@
+         }
+     }
+ 
+-    /* Rust handles all comparisons on the retained page. It returns
+-     * here only to request I/O or finish the lookup. */
+-    __u32 op = advance(s);
++    /* Two page edges and at most eight interior probes. COMPARE
++     * reuses the current page here, without an SQE or a new loop_step. */
++    __u32 op = COMPARE;
++    for (unsigned j = 0; j < 10 && op == COMPARE; ++j)
++        op = advance(s);
+     if (op == PAGE || op == CANDIDATE) {
+         __u64 off = q->offset;
+         __u32 len = q->len, i = s->reads;
+--- a/experiments/uring-bpf/shared.h
++++ b/experiments/uring-bpf/shared.h
+@@ -19,7 +19,7 @@
+ #define PROBE_BYTES 264u
+ 
+ enum action {
+-    BEGIN, PAGE, CANDIDATE, HIT, MISS, DELETED, CORRUPT, IO_ERROR
++    BEGIN, PAGE, CANDIDATE, HIT, MISS, DELETED, CORRUPT, IO_ERROR, COMPARE
+ };
+ 
+ /* Also declared in search.rs. Every bit pattern is valid across completions. */

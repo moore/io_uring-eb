@@ -1,0 +1,551 @@
+--- a/src/bin/kvm-init/main.rs
++++ b/src/bin/kvm-init/main.rs
+@@ -29,7 +29,7 @@
+     seed: u64,
+ }
+ 
+-const SERVER: &[usize] = &[0, 2, 4, 6, 8];
++const SERVER: &[usize] = &[0, 2, 3, 4, 6, 8];
+ const CLIENT: &[usize] = &[10, 11, 12, 13, 14, 15];
+ 
+ fn pin(tid: i32, cpus: &[usize]) -> std::io::Result<()> {
+@@ -146,7 +146,7 @@
+     let mut threads = Vec::new();
+     let elapsed = epoch.elapsed().as_nanos() as u64;
+     for (i, t) in tids.iter().enumerate() {
+-        let pid = if i < SERVER.len() {
++        let pid = if i < tids.len() - CLIENT.len() {
+             tids[0]
+         } else {
+             cli as i32
+@@ -207,7 +207,30 @@
+ }
+ 
+ fn trial(c: &Case, file: &str) -> Result<Value> {
++    ensure!(
++        c.name.starts_with("scale-") && c.connections >= CLIENT.len(),
++        "worker test only"
++    );
+     let mut cmd = kv(SERVER);
++    let topology = c.name.split('-').nth(1).context("missing topology")?;
++    match topology {
++        "dual" => {
++            cmd.env("UKV_QUERY2", "4");
++        }
++        "smt" => {
++            cmd.env("UKV_QUERY2", "3");
++        }
++        "park" => (),
++        "swap" | "solo" => (),
++        _ => anyhow::bail!("unknown topology"),
++    }
++    // Keep the same affinity mask for initial calibration. Resolve just the first two
++    // writer slots so the spare logical CPUs can be used by the second query.
++    let map = if topology == "swap" {
++        "auto:0,4,6,8,2,3"
++    } else {
++        "auto:0,2,6,8,4,3"
++    };
+     cmd.args([
+         "serve",
+         file,
+@@ -218,8 +241,13 @@
+         "--target-us",
+         "700",
+         "--cpu-map",
+-        "0,2,4,6,8",
++        map,
++        "--writers",
++        "2",
+     ]);
++    if topology == "park" {
++        cmd.args(["--query-spins", "0"]);
++    }
+     if !matches!(c.mode.as_str(), "rust" | "hash") {
+         cmd.env("UKV_LOOKUP", &c.mode);
+     }
+@@ -251,7 +279,7 @@
+ }
+ 
+ fn bench(c: &Case, mut tasks: Vec<i32>, addr: &str) -> Result<(Vec<Value>, Vec<Value>)> {
+-    ensure!(tasks.len() == SERVER.len(), "server threads {tasks:?}");
++    ensure!((4..=5).contains(&tasks.len()), "server threads {tasks:?}");
+     let n = CLIENT.len().min(c.connections);
+     let exe = if c.mode == "redis" {
+         "/bench-redis"
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -1,4 +1,4 @@
+-//! One receiver, one query worker and a calibrated set of socket writers.
++//! Guest experiment with one or two query workers and a fixed network topology.
+ //! Only admitted GETs occupy queue slots. Each stays live until a writer
+ //! reports completion or cancellation to the receiver.
+ mod idle;
+@@ -74,6 +74,7 @@
+ struct Peer {
+     id: usize,
+     writer: usize,
++    query: usize,
+     stream: TcpStream,
+     closed: AtomicBool,
+     blocked: AtomicBool,
+@@ -138,14 +139,22 @@
+ struct Shared {
+     useful: AtomicUsize,
+     receive: Bell,
+-    query: Bell,
++    query: Vec<Bell>,
+     write: Vec<Bell>,
+     stopping: AtomicBool,
+-    cancel_pending: AtomicBool,
++    cancel_pending: Vec<AtomicBool>,
+     blocked_buffers: AtomicUsize,
+     blocked_streams: AtomicUsize,
+ }
+ 
++impl Shared {
++    fn notify_queries(&self) {
++        for bell in &self.query {
++            bell.notify();
++        }
++    }
++}
++
+ // A fatal error or panic must not leave a sibling parked in epoll_wait.
+ struct StopOnExit<'a>(&'a Shared);
+ 
+@@ -153,7 +162,7 @@
+     fn drop(&mut self) {
+         if !self.0.stopping.swap(true, AcqRel) {
+             self.0.receive.notify();
+-            self.0.query.notify();
++            self.0.notify_queries();
+             for bell in &self.0.write {
+                 bell.notify();
+             }
+@@ -163,7 +172,8 @@
+ 
+ struct Server {
+     front: Front,
+-    worker: Worker,
++    workers: Vec<Worker>,
++    query_cpus: Vec<usize>,
+     writers: Vec<Writer>,
+     shared: Shared,
+ }
+@@ -215,17 +225,23 @@
+         #[cfg(any(test, feature = "tuning-lab"))]
+         let admission = admission.fixed(cfg.fixed.fixed_limit.is_some());
+         let (file_ring, sockets) = plan.rings(&cfg.fixed)?;
+-        let reads = Reads::new(
+-            data,
+-            file_ring,
+-            plan.ring_depth,
+-            plan.buffers,
+-            plan.preallocate,
+-            size,
+-        );
+-        let (jobs, work) = bounded(gets);
++        let mut query_cpus = vec![plan.cpu_map.as_ref().context("CPU map required")?.query];
++        let mut inputs = vec![(index, data, file_ring)];
++        if let Ok(next) = std::env::var("UKV_QUERY2") {
++            query_cpus.push(next.parse()?);
++            let (file, h) = crate::lsm::open(&cfg.dir)?;
++            inputs.push((
++                Index::lsm(h),
++                file,
++                io_uring::IoUring::new(plan.ring_depth as u32)?,
++            ));
++        }
++        let count = query_cpus.len();
++        ensure!(plan.buffers % count == 0, "even buffer split required");
+         let (receipts, done) = bounded(gets);
+-        let (recycle, free) = bounded(plan.buffers);
++        let mut jobs = Vec::new();
++        let mut recycle = Vec::new();
++        let mut workers = Vec::new();
+ 
+         let mut writers = Vec::with_capacity(plan.writers);
+         let mut replies = Vec::with_capacity(plan.writers);
+@@ -233,33 +249,50 @@
+             // All outstanding GETs could belong to one writer.
+             let (tx, ready) = bounded(gets);
+             replies.push(tx);
+-            writers.push(Writer::new(
+-                &plan,
++            writers.push((ring, ready));
++        }
++        for (slot, (index, file, ring)) in inputs.into_iter().enumerate() {
++            let reads = Reads::new(
++                file,
+                 ring,
+-                ready,
+-                receipts.clone(),
+-                recycle.clone(),
+-            )?);
++                plan.ring_depth,
++                plan.buffers / count,
++                plan.preallocate / count,
++                size,
++            );
++            let (dispatch, work) = bounded(gets);
++            let (returns, free) = bounded(plan.buffers / count);
++            jobs.push(dispatch);
++            recycle.push(returns);
++            let mut worker = Worker::new(index, reads, work, replies.clone(), free, &cfg, &plan)?;
++            worker.slot = slot;
++            workers.push(worker);
+         }
+-
+-        let worker = Worker::new(index, reads, work, replies, free, &cfg, &plan)?;
++        let writers = writers
++            .into_iter()
++            .map(|(ring, ready)| Writer::new(&plan, ring, ready, receipts.clone(), recycle.clone()))
++            .collect::<Result<Vec<_>>>()?;
+         let front = Front::new(cfg, plan, admission, jobs, done)?;
+         let shared = Shared {
+             useful: AtomicUsize::new(front.admission.limit()),
+             receive: Bell::new(&front.reactor)?,
+-            query: Bell::new(&worker.reactor)?,
++            query: workers
++                .iter()
++                .map(|w| Bell::new(&w.reactor))
++                .collect::<Result<_, _>>()?,
+             write: writers
+                 .iter()
+                 .map(|w| Bell::new(&w.reactor))
+                 .collect::<Result<_, _>>()?,
+             stopping: AtomicBool::new(false),
+-            cancel_pending: AtomicBool::new(false),
++            cancel_pending: (0..count).map(|_| AtomicBool::new(false)).collect(),
+             blocked_buffers: AtomicUsize::new(0),
+             blocked_streams: AtomicUsize::new(0),
+         };
+         Ok(Self {
+             front,
+-            worker,
++            workers,
++            query_cpus,
+             writers,
+             shared,
+         })
+@@ -269,21 +302,29 @@
+         let shared = &self.shared;
+         thread::scope(|scope| -> Result<()> {
+             let stop = StopOnExit(shared);
+-            let count = self.writers.len() + 1;
++            let count = self.writers.len() + self.workers.len();
+             let (ready, reports) = bounded(count);
+             let map = self.front.plan.cpu_map.as_ref();
+-            let query_cpu = map.map(|m| m.query);
+-            let query_ready = ready.clone();
+-            let worker = &mut self.worker;
+-            let query = thread::Builder::new()
+-                .name("kv-query".into())
+-                .spawn_scoped(scope, move || {
+-                    let _stop = StopOnExit(shared);
+-                    worker.open_bpf()?;
+-                    started(query_ready, query_cpu).context("start query worker")?;
+-                    worker.run(shared)
+-                })?;
+-            let mut handles = Vec::with_capacity(self.writers.len());
++            let mut handles = Vec::with_capacity(count);
++            for (slot, worker) in self.workers.iter_mut().enumerate() {
++                let query_ready = ready.clone();
++                let query_cpu = self.query_cpus[slot];
++                handles.push(
++                    thread::Builder::new()
++                        .name(if slot == 0 {
++                            "kv-query".into()
++                        } else {
++                            "kv-query2".into()
++                        })
++                        .spawn_scoped(scope, move || {
++                            let _stop = StopOnExit(shared);
++                            placement::pin(query_cpu)?;
++                            worker.open_bpf()?;
++                            started(query_ready, None).context("start query worker")?;
++                            worker.run(shared)
++                        })?,
++                );
++            }
+             for (i, writer) in self.writers.iter_mut().enumerate() {
+                 let name = if i == 0 {
+                     "kv-write".to_owned()
+@@ -312,6 +353,7 @@
+             let result = if reports.iter().count() == count {
+                 let hello = serde_json::json!({
+                     "listen": self.front.listener.local_addr()?,
++                    "query_cpus": self.query_cpus,
+                     "tuning": self.front.plan
+                 });
+                 writeln!(io::stdout(), "{hello}")?;
+@@ -321,16 +363,19 @@
+                 Err(anyhow::anyhow!("service thread failed to start"))
+             };
+             drop(stop);
+-            query.join().expect("query thread panicked")?;
+             for handle in handles {
+-                handle.join().expect("writer thread panicked")?;
++                handle.join().expect("server thread panicked")?;
+             }
+             result
+         })?;
+ 
+-        self.worker.finish(self.front.plan.buffers)?;
++        let buffers = self.front.plan.buffers / self.workers.len();
++        let mut io_errors = 0;
++        for worker in &mut self.workers {
++            worker.finish(buffers)?;
++            io_errors += worker.io_errors;
++        }
+         let mut tx = send::Stats::default();
+-        let mut io_errors = self.worker.io_errors;
+         for writer in &self.writers {
+             writer.finish()?;
+             tx.merge(&writer.stats);
+@@ -343,7 +388,7 @@
+         self.front.finish()?;
+         let stats = Stats {
+             rx: self.front.stats,
+-            query: self.worker.stats,
++            query: worker::Stats::combine(&self.workers),
+             tx,
+             io_errors,
+         };
+@@ -351,18 +396,21 @@
+             "{}",
+             serde_json::json!({
+                 "calibration": self.front.plan.calibration,
+-                "read_depth": self.worker.depth,
++                "read_depth": self.workers[0].depth,
++                "queries": self.workers.iter().map(|w| serde_json::json!({
++                    "stats": w.stats, "idle": w.idle, "depth": w.depth
++                })).collect::<Vec<_>>(),
+                 "receiver_idle": self.front.idle,
+                 "event_turn": self.front.event_turn,
+                 "accept_turn": self.front.accept_turn,
+                 "receipt_turn": self.front.receipt_turn,
+-                "query_turn": self.worker.turn_size,
++                "query_turn": self.workers[0].turn_size,
+                 "collect_turns": self.writers.iter().map(|w| &w.collect_turn).collect::<Vec<_>>(),
+                 "output_turns": self.writers.iter().map(|w| &w.output_turn).collect::<Vec<_>>(),
+                 "read_bytes": self.front.read_bytes,
+-                "query_idle": self.worker.idle,
++                "query_idle": self.workers[0].idle,
+                 "writer_idle": self.writers.iter().map(|w| &w.idle).collect::<Vec<_>>(),
+-                "kind": "final", "threads": 2 + self.writers.len(),
++                "kind": "final", "threads": 1 + self.workers.len() + self.writers.len(),
+                 "writers": self.writers.iter().map(|w| &w.stats).collect::<Vec<_>>(),
+                 "write_batch": self.front.plan.write_batch,
+                 "send_widths": self.writers.iter().map(|w| &w.sockets).collect::<Vec<_>>(),
+--- a/src/server/receive.rs
++++ b/src/server/receive.rs
+@@ -71,7 +71,7 @@
+     pub conns: Slab<Connection>,
+     per_stream: usize,
+     active_streams: usize,
+-    jobs: Sender<Job>,
++    jobs: Vec<Sender<Job>>,
+     receipts: Receiver<Receipt>,
+     pub admission: Admission,
+     pub stats: Stats,
+@@ -82,7 +82,7 @@
+         cfg: Config,
+         plan: super::tuning::Plan,
+         admission: Admission,
+-        jobs: Sender<Job>,
++        jobs: Vec<Sender<Job>>,
+         receipts: Receiver<Receipt>,
+     ) -> Result<Self> {
+         let listener = TcpListener::bind(cfg.addr)?;
+@@ -171,6 +171,8 @@
+                     stream,
+                     id,
+                     writer: id % self.plan.writers,
++                    // Stripe across queries independently of writer ownership.
++                    query: (id / self.plan.writers) % self.jobs.len(),
+                     closed: false.into(),
+                     blocked: false.into(),
+                 }),
+@@ -200,8 +202,9 @@
+             self.waiting_for_fd = false;
+         } else {
+             // A closed GET may be waiting behind a completely stalled pool.
+-            shared.cancel_pending.store(true, Release);
+-            shared.query.notify();
++            let q = c.peer.query;
++            shared.cancel_pending[q].store(true, Release);
++            shared.query[q].notify();
+         }
+         Ok(())
+     }
+@@ -308,7 +311,7 @@
+         self.stats.admitted += 1;
+         self.stats.max_outstanding = self.stats.max_outstanding.max(self.admission.outstanding());
+         deliver(
+-            &self.jobs,
++            &self.jobs[c.peer.query],
+             Job {
+                 peer: Arc::clone(&c.peer),
+                 id: req.id,
+@@ -430,7 +433,7 @@
+                 }
+             }
+             if self.stats.admitted != before {
+-                shared.query.notify();
++                shared.notify_queries();
+                 self.idle.worked();
+             }
+         }
+--- a/src/server/send.rs
++++ b/src/server/send.rs
+@@ -148,7 +148,7 @@
+     ring: Option<IoUring>,
+     ready: Receiver<Reply>,
+     receipts: Sender<Receipt>,
+-    recycle: Sender<Vec<u8>>,
++    recycle: Vec<Sender<Vec<u8>>>,
+     retired: bool,
+     recycled: bool,
+     pub stats: Stats,
+@@ -161,7 +161,7 @@
+         ring: Option<IoUring>,
+         ready: Receiver<Reply>,
+         receipts: Sender<Receipt>,
+-        recycle: Sender<Vec<u8>>,
++        recycle: Vec<Sender<Vec<u8>>>,
+     ) -> Result<Self> {
+         Ok(Self {
+             reactor: Reactor::new()?,
+@@ -255,9 +255,10 @@
+ 
+     fn release(&mut self, reply: Reply, sent: bool) -> Result<()> {
+         let conn = reply.peer.id;
++        let owner = reply.peer.query;
+         drop(reply.peer);
+         if let Frame::Value(data) = reply.frame {
+-            deliver(&self.recycle, data)?;
++            deliver(&self.recycle[owner], data)?;
+             self.recycled = true;
+         }
+         deliver(&self.receipts, Receipt { conn, sent })?;
+@@ -388,7 +389,7 @@
+             }
+         }
+         if self.recycled {
+-            shared.query.notify();
++            shared.notify_queries();
+             self.recycled = false;
+         }
+         if self.retired {
+--- a/src/server/worker.rs
++++ b/src/server/worker.rs
+@@ -64,7 +64,38 @@
+     pub max_queued: usize,
+ }
+ 
++impl Stats {
++    pub(super) fn combine(workers: &[Worker]) -> Self {
++        let mut total = Self::default();
++        for w in workers {
++            total.file_reads += w.stats.file_reads;
++            total.io.file_sqes += w.stats.io.file_sqes;
++            total.io.file_enters += w.stats.io.file_enters;
++            total.io.file_cqes += w.stats.io.file_cqes;
++            total.io.file_bytes += w.stats.io.file_bytes;
++            total.bpf_enters += w.stats.bpf_enters;
++            total.bpf_submits += w.stats.bpf_submits;
++            total.searches += w.stats.searches;
++            total.tables_visited += w.stats.tables_visited;
++            total.index_pages += w.stats.index_pages;
++            total.key_reads += w.stats.key_reads;
++            total.tombstones += w.stats.tombstones;
++            total.read_contractions += w.stats.read_contractions;
++            total.allocated_buffers += w.stats.allocated_buffers;
++            total.buffer_stalls += w.stats.buffer_stalls;
++            total.depth_stalls += w.stats.depth_stalls;
++            total.bpf_jit_bytes = total.bpf_jit_bytes.max(w.stats.bpf_jit_bytes);
++            total.max_searches = total.max_searches.max(w.stats.max_searches);
++            total.max_reads = total.max_reads.max(w.stats.max_reads);
++            total.max_buffers = total.max_buffers.max(w.stats.max_buffers);
++            total.max_queued = total.max_queued.max(w.stats.max_queued);
++        }
++        total
++    }
++}
++
+ pub(super) struct Worker {
++    pub slot: usize,
+     pub reactor: Reactor,
+     pub idle: super::idle::Idle,
+     pub reads: Reads<Token>,
+@@ -94,6 +125,7 @@
+         let reactor = Reactor::new()?;
+         reactor.add(reads.fd(), 0)?;
+         Ok(Self {
++            slot: 0,
+             reactor,
+             idle: super::idle::Idle::new(plan.query_spins, cfg.fixed.query_spins.is_some()),
+             reads,
+@@ -236,8 +268,8 @@
+         if self.reads.pending() != 0 {
+             self.complete()?;
+         }
+-        let cancel =
+-            shared.cancel_pending.load(Acquire) && shared.cancel_pending.swap(false, AcqRel);
++        let cancel = shared.cancel_pending[self.slot].load(Acquire)
++            && shared.cancel_pending[self.slot].swap(false, AcqRel);
+         if cancel {
+             self.cancel_closed()?;
+         }
+@@ -358,10 +390,10 @@
+             } else if self.idle.poll() {
+                 std::hint::spin_loop();
+             } else {
+-                shared.query.wait(&self.reactor, &mut events, || {
++                shared.query[self.slot].wait(&self.reactor, &mut events, || {
+                     !self.jobs.is_empty()
+                         || !self.free.is_empty()
+-                        || shared.cancel_pending.load(Acquire)
++                        || shared.cancel_pending[self.slot].load(Acquire)
+                         || shared.stopping.load(Acquire)
+                 })?;
+             }
+--- a/src/server/worker/bpf.rs
++++ b/src/server/worker/bpf.rs
+@@ -23,6 +23,8 @@
+     fn wide_run(items: *mut Item, n: u32) -> u32;
+     fn group_open(fd: i32, size: u64, tables: u32, max_value: u32) -> u32;
+     fn group_run(items: *mut Item, n: u32) -> u32;
++    fn other_open(fd: i32, size: u64, tables: u32, max_value: u32) -> u32;
++    fn other_run(items: *mut Item, n: u32) -> u32;
+ }
+ 
+ #[derive(Default)]
+@@ -41,7 +43,15 @@
+             anyhow::bail!("expected LSM")
+         };
+         let h = runs.file;
+-        let open = if mode == "fixture" {
++        let open = if self.slot == 1 {
++            ensure!(
++                mode == "group",
++                "second BPF worker requires grouped submissions"
++            );
++            self.bpf.limit = 16;
++            self.bpf.run = Some(other_run);
++            other_open
++        } else if mode == "fixture" {
+             self.bpf.limit = 2;
+             self.bpf.run = Some(fixture_run);
+             fixture_open
+@@ -56,7 +66,7 @@
+             wide_open
+         };
+         self.bpf.jobs.reserve(self.bpf.limit);
+-        // SAFETY: exactly one worker per process. It owns this fd through drain.
++        // SAFETY: each worker has a private bridge and owns its fd through drain.
+         self.stats.bpf_jit_bytes =
+             unsafe { open(self.reads.snapshot_fd(), h.size, h.tables, h.max_value) };
+         ensure!(self.stats.bpf_jit_bytes > 0, "BPF not JIT compiled");

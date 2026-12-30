@@ -27,7 +27,12 @@ use pacing::{FRAME, LiveLimit, MAX_BATCH, Output, Pacer, Schedule};
 
 #[derive(Args)]
 pub struct Get {
-    key: u64,
+    /// Numeric fixture key (checks the generated payload).
+    #[arg(required_unless_present = "key_hex")]
+    key: Option<u64>,
+    /// Raw binary key in hex (prints the returned value in hex).
+    #[arg(long, conflicts_with = "key")]
+    key_hex: Option<String>,
     #[arg(long, default_value = "127.0.0.1:7070")]
     addr: SocketAddr,
     #[arg(long, default_value_t = 100_000)]
@@ -35,11 +40,22 @@ pub struct Get {
 }
 
 pub fn get(args: Get) -> Result<()> {
+    let (label, request) = match args.key {
+        Some(k) => (k.to_string(), wire::query(1, args.deadline_us, k).to_vec()),
+        None => {
+            let hex = args.key_hex.context("missing key")?;
+            let key = crate::lsm::decode_hex(&hex)?;
+            (
+                format!("0x{hex}"),
+                wire::binary_query(1, args.deadline_us, &key)?,
+            )
+        }
+    };
     let mut stream = TcpStream::connect(args.addr)?;
     stream.set_nodelay(true)?;
     let start = Instant::now();
     let deadline = Duration::from_micros(args.deadline_us);
-    stream.write_all(&wire::query(1, args.deadline_us, args.key))?;
+    stream.write_all(&request)?;
     let mut frame = Vec::new();
     let mut scratch = [0; 8192];
     while start.elapsed() < deadline {
@@ -67,22 +83,32 @@ pub fn get(args: Get) -> Result<()> {
         }
         if let Some(reply) = wire::reply(&frame)? {
             ensure!(reply.id == 1, "unexpected response ID");
-            if reply.status == Status::Hit {
+            if reply.status == Status::Hit
+                && let Some(key) = args.key
+            {
                 let mut expected = vec![0; reply.body.len()];
-                pattern(args.key, &mut expected);
+                pattern(key, &mut expected);
                 ensure!(reply.body == expected, "incorrect record");
             }
-            println!(
+            let mut line = format!(
                 "{:?} key={} bytes={} elapsed_us={}",
                 reply.status,
-                args.key,
+                label,
                 reply.body.len(),
                 elapsed.as_micros()
             );
+            if args.key.is_none() && reply.status == Status::Hit {
+                use std::fmt::Write as _;
+                line.push_str(" value_hex=");
+                for byte in reply.body {
+                    write!(line, "{byte:02x}")?;
+                }
+            }
+            println!("{line}");
             return Ok(());
         }
     }
-    println!("Timeout key={} (unknown outcome)", args.key);
+    println!("Timeout key={label} (unknown outcome)");
     Ok(())
 }
 
@@ -316,12 +342,14 @@ impl Counts {
             "p999_us": quantile(&self.latency,999),
         });
         // The deadline censors timely percentiles. Include every verified
-        // answer, even a late one, in a second p99.
+        // answer, even a late one, in the answer percentiles.
         if !self.late_answers.is_empty() {
             self.latency.extend(self.late_answers);
             self.latency.sort_unstable();
         }
+        row["answer_p50_us"] = json!(quantile(&self.latency, 500));
         row["answer_p99_us"] = json!(quantile(&self.latency, 990));
+        row["answer_p999_us"] = json!(quantile(&self.latency, 999));
         if let Some(ns) = wait_ns {
             let capacity = cfg.connections as u64 * duration_ms * MS;
             row["window_wait_ns"] = json!(ns);

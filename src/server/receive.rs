@@ -270,7 +270,13 @@ impl Front {
         free <= 1 && used * self.active_streams > limit
     }
 
-    pub(super) fn admit(&mut self, conn: usize, req: Request, shared: &Shared) -> Result<()> {
+    pub(super) fn admit(
+        &mut self,
+        conn: usize,
+        req: Request,
+        key_range: std::ops::Range<usize>,
+        shared: &Shared,
+    ) -> Result<()> {
         self.stats.received += 1;
         // A refusal consumes the input frame but creates no job, receipt
         // or socket write. Continue parsing later frames on this connection.
@@ -306,7 +312,15 @@ impl Front {
             Job {
                 peer: Arc::clone(&c.peer),
                 id: req.id,
-                key: req.key,
+                // Copy arbitrary key bytes only after admission, before
+                // draining the stream. Numeric GETs remain allocation free.
+                key: match req.key {
+                    Some(k) => super::Key::Eight(k.to_be_bytes()),
+                    None if self.plan.lsm_tables > 0 => {
+                        super::Key::Binary(c.input[key_range].into())
+                    }
+                    None => super::Key::Binary(Box::default()),
+                },
             },
         )
     }
@@ -344,7 +358,7 @@ impl Front {
         loop {
             match wire::request(&self.conns[conn].input[pos..]) {
                 Ok(Some((req, n))) => {
-                    self.admit(conn, req, shared)?;
+                    self.admit(conn, req, pos + wire::REQUEST..pos + n, shared)?;
                     pos += n;
                 }
                 Ok(None) => break,

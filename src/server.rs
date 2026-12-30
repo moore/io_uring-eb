@@ -39,13 +39,15 @@ use crate::{
 use receive::Front;
 use send::Writer;
 use wake::Bell;
-use worker::Worker;
+use worker::{Index, Worker};
 
 const BATCH: usize = 64;
 const READ_CAPACITY: usize = 4096;
 
 #[derive(Args, Debug)]
 pub struct Config {
+    /// Hash fixture directory or immutable LSM file.
+    #[arg(value_name = "SNAPSHOT")]
     pub dir: PathBuf,
     #[arg(long, default_value = "127.0.0.1:7070")]
     addr: SocketAddr,
@@ -89,7 +91,21 @@ impl Peer {
 struct Job {
     peer: Arc<Peer>,
     id: u64,
-    key: Option<u64>,
+    key: Key,
+}
+
+enum Key {
+    Eight([u8; 8]),
+    Binary(Box<[u8]>),
+}
+
+impl Key {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Eight(k) => k,
+            Self::Binary(k) => k,
+        }
+    }
 }
 
 struct Reply {
@@ -183,10 +199,17 @@ impl Server {
         if let Some(map) = &cfg.cpu_map {
             map.prepare()?;
         }
-        let Snapshot { data, index } = Snapshot::open(&cfg.dir)?;
-        let largest = index.values().map(|r| r.len as usize).max().unwrap_or(0);
+        let (data, index, largest, tables) = if cfg.dir.is_file() {
+            let (file, h) = crate::lsm::open(&cfg.dir)?;
+            (file, Index::lsm(h), h.max_value as usize, h.tables)
+        } else {
+            let Snapshot { data, index } = Snapshot::open(&cfg.dir)?;
+            let largest = index.values().map(|r| r.len as usize).max().unwrap_or(0);
+            (data, Index::Hash(index), largest, 0)
+        };
         let size = HEADER + largest;
-        let mut plan = tuning::Plan::resolve(&cfg, size, tuning::Calibration::measure(size))?;
+        let mut plan =
+            tuning::Plan::for_snapshot(&cfg, size, tuning::Calibration::measure(size), tables)?;
         let gets = plan.channel_capacity;
         let admission = Admission::new(&cfg.admission, plan.initial_limit, gets)?;
         #[cfg(any(test, feature = "tuning-lab"))]
@@ -199,7 +222,7 @@ impl Server {
             plan.buffers,
             plan.preallocate,
             size,
-        );
+        )?;
         let (jobs, work) = bounded(gets);
         let (receipts, done) = bounded(gets);
         let (recycle, free) = bounded(plan.buffers);
@@ -256,7 +279,13 @@ impl Server {
                 .name("kv-query".into())
                 .spawn_scoped(scope, move || {
                     let _stop = StopOnExit(shared);
-                    started(query_ready, query_cpu).context("start query worker")?;
+                    if let Some(cpu) = query_cpu {
+                        placement::pin(cpu).context("pin query worker")?;
+                    }
+                    #[cfg(feature = "ebpf")]
+                    worker.attach().context("attach eBPF LSM reader")?;
+                    query_ready.send(())?;
+                    drop(query_ready);
                     worker.run(shared)
                 })?;
             let mut handles = Vec::with_capacity(self.writers.len());
@@ -288,6 +317,8 @@ impl Server {
             let result = if reports.iter().count() == count {
                 let hello = serde_json::json!({
                     "listen": self.front.listener.local_addr()?,
+                    "lookup": if self.front.plan.lsm_tables == 0 { "hash" } else { worker::ENGINE },
+                    "fixed_file": true,
                     "tuning": self.front.plan
                 });
                 writeln!(io::stdout(), "{hello}")?;

@@ -1,0 +1,150 @@
+--- a/lsm-reader/src/lib.rs
++++ b/lsm-reader/src/lib.rs
+@@ -89,7 +89,7 @@
+         if !(1..=KEY_LIMIT).contains(&key.len()) || page.len() != PAGE {
+             return None;
+         }
+-        let mut from_record = match self.action {
++        let from_record = match self.action {
+             Action::ReadPage { first, .. } => {
+                 if first {
+                     let t = Table::parse(self.file, self.base, self.ordinal, page)?;
+@@ -112,68 +112,80 @@
+         let t = self.table?;
+         let n = t.page_rows(self.page)?;
+         let target = prefix(key);
+-        // Two edges and at most eight interior comparisons. In BPF the
+-        // ring callback runs the loop and the verifier checks a single step.
+-        const STEPS: usize = if cfg!(target_arch = "bpf") { 1 } else { 10 };
+-        for _ in 0..STEPS {
+-            let entry = t.entry(self.page, self.slot, page)?;
+-            let cmp = if from_record {
+-                from_record = false;
+-                let (stored, value) = entry.parse(record, t, self.file.max_value)?;
+-                #[cfg(target_arch = "bpf")]
+-                let order = compare_keys(key, stored);
+-                #[cfg(not(target_arch = "bpf"))]
+-                let order = key.cmp(stored);
+-                if order == Ordering::Equal {
+-                    return Some(value.map_or(Action::Tombstone, Action::Found));
+-                }
+-                order
+-            } else {
+-                let order = u64::from_be_bytes(target).cmp(&u64::from_be_bytes(entry.prefix));
+-                if order == Ordering::Equal {
+-                    return Some(Action::ReadKey {
+-                        offset: entry.offset,
+-                        len: entry.read_len,
+-                    });
+-                }
+-                order
+-            };
+-            match self.probe {
+-                Probe::First if cmp == Ordering::Less => {
+-                    self.page_hi = self.page;
+-                    return self.next_page(t);
+-                }
+-                Probe::First if n > 1 => {
+-                    self.probe = Probe::Last;
+-                    self.slot = n - 1;
+-                    continue;
+-                }
+-                Probe::First | Probe::Last if cmp == Ordering::Greater => {
+-                    self.page_lo = self.page + 1;
+-                    return self.next_page(t);
+-                }
+-                Probe::Last => {
+-                    self.probe = Probe::Interior;
+-                    self.lo = 1;
+-                    self.hi = n - 1;
+-                }
+-                Probe::Interior => {
+-                    if cmp == Ordering::Less {
+-                        self.hi = self.slot;
++        // A read may have supplied a candidate for the first probe only.
++        // Any subsequent probes here use prefixes from the retained page.
++        macro_rules! probe {
++            ($from_record:expr) => {
++                'pass: {
++                    let entry = t.entry(self.page, self.slot, page)?;
++                    let cmp = if $from_record {
++                        let (stored, value) = entry.parse(record, t, self.file.max_value)?;
++                        #[cfg(target_arch = "bpf")]
++                        let order = compare_keys(key, stored);
++                        #[cfg(not(target_arch = "bpf"))]
++                        let order = key.cmp(stored);
++                        if order == Ordering::Equal {
++                            return Some(value.map_or(Action::Tombstone, Action::Found));
++                        }
++                        order
+                     } else {
+-                        self.lo = self.slot + 1;
++                        let order =
++                            u64::from_be_bytes(target).cmp(&u64::from_be_bytes(entry.prefix));
++                        if order == Ordering::Equal {
++                            return Some(Action::ReadKey {
++                                offset: entry.offset,
++                                len: entry.read_len,
++                            });
++                        }
++                        order
++                    };
++                    match self.probe {
++                        Probe::First if cmp == Ordering::Less => {
++                            self.page_hi = self.page;
++                            return self.next_page(t);
++                        }
++                        Probe::First if n > 1 => {
++                            self.probe = Probe::Last;
++                            self.slot = n - 1;
++                            break 'pass;
++                        }
++                        Probe::First | Probe::Last if cmp == Ordering::Greater => {
++                            self.page_lo = self.page + 1;
++                            return self.next_page(t);
++                        }
++                        Probe::Last => {
++                            self.probe = Probe::Interior;
++                            self.lo = 1;
++                            self.hi = n - 1;
++                        }
++                        Probe::Interior => {
++                            if cmp == Ordering::Less {
++                                self.hi = self.slot;
++                            } else {
++                                self.lo = self.slot + 1;
++                            }
++                        }
++                        Probe::First => return None,
++                    }
++                    if self.lo >= self.hi {
++                        return self.next_table(t);
+                     }
++                    self.slot = (self.lo + self.hi) / 2;
+                 }
+-                Probe::First => return None,
+-            }
+-            if self.lo >= self.hi {
+-                return self.next_table(t);
+-            }
+-            self.slot = (self.lo + self.hi) / 2;
++            };
+         }
+-        #[cfg(target_arch = "bpf")]
+-        return Some(Action::Compare);
+-        #[cfg(not(target_arch = "bpf"))]
++        // At most two boundary checks and eight interior comparisons.
++        // Return a read or final result directly, never save just to compare.
++        probe!(from_record);
++        probe!(false);
++        probe!(false);
++        probe!(false);
++        probe!(false);
++        probe!(false);
++        probe!(false);
++        probe!(false);
++        probe!(false);
++        probe!(false);
+         None
+     }
+ 

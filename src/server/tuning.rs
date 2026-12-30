@@ -228,6 +228,8 @@ fn median_cost(end: Instant, mut operation: impl FnMut() -> io::Result<()>) -> i
 // decisions. Keep the generated settings separate from the CLI.
 #[derive(Debug, Serialize)]
 pub(super) struct Plan {
+    /// Zero identifies the original hash fixture.
+    pub lsm_tables: u32,
     pub calibration: Calibration,
     pub fallbacks: Vec<&'static str>,
     pub frame_bytes: usize,
@@ -259,10 +261,20 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    #[cfg(test)]
     pub fn resolve(
         cfg: &super::Config,
         frame_bytes: usize,
         calibration: Calibration,
+    ) -> anyhow::Result<Self> {
+        Self::for_snapshot(cfg, frame_bytes, calibration, 0)
+    }
+
+    pub fn for_snapshot(
+        cfg: &super::Config,
+        frame_bytes: usize,
+        calibration: Calibration,
+        lsm_tables: u32,
     ) -> anyhow::Result<Self> {
         use super::{BATCH, MAX_CONNECTIONS};
         use anyhow::ensure;
@@ -323,9 +335,9 @@ impl Plan {
         );
         // Separate the ring allocation (fixed for its lifetime) from the
         // active read limit. Reserve only what the buffers and channels
-        // can support. An empty-only snapshot needs no parallel reads.
+        // can support. Empty LSM values still require index reads.
         let ring_depth = cfg.fixed.depth.unwrap_or_else(|| {
-            if frame_bytes == crate::wire::HEADER {
+            if frame_bytes == crate::wire::HEADER && lsm_tables == 0 {
                 1
             } else {
                 buffers.min(channel_capacity)
@@ -459,6 +471,7 @@ impl Plan {
                 },
             )?,
             gather,
+            lsm_tables,
             fallbacks,
             writer_hint: calibration.writer_hint(),
             cpu_map,

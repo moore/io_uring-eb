@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>uring-kv · Rust, eBPF and Redis over TCP</title>
+<style>
+:root{font:16px/1.46 system-ui,sans-serif;color:#132d39;background:#f4f6f6;--ink:#112e3d;--muted:#506571;--line:#d6dfe1;--teal:#007966;--rust:#b45421;--redis:#5a51ae;--hash:#466985}
+*{box-sizing:border-box}body,h1,h2,h3,p{margin:0}body{font-variant-numeric:tabular-nums}
+main,header>div,footer{width:min(1180px,95%);margin:auto}
+header{background:var(--ink);color:white;padding:27px 0 22px}header .meta{font:650 13px ui-monospace,monospace;letter-spacing:1px;color:#99e3d2}
+h1{text-wrap:balance;font-size:clamp(26px,3vw,38px);letter-spacing:-.035em;margin:7px 0}header p{color:#d6e8ee;max-width:90ch}
+nav,.row,.legend,.controls{display:flex;flex-wrap:wrap;align-items:center;gap:12px}nav{margin:20px 0 16px;gap:6px}
+nav button,select{font:inherit;font-weight:600;color:var(--ink);border:1px solid var(--line);border-radius:7px;background:#fff;cursor:pointer;padding:9px 14px}
+button[aria-pressed=true]{color:white;background:var(--ink);border-color:var(--ink)}button:hover,select:hover{border-color:var(--teal)}:focus-visible{outline:3px solid #008f80;outline-offset:3px}
+.controls{justify-content:space-between;gap:14px;margin-bottom:16px}label{display:inline-flex;flex-wrap:wrap;align-items:center;font-weight:600;gap:7px;font-size:14px}
+select{padding:7px 10px;font-weight:500}h2{font-size:21px;letter-spacing:-.02em}h3{font-size:17px}
+p{max-width:105ch}.weak,small,footer{color:var(--muted)}.weak,small{font-size:14px}
+.card{padding:18px 20px;background:white;border:1px solid var(--line);border-radius:10px;min-width:0}
+.card>h2+p,.card>h3+p{margin-top:4px}#result>.card+.card,#result>.grid+.card,#result>.card+.grid,details{margin-top:14px}
+.grid,.kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.kpis{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:14px;gap:10px}
+.kpi{border-top:3px solid var(--teal);border-radius:7px;background:#fff;padding:14px 16px;box-shadow:0 1px 3px #17334010}
+.kpi span{display:block;font-weight:600;font-size:14px}.kpi strong{display:block;font-size:clamp(22px,2.2vw,30px);letter-spacing:-.025em;margin:2px auto}.kpi small{display:block;line-height:1.3;font-size:13px}
+.legend{font-size:14px;font-weight:600;margin:8px 0;gap:8px 18px}.dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
+svg{display:block;width:100%;height:auto;overflow:visible}svg text{fill:var(--muted);font:13px system-ui,sans-serif}svg .select{fill:var(--ink);font-weight:750}
+svg [role=button]{cursor:pointer}svg [role=button]:hover{fill:#00846b10}
+.scroll{max-width:100%;overflow-x:auto;margin-top:12px;padding-bottom:3px}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px}
+th,td{border-bottom:1px solid #e1e8eb;padding:10px 9px;text-align:right}th:first-child,td:first-child{text-align:left;padding-left:3px}thead th{font-size:12px;color:var(--muted);font-weight:650;background:#f5f8f8}td{color:#284452}tbody tr:last-child>*{border-bottom:0}tr.focus>*{background:#e5f6f0;font-weight:650}
+summary{font-size:14px;font-weight:600;cursor:pointer;color:#11645e}
+.panel{border-left:4px solid var(--teal);margin:14px 0 0;padding:8px 14px;background:#f0f7f6;border-radius:2px;font-size:14px}
+.roles{display:grid;grid-template-columns:100px minmax(60px,1fr) 54px;gap:15px 10px;font-size:14px;margin:19px 0;align-items:center}
+.track{height:16px;border-radius:3px;background:#e9eef0}.track i{background:var(--hash);display:block;height:100%;border-radius:3px}
+.roles b{text-align:right}footer{border-top:1px solid var(--line);margin-top:28px;padding:18px 0 28px;font-size:13px}footer p+p{margin-top:8px}a{color:#075e58}
+[hidden]{display:none!important}
+@media(max-width:820px){.grid{grid-template-columns:1fr}.kpis{grid-template-columns:1fr 1fr}.controls{justify-content:start}nav button{font-size:14px;padding:7px 10px}header{padding:18px 0}.card{padding:14px}.controls label{gap:4px;font-size:13px}svg text{font-size:15px}}
+@media(max-width:500px){main,header>div,footer{width:94%}.kpi{padding:10px}.kpi span{font-size:13px}h2{font-size:18px}.legend{gap:6px 12px}svg text{font-size:17px}label select{max-width:100%}.controls{gap:8px}p{font-size:14px}.card{padding:12px}nav{margin:12px 0}thead th{font-size:11px}tr>:first-child{position:sticky;left:0;background:#fff;box-shadow:1px 0 0 var(--line)}}
+@media print{header{background:white;color:var(--ink)}header p,header .meta{color:var(--muted)}.card{break-inside:avoid}button[aria-pressed=false]{display:none}.scroll{overflow:visible}table{font-size:11px}}
+</style>
+</head>
+<body>
+<header><div>
+<div class="meta">URING-KV &nbsp;/&nbsp; KVM &nbsp;·&nbsp; TCP LOOPBACK</div>
+<h1>Rust, eBPF and Redis over TCP</h1>
+<p>%%TRIALS%% trials · %%REPLIES%% verified answers including warmup · 4,096 keys · Warm page cache</p>
+</div></header>
+<main>
+<nav aria-label="View">
+<button value="compare" aria-pressed="true">Compare servers</button>
+<button value="stages" aria-pressed="false">Find the bottleneck</button>
+<button value="history" aria-pressed="false">Before and after</button>
+<button value="windows" aria-pressed="false">Client windows</button>
+</nav>
+<div class="controls">
+<div class="row">
+<label>LSM depth <select id="tables"><option value="1">1 table</option><option value="8">8 tables</option></select></label>
+<label id="loadLabel">Rate ceiling <select id="rate"><option value="50000">50k/s</option><option value="150000">150k/s</option><option value="700000" selected>700k/s · 1.2 s phases</option><option value="long">700k/s · 6 s phases</option><option value="miss">700k/s · all misses</option></select></label>
+<label>Connections <select id="connections"></select></label>
+</div>
+<span class="weak" id="condition"></span>
+</div>
+<div id="result" aria-live="polite"></div>
+<noscript>Open this file with JavaScript enabled, or use the adjacent summary.csv and paired.csv files.</noscript>
+</main>
+<footer>
+<p><b>Measurement.</b> The standard run warms for 1.2 s and records the next 1.2 s. The longer comparison uses 6 s for each phase. Each cell shows the median of trial results. Changes compare matched seeds. Timely GETs include verified hits and misses within 2 ms. Answer p99 includes client pacing and late replies. Wire p99 starts at the first write. Neither percentile includes unanswered sends.</p>
+<p><b>Scope.</b> One Ryzen 9 5900HX host, 16 pinned guest CPUs, Linux 7.3.0-27-generic, ext4 in RAM. Redis 8.0.5 uses a main thread and four I/O threads without persistence. The resident hash control shares the same TCP server and payload I/O with both LSM builds. The plots show this guest’s behavior with cached reads. All chart data is embedded.</p>
+</footer>
+<script id="measurements" type="application/json">%%DATA%%</script>
+<script>
+"use strict";
+const $=s=>document.querySelector(s), [cells,pairs]=JSON.parse($("#measurements").textContent);
+const int=n=>Math.round(n).toLocaleString("en-US"), us=n=>int(n)+" µs";
+const pct=(n,d=1)=>n==null?"—":n.toFixed(d)+"%", delta=n=>Math.abs(n)<.05?"0.0%":(n>0?"+":"−")+pct(Math.abs(n));
+const label={ebpf:"eBPF",rust:"Rust",redis:"Redis",hash:"Hash","old-ebpf":"Previous eBPF","old-rust":"Previous Rust"};
+const colors={ebpf:"#007966",rust:"#b45421",redis:"#5a51ae",hash:"#466985"}, modes=["ebpf","rust","redis","hash"];
+const dot=m=>'<i class="dot" style="background:'+colors[m]+'"></i>'+label[m];
+let view="compare", t=1, c=128, load=700000, allMiss=false, longer=false;
+const pick=(s,m="ebpf",v="auto",n=c,r=700000)=>cells.find(a=>a.suite===s&&a.tables===(["redis","hash"].includes(m)?0:t)&&a.connections===n&&a.mode===m&&a.variant===v&&a.requested_s===r);
+const pair=(s,v="auto",base="ebpf",m="ebpf",r=700000)=>pairs.find(a=>a.suite===s&&a.tables===t&&a.connections===c&&a.mode===m&&a.variant===v&&a.ref_mode===base&&a.requested_s===r);
+function table(head,body) {
+ return '<div class="scroll"><table><thead><tr>'+head.map(x=>'<th scope="col">'+x+'</th>').join("")+'</tr></thead><tbody>'+body.map((row,i)=>'<tr'+(!i?' class="focus"':'')+'><th scope="row">'+row[0]+'</th>'+row.slice(1).map(x=>'<td>'+x+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>';
+}
+function kpis(items) {
+ return '<div class="kpis">'+items.map(([name,value,caption])=>'<div class="kpi"><span>'+name+'</span><strong>'+value+'</strong><small>'+caption+'</small></div>').join("")+'</div>';
+}
+function trials(rows) {
+ return '<details><summary>Inspect the matched runs</summary><p class="weak">Each cell shows timely GETs/s and answer p99 in µs. Seeds fix each client’s key sequence. Backpressure changes how many keys each client sends.</p>'+table(["Seed",...rows.map(x=>label[x.mode])],rows[0].trials.map(([seed],j)=>[seed,...rows.map(r=>int(r.trials[j][1])+" / "+int(r.trials[j][2]))]))+'</details>';
+}
+
+function chart(series,metrics,numbers,ceiling) {
+ const rate=metrics==="timely_s";
+ const longest=Math.max(...series.flatMap(row=>row.map(a=>a[metrics])));
+ const step=rate?Math.max(5000,Math.ceil(longest/40000)*10000):Math.max(10,Math.ceil(longest/100)*25);
+ const top=4*step, x=i=>56+434*i/Math.max(1,numbers.length-1), y=n=>196-173*n/top;
+ let body='<svg viewBox="0 0 534 244" role="group" aria-label="'+(rate?'Timely answers per second':'Answer p99 in microseconds')+'">';
+ for(let j=0;j<=4;j++) {
+    const v=j*step;
+    body+='<path d="M50 '+y(v)+'H506" stroke="#e1e8e8"/><text x="44" y="'+(y(v)+5)+'" text-anchor="end">'+(rate&&v?v/1000+'k':int(v))+'</text>';
+ }
+ if(!rate && top>=2000)body+='<path d="M50 '+y(2000)+'H506" stroke="#ba5357" stroke-dasharray="6 5"/>';
+ if(rate && top>=ceiling)body+='<path d="M50 '+y(ceiling)+'H506" stroke="#7c8c90" stroke-dasharray="4 5"/>';
+ body+='<path d="M'+x(numbers.indexOf(c))+' 15V201" stroke="#c0cdd2" stroke-dasharray="3 4"/>';
+ for(const line of [...series].reverse()){
+    const m=line[0].mode,color=colors[m],highlight=m==="ebpf";
+    body+='<polyline fill="none" stroke="'+color+'" stroke-width="'+(highlight?3.6:2.3)+'" stroke-linejoin="round" points="'+line.map((a,i)=>x(i)+','+y(a[metrics])).join(" ")+'"/>';
+    line.forEach((a,i)=>body+='<circle cx="'+x(i)+'" cy="'+y(a[metrics])+'" r="'+(numbers[i]===c?5.6:4)+'" fill="'+color+'" stroke="white" stroke-width="1.5"/>');
+ }
+ numbers.forEach((n,i)=>{
+    const tip=[int(n)+(n===1?' connection':' connections'), ...series.map(line=>label[line[i].mode]+' '+(rate?int(line[i][metrics])+'/s':us(line[i][metrics])))].join(' · ');
+    body+='<text text-anchor="middle" class="'+(n===c?'select':'')+'" x="'+x(i)+'" y="221">'+int(n)+'</text><rect x="'+(x(i)-32)+'" y="9" width="64" height="219" rx="5" role="button" tabindex="0" aria-label="'+tip+'" data-n="'+n+'" fill="transparent"><title>'+tip+'</title></rect>';
+ });
+ return body+'</svg>';
+}
+function compare() {
+ const suite=allMiss?"miss":longer?"long":"main", nums=allMiss||longer?[128,4000]:[1,8,32,128,1024,4000];
+ const series=modes.map(m=>nums.map(n=>pick(suite,m,"auto",n,load)));
+ const rows=series.map(s=>s[nums.indexOf(c)]), a=rows[0];
+ const vs=ref=>pair(suite,"auto",ref,"ebpf",load);
+ const comparison=ref=>{let p=vs(ref);return [label.ebpf+" vs "+label[ref],delta(p.timely_s_pct),p.timely_s_pct_higher+" of "+p.repeats+" pairs faster"]};
+ return kpis([["eBPF timely GETs/s",int(a.timely_s),int(a.sent_s)+" sent per second"],["eBPF answer p99",us(a.answer_p99_us),us(a.wire_p99_us)+" from first write"],comparison("rust"),comparison("redis")])+
+ '<section class="card"><h2>How concurrency changes throughput and latency</h2>'+
+ '<div class="legend">'+modes.map(m=>'<span>'+dot(m)+'</span>').join("")+'</div>'+
+ '<div class="grid">'+[["timely_s","Timely GETs/s (within 2 ms)"],["answer_p99_us","Answer p99 in µs"]].map(([key,name])=>'<div><h3>'+name+'</h3>'+chart(series,key,nums,load)+'</div>').join("")+'</div>'+
+ '<p class="weak">Select a connection count on either chart to inspect it below. The horizontal axes use equally spaced test cases. A dashed red line marks 2 ms when in view. At the rate ceiling the lines can overlap.</p></section>'+
+ '<section class="card"><h2>'+int(c)+(c===1?' connection':' connections')+' at '+int(load)+' GETs/s requested</h2>'+
+ '<p class="weak">When the window fills, clients can send less than requested. Unanswered and late percentages use actual sends. Each column is a separate median.</p>'+
+ table(["Engine","Sent/s","Answered/s","Timely/s","p50 µs","p99 µs","Wire p99 µs","Unanswered","Late"],rows.map(r=>[dot(r.mode),int(r.sent_s),int(r.answered_s),int(r.timely_s),int(r.answer_p50_us),int(r.answer_p99_us),int(r.wire_p99_us),pct(r.silent_pct,2),pct(r.late_pct,2)]))+
+ '<p class="panel">For eBPF, the query thread used <b>'+pct(a.query_pct)+'</b> of one CPU. It handled <b>'+a.batch.toFixed(1)+'</b> searches per kernel entry and read <b>'+a.pages_get.toFixed(2)+'</b> index pages and <b>'+a.keys_get.toFixed(2)+'</b> candidate keys per answer. The query CPU figure includes polling.</p>'+
+ admission(rows.slice(0,2))+trials(rows)+lowIntervals(a)+'</section>';
+}
+function lowIntervals(a) {
+ return '<details><summary>Did the clients ease off during a trial?</summary>'+
+ '<p class="weak">For each eBPF trial, these are the 100 ms with the fewest timely answers. Times are relative to the start of measurement. A local rejection never reaches the server. If clients send less, the server can look idle even at a high rate ceiling.</p>'+
+ table(["Seed","Start ms","Trial timely/s","Interval timely/s","Sent/s in interval","Rejected locally/s"],a.trials.map(([seed,total,,time,good,sent,rejected])=>[seed,int(time),int(total),int(good),int(sent),int(rejected)]))+'</details>';
+}
+function admission(rows) {
+ return '<details><summary>Where did unanswered GETs go?</summary>'+
+ '<p class="weak">Each LSM server reconciled every unanswered GET with a refusal at the receiver. These counters cover both phases, including warmup. Percentages use all sends in those phases. The estimated mean runs from admission until retirement, including response writes. The target is 700 µs.</p>'+
+ table(["Engine","Initial slots","Peak slots","Final slots","Est. mean µs","Clock reads","Global limit","Stream limit","Blocked","Expired"],rows.map(r=>[dot(r.mode),int(r.admission_initial),int(r.admission_peak),int(r.admission_final),int(r.admission_mean_us),int(r.admission_clock_reads),pct(r.rejected_global_pct,2),pct(r.rejected_stream_pct,2),pct(r.rejected_blocked_pct,2),pct(r.expired_pct,2)]))+
+ '<p class="weak">The receiver reads the admission clock at the start and end of each busy interval and every 10,000 retirements while busy. Its estimate uses average outstanding depth.</p></details>';
+}
+function roles(r) {
+ const items=[["Admission",r.rx_pct],["Query",r.query_pct],["Writer 1",r.writer1_pct],["Writer 2",r.writer2_pct],["Writer 3",r.writer3_pct]];
+ return '<div class="roles">'+items.map(([name,v])=>'<span>'+name+'</span><div class="track"><i style="width:'+Math.min(v,100)+'%;background:'+(name==="Query"?"var(--teal)":"var(--hash)")+'"></i></div><b>'+pct(v)+'</b>').join("")+'</div>';
+}
+function layout() {
+ if(t!==1)return "";
+ const controls=[["single","One writer"],["triple","Three writers"]];
+ return '<section class="card"><h2>Is the bottleneck sensitive to writer count?</h2><p class="weak">One-table follow-up. Each percentage shows the paired change in timely GETs/s relative to a baseline with no competing thread. With three writers the test stresses only writer 1.</p>'+
+ table(["Layout","Base GETs/s","Admission","Query","Writer 1"],controls.map(([s,title])=>[title,int(pick(s).timely_s),...["rx","query","tx"].map(v=>delta(pair(s,v).timely_s_pct))]))+
+ '<p class="panel">'+(c===4000?"With one writer, contention hurt most on the writer core. With three, the most sensitive stage was query execution. The query worker averaged "+pick("single").query_polls_get.toFixed(1)+" idle polls per answer with one writer versus "+pick("triple").query_polls_get.toFixed(2)+" with three.":"At 128 connections, the largest loss came from sharing the query core in both writer layouts. Select 4,000 connections to see when sending becomes the limit.")+'</p></section>';
+}
+function stages() {
+ const a=pick("stage","ebpf","lab"),park=pick("stage","ebpf","park"),idle=pick("idle","ebpf","park",c,50000);
+ const items=[["rx","Admission"],["query","Query"],["tx","Writer 1"]];
+ const diffs=items.map(([v,title])=>[title,pair("smt",v)]);
+ const controls=[["stage","two","Two writers","Three writers"],["stage","one","One writer","Three writers"],["stage","park","No idle polling","Adaptive polling"],["stage","wide","256 admission slots","Adaptive limit"],["payload","empty","Empty values","4 KiB values"]];
+ return '<div class="grid">'+[["Adaptive idle polling",a],["Idle polling disabled",park]].map(([title,r])=>'<section class="card"><h2>'+title+'</h2><p class="weak">'+int(r.timely_s)+' timely GETs/s · '+us(r.answer_p99_us)+' answer p99</p>'+roles(r)+'<p class="weak">Query thread spent '+pct(r.query_kernel_pct)+' of a CPU in the kernel. It made '+r.query_polls_get.toFixed(2)+' idle polls per answer.</p></section>').join("")+'</div>'+
+ '<section class="card"><h2>Which stage loses throughput under contention?</h2>'+
+ '<p class="weak">Run a compute loop on one sibling hardware thread at a time. Compare with the same loop on a spare core. This test keeps two writers so the spare core is available.</p>'+
+ table(["Sibling under load","Timely/s","Paired change","Min to max","Slower pairs"],[["Spare core",int(pick("smt","ebpf","spare").timely_s),"Baseline","—","—"],...diffs.map(([title,p],i)=>[title,int(pick("smt","ebpf",items[i][0]).timely_s),delta(p.timely_s_pct),delta(p.timely_s_pct_min)+" to "+delta(p.timely_s_pct_max),p.timely_s_pct_lower+" / "+p.repeats])])+
+ '<p class="panel">With polling off at 50k/s, admission used '+pct(idle.rx_pct)+', query used '+pct(idle.query_pct)+' and the busiest writer used '+pct(idle.writer_max_pct)+' of a CPU. The bars above use the same diagnostic build and three writers at a 700k/s ceiling. A busy polling thread can have spare capacity.</p></section>'+layout()+
+ '<section class="card"><h2>Change one condition at a time</h2>'+
+ '<p class="weak">These changes are relative to the named controls in the same run. A positive p99 change means higher latency.</p>'+
+ table(["Test","Control","Timely/s","Throughput change","p99 µs","p99 change","Unanswered"],controls.map(([s,v,n,ref])=>{const p=pair(s,v),r=pick(s,"ebpf",v);return [n,ref,int(r.timely_s),delta(p.timely_s_pct),int(r.answer_p99_us),delta(p.answer_p99_us_pct),pct(r.silent_pct,2)]}))+
+ '<p class="weak">Empty values retain successful key searches and 13-byte headers. They also shrink the record area and remove the payload read. This control changes more than socket send cost alone.</p></section>';
+}
+function previousBuilds(){
+ const rows=["ebpf","old-ebpf","rust","old-rust"].map(m=>pick("before",m));
+ return '<section class="card"><h2>The integrated builds and the previous servers</h2><p class="weak">Fresh runs with the earlier worker and unregistered snapshot. The earlier eBPF program uses an unrolled search with one event per callback.</p>'+
+ table(["Engine","Timely/s","Change","p99 µs","Wire p99 µs","Query CPU","Ring entries/GET"],rows.map(r=>{
+ const m=r.mode,p=m.startsWith("old-")?null:pair("before","auto","old-"+m,m);
+ return [label[m],int(r.timely_s),p?delta(p.timely_s_pct):"Baseline",int(r.answer_p99_us),int(r.wire_p99_us),pct(r.query_pct),r.entries_get.toFixed(3)];
+ }))+'<p class="panel">Both integrated builds register the snapshot. The eBPF reader also uses aligned loads, saves less cursor state and processes up to 16 ready events per callback. The change column measures the combined effect.</p>'+trials(rows)+'</section>';
+}
+function windows(){
+ const rows=[16,1,64].map(n=>modes.map(m=>pick("window",m,"window"+n)));
+ return '<section class="card"><h2>How many GETs can each client keep in flight?</h2><p class="weak">Each connection has its own window, capped at 1, 16 or 64. A write still carries at most 16 requests from the same client. Each cell below shows timely GETs/s and answer p99 in µs.</p>'+
+ table(["Window cap",...modes.map(dot)],rows.map((rs,i)=>[[16,1,64][i],...rs.map(r=>int(r.timely_s)+" / "+int(r.answer_p99_us))]))+
+ '<h3>eBPF thread activity</h3>'+
+ table(["Window cap","Admission","Query","Busiest writer","GETs/batch","Unanswered","Late"],rows.map(([r],i)=>[[16,1,64][i],pct(r.rx_pct),pct(r.query_pct),pct(r.writer_max_pct),r.batch.toFixed(1),pct(r.silent_pct,2),pct(r.late_pct,2)]))+
+ '<p class="panel">'+(c===1?"At a cap of one, the client waits for each answer or timeout. At 16, it can pipeline a full batch on the same connection. Compare query utilization across the three caps.":"At a cap of 16 per connection, eight independent clients already keep the query thread close to full utilization. A larger window can increase tail latency while adding little throughput.")+'</p></section>';
+}
+function draw(){
+ t=+$("#tables").value;
+ allMiss=view==="compare"&&$("#rate").value==="miss";
+ longer=view==="compare"&&$("#rate").value==="long";
+ load=view==="compare"&&!allMiss&&!longer?+$("#rate").value:700000;
+ $("#loadLabel").hidden=view!=="compare";
+ const choices=view==="stages"||allMiss||longer?[128,4000]:view==="history"?[8,128,4000]:view==="windows"?[1,8]:[1,8,32,128,1024,4000];
+ if(!choices.includes(c))c=choices.includes(128)?128:choices[0];
+ $("#connections").innerHTML=choices.map(n=>'<option value="'+n+'" '+(c===n?"selected":"")+'>'+int(n)+'</option>').join("");
+ $("#condition").textContent=(view==="compare"?"":"700k/s ceiling · ")+(allMiss?"All misses · 1.2 s phases":"≈95% hits · 4 KiB values");
+ $("#result").innerHTML=({compare,stages,history:previousBuilds,windows})[view]();
+ document.querySelectorAll("nav button").forEach(b=>b.setAttribute("aria-pressed",String(b.value===view)));
+}
+document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{view=b.value;draw()});
+$("#connections").onchange=e=>{c=+e.target.value;draw()};
+$("#rate").onchange=$("#tables").onchange=draw;
+$("#result").addEventListener("click",e=>{const node=e.target.closest("[data-n]");if(node){c=+node.dataset.n;draw()}});
+$("#result").addEventListener("keydown",e=>{if(e.target.dataset.n&&["Enter"," "].includes(e.key)){e.preventDefault();c=+e.target.dataset.n;draw();document.querySelector('[data-n="'+c+'"]').focus()}});
+draw();
+</script>
+</body></html>

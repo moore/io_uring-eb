@@ -1,0 +1,72 @@
+Server integration checks
+The performance guest ran the ordinary cargo build --release and cargo build --release --features ebpf binaries.
+uring-kv         SHA-256 4de3cc7130cb4cbf06ea1c1e87679d6504674016a23abec17e2a8951f97e96ef
+uring-ebpf       SHA-256 d92e8b61fdd9cbf9d1fb1275aa73e7c73bc71733d206831a079c0fa50c341a6b
+redis-server     SHA-256 0f3f5d696b7dabd9af484c2d8844dbb0c9bc7722ddf794f63b911a9795509293
+UKV_BOOT 7.3.0-27-generic online=0-15 ticks=100
+Guest kernel SHA-256 7b43eb2b49e96c2add0de354aa6b63b8fc4ecee5a9a44faa1378322e6915223e
+
+BPF executable sections
+SHA-256 covers the concatenated ELF sections with SHF_EXECINSTR set, in section order.
+Debug paths differ across build directories. All tested code bytes match.
+standalone   16904 bytes  d05a26c2e3b6769b205bcdee1c56f86df1c6a7bffe6b71f413b6e071524ce163
+server       16904 bytes  d05a26c2e3b6769b205bcdee1c56f86df1c6a7bffe6b71f413b6e071524ce163
+lab          16904 bytes  d05a26c2e3b6769b205bcdee1c56f86df1c6a7bffe6b71f413b6e071524ce163
+
+Unprivileged host Rust release tests with ignored tests enabled
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 114 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Server unit and live tests inside KVM, Rust then eBPF
+test result: ok. 114 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+UKV_TEST PASS /uring-kv-test
+test result: ok. 115 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.71s
+UKV_TEST PASS /uring-ebpf-test
+
+Black-box TCP tests inside the main KVM guest, Rust then eBPF
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+UKV_TEST PASS /uring-kv-test
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+UKV_TEST PASS /uring-ebpf-test
+
+The live checks cover cancellation, short reads, corrupt records, neighboring peers, credit return, empty hits, tombstones, 256-byte keys, page boundaries, partial batches and writer backpressure.
+Run the test commands from REPRODUCE.md to repeat the guest checks.
+
+Ordinary guest uid, actual integrated binaries
+UKV_ACCESS uid=65534 /uring-kv lookup=rust verified hit
+UKV_ACCESS uid=65534 /uring-ebpf lookup=hash verified hit
+UKV_ACCESS uid=65534 /uring-ebpf lookup=ebpf EPERM before readiness
+
+Standalone loader regression checks inside KVM
+Building tuned_file
+UKV_BPF type=struct_ops xlated_bytes=16904 jited_bytes=9224 verified_insns=356302
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_FIXTURE PASS
+Building tuned
+UKV_BPF type=struct_ops xlated_bytes=16904 jited_bytes=9223 verified_insns=356302
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_FIXTURE PASS
+Building trace
+UKV_BPF type=struct_ops xlated_bytes=16976 jited_bytes=9279 verified_insns=282350
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_TRACE pages=6793 probes=5863 reads=12656 longest=128
+UKV_ERRORS bad_fd=ok eof=ok short_page=ok short_key=ok key_bounds=ok recovery=ok
+UKV_OVERLAP enters=1 ready_step=6 held_step=8 done_before_release=2
+UKV_YIELD returned_before_release=32 held_reads_before_release=1 resumed=ok
+UKV_FIXTURE PASS
+
+Cargo workspace checks
+cargo fmt --all -- --check passed
+Default and all-feature clippy with --all-targets -D warnings passed
+Ran 31 tests in 0.025s
+
+OK
+
+Recorded run verification
+1,712 trials across 264 configurations with 445,474,834 measured and 879,229,380 total verified answers.
+32 additional Redis replay trials with 24,512,808 verified answers plus eight historical observations.
+Archive reconstruction matched all five CSVs and the offline dashboard byte for byte.
+58 distinct offline dashboard selections passed.

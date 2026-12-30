@@ -1,0 +1,146 @@
+KVM fixture checks. SHA-256 identifies each loaded eBPF object.
+All 12 measured eBPF objects match the guest image hashes. The trace build adds delayed and failed reads.
+Measured /init SHA-256 9975cb7d0b148957aa76d25365a951ff73a144a2cf340ef22ee59434a2bbc06f
+
+Building tuned_file
+731b243081ff08f5869f80d32d95cf35245fe502881cf970c9334524db4cd6bf  tuned_file.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=16904 jited_bytes=9224 verified_insns=356302
+stack depth max 272
+processed 356302 insns (limit 1000000) max_states_per_insn 31 total_states 21206 peak_states 1713 mark_read 0
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_MIXED 1170 cases in 141 groups passed
+UKV_FIXTURE PASS
+Building tuned
+6ce4058f59713ee2eafff9ddd5624cc4c0938dad2f6168881c0779d48572ed3b  tuned.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=16904 jited_bytes=9223 verified_insns=356302
+stack depth max 272
+processed 356302 insns (limit 1000000) max_states_per_insn 31 total_states 21206 peak_states 1713 mark_read 0
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_MIXED 1170 cases in 141 groups passed
+UKV_FIXTURE PASS
+Building trace
+f97a5aa535153a17d2c2059c03320f90ea077911054d3446108f466ca1ea6c05  trace.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=16976 jited_bytes=9279 verified_insns=282350
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_TRACE pages=6793 probes=5863 reads=12656 longest=128
+UKV_ERRORS bad_fd=ok eof=ok short_page=ok short_key=ok key_bounds=ok recovery=ok
+UKV_OVERLAP enters=1 ready_step=6 held_step=8 done_before_release=2
+UKV_YIELD returned_before_release=32 held_reads_before_release=1 resumed=ok
+UKV_FIXTURE PASS
+Building tuned_buf
+da6a154faf2b4628e950952f1e1130131e4f8e82610755124562860a9652880a  tuned_buf.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=16984 jited_bytes=9259 verified_insns=356559
+stack depth max 288
+processed 356559 insns (limit 1000000) max_states_per_insn 34 total_states 21251 peak_states 1735 mark_read 0
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_MIXED 1170 cases in 141 groups passed
+UKV_FIXTURE PASS
+Building tuned_both
+cdb1dadeee5304edc207fcc66ae8a57e20af8c9b1b6d363bd65e1458162d9592  tuned_both.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=16984 jited_bytes=9260 verified_insns=356559
+stack depth max 288
+processed 356559 insns (limit 1000000) max_states_per_insn 34 total_states 21251 peak_states 1735 mark_read 0
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_MIXED 1170 cases in 141 groups passed
+UKV_FIXTURE PASS
+Building single
+9695421e276756251626276b7c08b55eae26ff66b298f35696411785f31f82d2  single.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=16928 jited_bytes=9236 verified_insns=260170
+stack depth max 256
+processed 260170 insns (limit 1000000) max_states_per_insn 21 total_states 18653 peak_states 1403 mark_read 0
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_MIXED 1170 cases in 141 groups passed
+UKV_FIXTURE PASS
+Building wave
+89d06e0f47d0377fba52b5fc6660b09afc23aed5143b7945609a6d086cb9e7a2  wave.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=16960 jited_bytes=9281 verified_insns=375756
+stack depth max 288
+processed 375756 insns (limit 1000000) max_states_per_insn 30 total_states 21470 peak_states 1718 mark_read 0
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_MIXED 1170 cases in 141 groups passed
+UKV_FIXTURE PASS
+Building limit32
+6c0d3a40a9b8bf292517208572ce43800eed19f004e2ec8e2ce2ea2f9db275fc  limit32.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=16904 jited_bytes=9223 verified_insns=621027
+stack depth max 272
+processed 621027 insns (limit 1000000) max_states_per_insn 66 total_states 28459 peak_states 1816 mark_read 0
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_MIXED 1170 cases in 141 groups passed
+UKV_FIXTURE PASS
+Building grouped
+e1a2ff6a30e63023740020f54946201cfcd704d5bef6bc87fac861f2a0ddf2a6  grouped.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=19304 jited_bytes=10820 verified_insns=495643
+stack depth max 320
+processed 495643 insns (limit 1000000) max_states_per_insn 30 total_states 20242 peak_states 1632 mark_read 0
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_MIXED 1170 cases in 141 groups passed
+UKV_FIXTURE PASS
+Building words
+40b660dcb2b1dcc1822278d55dc098d7efb013d37a1e5119bfdb8f977aecc917  words.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=19272 jited_bytes=10775 verified_insns=380057
+stack depth max 288
+processed 380057 insns (limit 1000000) max_states_per_insn 13 total_states 17425 peak_states 1317 mark_read 0
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_MIXED 1170 cases in 141 groups passed
+UKV_FIXTURE PASS
+Building drain
+84a1d66bf542ae33de4f467212b258b3a38a863132ca80bba840b3773d90bc28  drain.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=24472 jited_bytes=13684 verified_insns=706712
+stack depth max 336
+processed 706712 insns (limit 1000000) max_states_per_insn 30 total_states 21644 peak_states 1581 mark_read 0
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_MIXED 1170 cases in 141 groups passed
+UKV_FIXTURE PASS
+Building base
+662c24aa98fdcc561065f8373a7b27a8d4a88fd0a19d340ef0def543e7a2d8ef  base.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=24440 jited_bytes=13639 verified_insns=591126
+stack depth max 304
+processed 591126 insns (limit 1000000) max_states_per_insn 13 total_states 18827 peak_states 1266 mark_read 0
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_MIXED 1170 cases in 141 groups passed
+UKV_FIXTURE PASS
+Building base_file
+da19552f66bec6dedd8f6991835a4068129615324fff0e80b955f592a9cb0c60  base_file.o
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=24440 jited_bytes=13640 verified_insns=591126
+stack depth max 304
+processed 591126 insns (limit 1000000) max_states_per_insn 13 total_states 18827 peak_states 1266 mark_read 0
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_MIXED 1170 cases in 141 groups passed
+UKV_FIXTURE PASS

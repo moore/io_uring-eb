@@ -1,4 +1,17 @@
-//! One owner for the immutable index, io_uring and its file-buffer pool.
+//! One owner for the index, in-flight traversals and file ring.
+#[cfg(feature = "ebpf")]
+mod ebpf;
+#[cfg(feature = "ebpf")]
+use ebpf as runs;
+#[cfg(not(feature = "ebpf"))]
+mod runs;
+
+use runs::Runs;
+pub(super) const ENGINE: &str = if cfg!(feature = "ebpf") {
+    "ebpf"
+} else {
+    "rust"
+};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -20,9 +33,44 @@ use crate::{
     wire::{self, Status},
 };
 
+pub(super) enum Index {
+    Hash(HashMap<u64, Record>),
+    Lsm(Box<Runs>),
+}
+
+impl Index {
+    pub(super) fn lsm(header: lsm_reader::Header) -> Self {
+        Self::Lsm(Box::new(Runs::new(header)))
+    }
+}
+
+pub(super) enum Token {
+    Value(Arc<Peer>),
+    #[cfg(not(feature = "ebpf"))]
+    Lookup(usize),
+}
+
+enum End {
+    Empty(Status),
+    Disconnected,
+    Failed,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Stats {
+    // Preserve the legacy payload count independently of search I/O.
     pub file_reads: u64,
+    #[serde(flatten)]
+    pub io: crate::transfer::Counters,
+    #[cfg(feature = "ebpf")]
+    #[serde(flatten)]
+    bpf: runs::Counters,
+    pub searches: u64,
+    pub max_searches: usize,
+    pub tables_visited: u64,
+    pub index_pages: u64,
+    pub key_reads: u64,
+    pub tombstones: u64,
     pub max_reads: usize,
     pub read_contractions: u64,
     pub max_buffers: usize,
@@ -35,10 +83,10 @@ pub(super) struct Stats {
 pub(super) struct Worker {
     pub reactor: Reactor,
     pub idle: super::idle::Idle,
-    pub reads: Reads<Arc<Peer>>,
+    pub reads: Reads<Token>,
     pub depth: Width,
     pub turn_size: Width,
-    pub index: HashMap<u64, Record>,
+    pub index: Index,
     pub jobs: Receiver<Job>,
     pub held: VecDeque<Job>,
     replies: Vec<Sender<Reply>>,
@@ -50,8 +98,8 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn new(
-        index: HashMap<u64, Record>,
-        reads: Reads<Arc<Peer>>,
+        index: Index,
+        reads: Reads<Token>,
         jobs: Receiver<Job>,
         replies: Vec<Sender<Reply>>,
         free: Receiver<Vec<u8>>,
@@ -89,9 +137,45 @@ impl Worker {
         deliver(&self.replies[writer], reply)
     }
 
+    fn answer(&mut self, job: Job, outcome: End) -> Result<()> {
+        let frame = match outcome {
+            End::Failed => {
+                self.io_errors += 1;
+                job.peer.close();
+                Frame::Canceled
+            }
+            End::Disconnected => Frame::Canceled,
+            End::Empty(status) => Frame::Empty(wire::header(job.id, status, 0)),
+        };
+        self.publish(Reply {
+            peer: job.peer,
+            frame,
+        })
+    }
+
     fn complete(&mut self) -> Result<()> {
         while let Some(done) = self.reads.reap()? {
-            let peer = done.conn;
+            #[cfg(feature = "ebpf")]
+            let Token::Value(peer) = done.conn;
+            #[cfg(not(feature = "ebpf"))]
+            let peer = match done.conn {
+                Token::Value(peer) => peer,
+                Token::Lookup(slot) => {
+                    let Index::Lsm(runs) = &mut self.index else {
+                        anyhow::bail!("unexpected index completion")
+                    };
+                    if let Some((job, outcome)) = runs.resume(
+                        slot,
+                        done.frame,
+                        done.result,
+                        &mut self.reads,
+                        &mut self.stats,
+                    )? {
+                        self.answer(job, outcome)?;
+                    }
+                    continue;
+                }
+            };
             if let Err(e) = done.result {
                 self.io_errors += 1;
                 eprintln!("file read failed on connection {}: {e}", peer.id);
@@ -123,25 +207,71 @@ impl Worker {
         Ok(())
     }
 
+    fn value(&mut self, job: Job, record: Record) -> Result<()> {
+        self.reads.start(Token::Value(job.peer), job.id, record)?;
+        self.stats.file_reads += 1;
+        self.stats.max_buffers = self.stats.max_buffers.max(self.reads.in_use());
+        self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
+        Ok(())
+    }
+
+    fn start_ready(&mut self, cancel: bool) -> Result<()> {
+        // If cancellation is pending, scan past blocked payloads exactly
+        // once. Otherwise stop as soon as the response pool is empty.
+        let mut skipped = 0;
+        while let Index::Lsm(runs) = &mut self.index {
+            if skipped == runs.ready.len() {
+                break;
+            }
+            let (job, record) = runs.ready.pop_front().unwrap();
+            if job.peer.closed.load(Acquire) {
+                self.publish(Reply {
+                    peer: job.peer,
+                    frame: Frame::Canceled,
+                })?;
+            } else if self.reads.available() != 0 {
+                self.value(job, record)?;
+            } else if cancel {
+                runs.ready.push_back((job, record));
+                skipped += 1;
+            } else {
+                runs.ready.push_front((job, record));
+                self.stats.buffer_stalls += 1;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn can_dispatch(&self) -> bool {
+        match &self.index {
+            Index::Hash(_) => self.reads.can_start(self.depth.limit),
+            Index::Lsm(runs) => self.reads.pending() + runs.reserved() < self.depth.limit,
+        }
+    }
+
     pub(super) fn turn(&mut self, shared: &Shared) -> Result<bool> {
         self.recycle();
         if self.reads.pending() != 0 {
             self.complete()?;
         }
-        if shared.cancel_pending.load(Acquire) && shared.cancel_pending.swap(false, AcqRel) {
+        let cancel =
+            shared.cancel_pending.load(Acquire) && shared.cancel_pending.swap(false, AcqRel);
+        if cancel {
             self.cancel_closed()?;
         }
+        self.start_ready(cancel)?;
         let waiting = self.jobs.len() + self.held.len();
         self.stats.max_queued = self.stats.max_queued.max(waiting);
         let mut active = self.notify != 0;
-        let before = self.stats.file_reads;
-        if waiting != 0 && (self.held.is_empty() || self.reads.can_start(self.depth.limit)) {
+        let before = self.stats.file_reads + self.stats.searches;
+        if waiting != 0 && (self.held.is_empty() || self.can_dispatch()) {
             self.turn_size.observe(waiting);
         }
         for _ in 0..waiting.min(self.turn_size.limit) {
             // Preserve GET order when buffers run out, but keep consuming
             // closed peers' jobs so disconnects can return their credits.
-            let room = self.reads.can_start(self.depth.limit);
+            let room = self.can_dispatch();
             let next = if room {
                 self.held.pop_front().or_else(|| self.jobs.try_recv().ok())
             } else {
@@ -159,7 +289,28 @@ impl Worker {
                     self.defer(job);
                     continue;
                 }
-                let record = job.key.and_then(|k| self.index.get(&k).copied());
+                let record = match &mut self.index {
+                    Index::Hash(index) => match job.key {
+                        super::Key::Eight(k) => index.get(&u64::from_be_bytes(k)).copied(),
+                        super::Key::Binary(_) => None,
+                    },
+                    Index::Lsm(runs) => {
+                        if !room {
+                            self.defer(job);
+                            continue;
+                        }
+                        #[cfg(not(feature = "ebpf"))]
+                        {
+                            runs.start(job, &mut self.reads, &mut self.stats)?;
+                            self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
+                        }
+                        #[cfg(feature = "ebpf")]
+                        if runs.stage(job) {
+                            self.flush_search()?;
+                        }
+                        continue;
+                    }
+                };
                 if let Some(record) = record
                     && record.len != 0
                 {
@@ -167,10 +318,7 @@ impl Worker {
                         self.defer(job);
                         continue;
                     }
-                    self.reads.start(job.peer, id, record)?;
-                    self.stats.file_reads += 1;
-                    self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
-                    self.stats.max_buffers = self.stats.max_buffers.max(self.reads.in_use());
+                    self.value(job, record)?;
                     continue;
                 }
                 let status = if record.is_some() {
@@ -185,7 +333,9 @@ impl Worker {
                 frame,
             })?;
         }
-        if self.stats.file_reads != before {
+        #[cfg(feature = "ebpf")]
+        self.flush_search()?;
+        if self.stats.file_reads + self.stats.searches != before {
             // A buffer shortage cannot be relieved by deeper reads.
             let deferred = self.held.len().min(self.reads.available());
             // Reuse the receiver's throughput and residence decisions.
@@ -239,6 +389,10 @@ impl Worker {
 
     pub(super) fn finish(&mut self, buffers: usize) -> Result<()> {
         self.recycle();
+        if let Index::Lsm(runs) = &self.index {
+            ensure!(runs.drained(), "search slots left at shutdown");
+        }
+        self.stats.io = std::mem::take(&mut self.reads.counters);
         self.stats.allocated_buffers = self.reads.allocated();
         ensure!(
             self.jobs.is_empty()

@@ -1,0 +1,417 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unrolling the eBPF page search · KVM TCP results</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f4f4ef;color:#162f39;font:16px/1.53 system-ui,sans-serif}
+main{max-width:1120px;margin:auto;padding:48px 28px}h1,h2,h3,p{margin:0}
+h1{font-size:clamp(32px,5vw,56px);line-height:1.06;letter-spacing:-.045em;margin:14px 0 16px}
+h2{font-size:26px;letter-spacing:-.03em;margin:38px 0 8px}h3{font-size:19px;margin-bottom:10px}
+p{max-width:850px;margin:8px 0 20px}header p{font-size:18px;color:#37525a}
+.eyebrow,th,.small{font:600 12px/1.5 ui-monospace,monospace;letter-spacing:.065em;text-transform:uppercase}
+.eyebrow{color:#006d62}.small,th,footer{color:#526269}
+.toggle{position:absolute;opacity:0}
+label{display:inline-block;font-size:14px;font-weight:600;padding:8px 14px;border:1px solid #acbcb8;
+border-radius:6px;margin:4px 3px 4px 0;cursor:pointer}
+input:checked+label{background:#162f39;color:white;border-color:#162f39}
+input:focus-visible+label{outline:3px solid #b65224}
+.panel{display:none}.pair{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+article,.scroll{background:white;padding:20px 24px;border:1px solid #dce1dc;border-radius:12px}
+.metric{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;margin:18px 0 10px}
+.group{border-top:1px solid #e3e8e5;padding:10px 0 8px}
+.row{display:grid;grid-template-columns:84px auto 78px;gap:10px;align-items:center;font-size:14px;margin-top:6px}
+.row b,td{font-variant-numeric:tabular-nums;text-align:right}
+.track{background:#f0f2f1;height:12px;border-radius:2px}
+.bar{height:100%;background:#186e66;border-radius:2px}.mfixture{background:#9270b5}.m16{background:#cf6b32}
+.scroll{overflow-x:auto;padding:6px 16px}table{border-collapse:collapse;width:100%;white-space:nowrap}
+th,td{padding:9px 12px;text-align:right}td:first-child,th:first-child{text-align:left}
+td{font-size:14px;border-top:1px solid #e6eae8}.block td{border-top:2px solid #bdcdc7}
+details{margin:16px 0}summary{cursor:pointer;font-weight:600}
+footer{border-top:1px solid #bdcdc7;margin-top:32px;padding-top:16px;font-size:14px}
+@media(max-width:750px){main{padding:22px 14px}.pair{grid-template-columns:1fr}article{padding:16px}.row{gap:6px}}
+@media print{.panel{display:block!important;break-inside:avoid}label{display:none}body{background:white}main{padding:0}
+.bar{print-color-adjust:exact}.group{padding:3px 0}}
+
+th{text-transform:none;letter-spacing:.025em;font-size:13px}
+.work{display:none}.work h2{font-size:18px;margin-top:18px}
+#wcycles:checked~.cycles,#winstructions:checked~.instructions,#wl2_misses:checked~.l2_misses,#wns:checked~.ns{display:block}
+@media print{.work{display:block!important;break-inside:avoid}}
+main{max-width:1100px}h1{max-width:950px}.pair{margin:15px 0 10px}
+.row{grid-template-columns:78px auto 74px}.mrust{background:#516886}.mcheckpoint{background:#c96734}
+.mgroup{background:#007565}.highlight{font-size:30px;font-weight:700;letter-spacing:-.03em;
+font-variant-numeric:tabular-nums;margin-top:6px}
+.up{color:#006b5e}.down{color:#9c411c}article strong{font-variant-numeric:tabular-nums}
+.fine{font-size:14px;color:#466064;max-width:910px}table{margin:4px 0}
+.dots{display:block;position:relative;margin:auto;width:180px;height:23px;background:#f2f4f3;border-radius:4px}
+.dots:before{content:"";position:absolute;left:50%;height:100%;border-left:1px solid #718484}
+.dots i{position:absolute;width:7px;height:7px;transform:translateX(-50%);border-radius:50%;background:currentColor}
+header p{max-width:920px}.group{padding-bottom:13px}.metric strong{font-size:17px}
+@media(max-width:750px){.row{grid-template-columns:74px auto 66px}label{padding:7px 9px}th,td{padding:7px 9px}
+.highlight{font-size:26px}.scroll{padding:4px 6px}}#t0:checked~.p0{display:block}#t1:checked~.p1{display:block}#t2:checked~.p2{display:block}#t3:checked~.p3{display:block}#t4:checked~.p4{display:block}#t5:checked~.p5{display:block}#t6:checked~.p6{display:block}</style><main>
+<header><div class="eyebrow">uring-kv &nbsp; / &nbsp; KVM &nbsp; / &nbsp; end-to-end TCP</div>
+<h1>Unrolling the eBPF page search</h1>
+<p>The old eBPF program saved its position between comparisons. The new one checks
+up to ten entries on the same page in one call. Both process up to 16 independent
+lookups per kernel entry. The Rust baseline makes search decisions in the server thread.</p></header>
+<h2>Change in on-time GETs per second</h2><div class="pair">
+<article><div class="small">One table · new vs old eBPF</div>
+<div class="highlight"><b class="up">+3.9%</b></div>
+New eBPF was faster in <strong>22 of 24</strong> pairs.
+<br>Compared with Rust, the median change was <strong>-3.0%</strong>.</article>
+<article><div class="small">Eight tables · new vs old eBPF</div>
+<div class="highlight"><b class="up">+8.3%</b></div>
+New eBPF was faster in <strong>23 of 24</strong> pairs.
+<br>Compared with Rust, the median change was <strong>-4.0%</strong>.</article>
+</div><p class="fine">Each pair shares a file layout, connection count and seed. Percentages
+are medians of the individual changes across four connection counts and six seeds.</p>
+<h2>Compare the three search paths</h2>
+<p>Each file contains 4,096 records with 4 KiB values. The clients request 5% misses and share
+a 700,000 GET/s ceiling. Each bar starts at zero and shows the median of six runs.</p>
+<input type="radio" name="metric" id="t0" class="toggle" checked><label for="t0">On time</label>
+<input type="radio" name="metric" id="t1" class="toggle" ><label for="t1">Answer p99</label>
+<input type="radio" name="metric" id="t2" class="toggle" ><label for="t2">Wire p99</label>
+<input type="radio" name="metric" id="t3" class="toggle" ><label for="t3">Unanswered</label>
+<input type="radio" name="metric" id="t4" class="toggle" ><label for="t4">Query CPU</label>
+<input type="radio" name="metric" id="t5" class="toggle" ><label for="t5">Late</label>
+<input type="radio" name="metric" id="t6" class="toggle" ><label for="t6">All replies</label>
+<section class="panel p0"><div class="metric"><strong>Verified GETs per second within the 2 ms deadline</strong><span class="small">Higher is better</span></div><div class="pair">
+<article><h3>One table</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:100.000%"></div></div><b>214,685</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:92.409%"></div></div><b>198,388</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:96.193%"></div></div><b>206,513</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:87.581%"></div></div><b>188,024</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:87.082%"></div></div><b>186,953</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:90.270%"></div></div><b>193,797</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:93.057%"></div></div><b>199,780</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:86.539%"></div></div><b>185,786</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:90.143%"></div></div><b>193,523</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:94.726%"></div></div><b>203,364</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:86.822%"></div></div><b>186,394</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:89.677%"></div></div><b>192,522</b></div>
+</div>
+</article>
+<article><h3>Eight tables</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:53.707%"></div></div><b>115,301</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:46.572%"></div></div><b>99,983</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:50.429%"></div></div><b>108,263</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:51.276%"></div></div><b>110,082</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:45.745%"></div></div><b>98,208</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:49.888%"></div></div><b>107,101</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:49.511%"></div></div><b>106,293</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:44.287%"></div></div><b>95,078</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:48.342%"></div></div><b>103,783</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:50.991%"></div></div><b>109,471</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:45.062%"></div></div><b>96,742</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:48.693%"></div></div><b>104,537</b></div>
+</div>
+</article>
+</div></section>
+<section class="panel p1"><div class="metric"><strong>Submission to full reply in µs</strong><span class="small">Lower is better</span></div><div class="pair">
+<article><h3>One table</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:27.133%"></div></div><b>624</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:31.498%"></div></div><b>724</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:30.674%"></div></div><b>705</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:24.254%"></div></div><b>558</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:23.801%"></div></div><b>547</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:22.918%"></div></div><b>527</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:87.985%"></div></div><b>2,023</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:90.425%"></div></div><b>2,079</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:90.204%"></div></div><b>2,074</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:85.878%"></div></div><b>1,975</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:87.115%"></div></div><b>2,003</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:85.916%"></div></div><b>1,975</b></div>
+</div>
+</article>
+<article><h3>Eight tables</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:42.302%"></div></div><b>973</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:54.235%"></div></div><b>1,247</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:49.855%"></div></div><b>1,146</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:54.692%"></div></div><b>1,258</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:37.714%"></div></div><b>867</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:27.775%"></div></div><b>639</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:100.000%"></div></div><b>2,299</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:99.173%"></div></div><b>2,280</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:97.414%"></div></div><b>2,240</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:99.802%"></div></div><b>2,295</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:94.123%"></div></div><b>2,164</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:94.330%"></div></div><b>2,169</b></div>
+</div>
+</article>
+</div></section>
+<section class="panel p2"><div class="metric"><strong>First write to full reply in µs</strong><span class="small">Lower is better</span></div><div class="pair">
+<article><h3>One table</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:45.524%"></div></div><b>624</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:52.847%"></div></div><b>724</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:51.465%"></div></div><b>705</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:39.428%"></div></div><b>540</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:37.480%"></div></div><b>514</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:35.791%"></div></div><b>490</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:48.393%"></div></div><b>663</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:67.025%"></div></div><b>919</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:64.906%"></div></div><b>890</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:52.447%"></div></div><b>719</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:56.093%"></div></div><b>769</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:49.574%"></div></div><b>679</b></div>
+</div>
+</article>
+<article><h3>Eight tables</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:70.969%"></div></div><b>973</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:90.995%"></div></div><b>1,247</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:83.646%"></div></div><b>1,146</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:90.786%"></div></div><b>1,244</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:62.233%"></div></div><b>853</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:45.798%"></div></div><b>628</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:96.978%"></div></div><b>1,329</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:95.733%"></div></div><b>1,312</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:90.490%"></div></div><b>1,240</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:100.000%"></div></div><b>1,370</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:75.143%"></div></div><b>1,030</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:76.328%"></div></div><b>1,046</b></div>
+</div>
+</article>
+</div></section>
+<section class="panel p3"><div class="metric"><strong>Percent of sends without a reply</strong><span class="small">Lower is better</span></div><div class="pair">
+<article><h3>One table</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:0.725%"></div></div><b>0.05%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:0.542%"></div></div><b>0.03%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:0.290%"></div></div><b>0.02%</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:2.633%"></div></div><b>0.16%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:2.682%"></div></div><b>0.17%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:2.512%"></div></div><b>0.16%</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:47.309%"></div></div><b>2.95%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:24.992%"></div></div><b>1.56%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:24.801%"></div></div><b>1.55%</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:84.626%"></div></div><b>5.28%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:84.649%"></div></div><b>5.29%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:83.284%"></div></div><b>5.20%</b></div>
+</div>
+</article>
+<article><h3>Eight tables</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:3.352%"></div></div><b>0.21%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:4.399%"></div></div><b>0.27%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:4.537%"></div></div><b>0.28%</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:3.426%"></div></div><b>0.21%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:3.091%"></div></div><b>0.19%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:2.975%"></div></div><b>0.19%</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:13.194%"></div></div><b>0.82%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:12.560%"></div></div><b>0.78%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:15.515%"></div></div><b>0.97%</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:84.360%"></div></div><b>5.27%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:100.000%"></div></div><b>6.24%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:96.661%"></div></div><b>6.04%</b></div>
+</div>
+</article>
+</div></section>
+<section class="panel p4"><div class="metric"><strong>Estimated query CPU in µs per reply</strong><span class="small">Lower is better</span></div><div class="pair">
+<article><h3>One table</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:45.788%"></div></div><b>4.66</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:49.317%"></div></div><b>5.01</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:47.207%"></div></div><b>4.80</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:52.282%"></div></div><b>5.32</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:52.564%"></div></div><b>5.34</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:50.672%"></div></div><b>5.15</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:48.690%"></div></div><b>4.95</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:51.871%"></div></div><b>5.27</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:49.978%"></div></div><b>5.08</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:47.982%"></div></div><b>4.88</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:52.211%"></div></div><b>5.31</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:50.542%"></div></div><b>5.14</b></div>
+</div>
+</article>
+<article><h3>Eight tables</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:85.294%"></div></div><b>8.67</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:95.314%"></div></div><b>9.69</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:87.297%"></div></div><b>8.88</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:89.254%"></div></div><b>9.08</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:100.000%"></div></div><b>10.17</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:91.702%"></div></div><b>9.32</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:89.736%"></div></div><b>9.12</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:99.471%"></div></div><b>10.11</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:91.130%"></div></div><b>9.27</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:87.588%"></div></div><b>8.91</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:99.353%"></div></div><b>10.10</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:92.008%"></div></div><b>9.36</b></div>
+</div>
+</article>
+</div></section>
+<section class="panel p5"><div class="metric"><strong>Replies past the deadline as a share of sends</strong><span class="small">Lower is better</span></div><div class="pair">
+<article><h3>One table</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:0.000%"></div></div><b>0.00%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:0.073%"></div></div><b>0.00%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:0.013%"></div></div><b>0.00%</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:2.200%"></div></div><b>0.07%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:2.945%"></div></div><b>0.09%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:2.857%"></div></div><b>0.09%</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:42.209%"></div></div><b>1.26%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:53.671%"></div></div><b>1.60%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:51.652%"></div></div><b>1.54%</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:25.169%"></div></div><b>0.75%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:32.421%"></div></div><b>0.97%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:26.721%"></div></div><b>0.80%</b></div>
+</div>
+</article>
+<article><h3>Eight tables</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:0.048%"></div></div><b>0.00%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:1.662%"></div></div><b>0.05%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:2.139%"></div></div><b>0.06%</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:3.452%"></div></div><b>0.10%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:4.511%"></div></div><b>0.13%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:4.877%"></div></div><b>0.15%</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:98.604%"></div></div><b>2.94%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:100.000%"></div></div><b>2.99%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:94.567%"></div></div><b>2.82%</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:82.618%"></div></div><b>2.47%</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:63.834%"></div></div><b>1.91%</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:65.701%"></div></div><b>1.96%</b></div>
+</div>
+</article>
+</div></section>
+<section class="panel p6"><div class="metric"><strong>Verified replies per second, including late ones</strong><span class="small">Higher is better</span></div><div class="pair">
+<article><h3>One table</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:100.000%"></div></div><b>214,685</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:92.412%"></div></div><b>198,395</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:96.211%"></div></div><b>206,550</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:87.639%"></div></div><b>188,148</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:87.160%"></div></div><b>187,120</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:90.356%"></div></div><b>193,982</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:94.086%"></div></div><b>201,988</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:87.896%"></div></div><b>188,700</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:91.569%"></div></div><b>196,586</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:95.484%"></div></div><b>204,990</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:87.732%"></div></div><b>188,349</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:90.558%"></div></div><b>194,416</b></div>
+</div>
+</article>
+<article><h3>Eight tables</h3>
+<div class="group"><span class="small">8 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:53.708%"></div></div><b>115,302</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:46.583%"></div></div><b>100,007</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:50.462%"></div></div><b>108,334</b></div>
+</div>
+<div class="group"><span class="small">128 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:51.329%"></div></div><b>110,196</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:45.810%"></div></div><b>98,347</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:49.950%"></div></div><b>107,235</b></div>
+</div>
+<div class="group"><span class="small">1,024 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:51.042%"></div></div><b>109,580</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:45.660%"></div></div><b>98,025</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:49.726%"></div></div><b>106,754</b></div>
+</div>
+<div class="group"><span class="small">4,000 connections</span>
+<div class="row"><span>Rust</span><div class="track"><div class="bar mrust" style="width:52.301%"></div></div><b>112,283</b></div>
+<div class="row"><span>Old eBPF</span><div class="track"><div class="bar mcheckpoint" style="width:45.993%"></div></div><b>98,741</b></div>
+<div class="row"><span>New eBPF</span><div class="track"><div class="bar mgroup" style="width:49.680%"></div></div><b>106,655</b></div>
+</div>
+</article>
+</div></section>
+<p class="fine">Answer p99 includes pacing before the first write. Wire p99 starts
+at the first write. Both include verified late replies. Unanswered requests are shown separately.
+Query CPU includes polling and the value read.</p>
+<h2>Consistency across seeds</h2><div class="scroll"><table><thead><tr><th>File</th><th>Connections</th><th>vs old</th><th>Six changes vs old</th><th>Wins</th><th>vs Rust</th><th>Wins</th></tr></thead><tbody><tr class="block"><td>One table</td><td>8</td><td><b class="up">+4.2%</b></td><td><span class="dots" role="img" aria-label="+5.12%, +2.86%, +1.15%, +3.26%, +6.11%, +17.94%" title="+5.12%, +2.86%, +1.15%, +3.26%, +6.11%, +17.94%"><i class="up" style="left:62.80%;top:1px"></i><i class="up" style="left:57.15%;top:8px"></i><i class="up" style="left:52.87%;top:15px"></i><i class="up" style="left:58.15%;top:1px"></i><i class="up" style="left:65.27%;top:8px"></i><i class="up" style="left:94.85%;top:15px"></i></span></td><td>6/6</td><td><b class="down">-3.5%</b></td><td>0/6</td></tr><tr><td>One table</td><td>128</td><td><b class="up">+5.6%</b></td><td><span class="dots" role="img" aria-label="-0.37%, +6.45%, -0.04%, +6.39%, +4.73%, +7.20%" title="-0.37%, +6.45%, -0.04%, +6.39%, +4.73%, +7.20%"><i class="down" style="left:49.08%;top:1px"></i><i class="up" style="left:66.12%;top:8px"></i><i class="down" style="left:49.90%;top:15px"></i><i class="up" style="left:65.99%;top:1px"></i><i class="up" style="left:61.82%;top:8px"></i><i class="up" style="left:67.99%;top:15px"></i></span></td><td>4/6</td><td><b class="up">+3.1%</b></td><td>4/6</td></tr><tr><td>One table</td><td>1,024</td><td><b class="up">+3.9%</b></td><td><span class="dots" role="img" aria-label="+3.36%, +1.55%, +4.35%, +3.34%, +6.67%, +6.25%" title="+3.36%, +1.55%, +4.35%, +3.34%, +6.67%, +6.25%"><i class="up" style="left:58.41%;top:1px"></i><i class="up" style="left:53.86%;top:8px"></i><i class="up" style="left:60.88%;top:15px"></i><i class="up" style="left:58.35%;top:1px"></i><i class="up" style="left:66.68%;top:8px"></i><i class="up" style="left:65.62%;top:15px"></i></span></td><td>6/6</td><td><b class="down">-2.8%</b></td><td>1/6</td></tr><tr><td>One table</td><td>4,000</td><td><b class="up">+3.1%</b></td><td><span class="dots" role="img" aria-label="+2.92%, +4.48%, +1.85%, +3.21%, +2.02%, +4.40%" title="+2.92%, +4.48%, +1.85%, +3.21%, +2.02%, +4.40%"><i class="up" style="left:57.31%;top:1px"></i><i class="up" style="left:61.19%;top:8px"></i><i class="up" style="left:54.63%;top:15px"></i><i class="up" style="left:58.02%;top:1px"></i><i class="up" style="left:55.06%;top:8px"></i><i class="up" style="left:61.00%;top:15px"></i></span></td><td>6/6</td><td><b class="down">-5.6%</b></td><td>0/6</td></tr><tr class="block"><td>Eight tables</td><td>8</td><td><b class="up">+8.5%</b></td><td><span class="dots" role="img" aria-label="+9.87%, +5.96%, +7.40%, +5.73%, +11.40%, +9.55%" title="+9.87%, +5.96%, +7.40%, +5.73%, +11.40%, +9.55%"><i class="up" style="left:74.68%;top:1px"></i><i class="up" style="left:64.90%;top:8px"></i><i class="up" style="left:68.51%;top:15px"></i><i class="up" style="left:64.32%;top:1px"></i><i class="up" style="left:78.50%;top:8px"></i><i class="up" style="left:73.89%;top:15px"></i></span></td><td>6/6</td><td><b class="down">-6.6%</b></td><td>1/6</td></tr><tr><td>Eight tables</td><td>128</td><td><b class="up">+7.6%</b></td><td><span class="dots" role="img" aria-label="+10.38%, -2.20%, +6.07%, +5.81%, +9.05%, +11.91%" title="+10.38%, -2.20%, +6.07%, +5.81%, +9.05%, +11.91%"><i class="up" style="left:75.95%;top:1px"></i><i class="down" style="left:44.51%;top:8px"></i><i class="up" style="left:65.18%;top:15px"></i><i class="up" style="left:64.52%;top:1px"></i><i class="up" style="left:72.62%;top:8px"></i><i class="up" style="left:79.79%;top:15px"></i></span></td><td>5/6</td><td><b class="down">-1.3%</b></td><td>3/6</td></tr><tr><td>Eight tables</td><td>1,024</td><td><b class="up">+8.5%</b></td><td><span class="dots" role="img" aria-label="+6.50%, +7.00%, +11.79%, +11.94%, +6.80%, +9.91%" title="+6.50%, +7.00%, +11.79%, +11.94%, +6.80%, +9.91%"><i class="up" style="left:66.25%;top:1px"></i><i class="up" style="left:67.50%;top:8px"></i><i class="up" style="left:79.48%;top:15px"></i><i class="up" style="left:79.84%;top:1px"></i><i class="up" style="left:66.99%;top:8px"></i><i class="up" style="left:74.77%;top:15px"></i></span></td><td>6/6</td><td><b class="down">-3.3%</b></td><td>1/6</td></tr><tr><td>Eight tables</td><td>4,000</td><td><b class="up">+8.3%</b></td><td><span class="dots" role="img" aria-label="+9.03%, +10.35%, +9.27%, +5.22%, +7.61%, +0.86%" title="+9.03%, +10.35%, +9.27%, +5.22%, +7.61%, +0.86%"><i class="up" style="left:72.57%;top:1px"></i><i class="up" style="left:75.87%;top:8px"></i><i class="up" style="left:73.18%;top:15px"></i><i class="up" style="left:63.05%;top:1px"></i><i class="up" style="left:69.04%;top:8px"></i><i class="up" style="left:52.15%;top:15px"></i></span></td><td>6/6</td><td><b class="down">-3.5%</b></td><td>0/6</td></tr></tbody></table></div>
+<p class="fine">Each dot is one paired change in on-time GETs/s. The center line marks zero.
+The scale spans −20% to +20%. Hover over the dots to see the six changes in seed order.</p>
+<h2>Controls at 128 connections</h2><div class="scroll"><table><thead><tr><th>Ceiling and workload</th><th>Path</th><th>On time/s</th><th>Answer p99 µs</th><th>Wire p99 µs</th><th>No reply</th><th>CPU µs</th></tr></thead><tbody><tr class="block"><td>50k/s, mixed · one table</td><td>Rust</td><td>50,000</td><td>59</td><td>59</td><td>0.00%</td><td>19.62</td></tr><tr><td></td><td>Old eBPF</td><td>50,000</td><td>65</td><td>65</td><td>0.00%</td><td>12.98</td></tr><tr><td></td><td>New eBPF</td><td>50,000</td><td>64</td><td>64</td><td>0.00%</td><td>12.92</td></tr><tr class="block"><td>50k/s, mixed · eight tables</td><td>Rust</td><td>49,991</td><td>115</td><td>115</td><td>0.00%</td><td>19.87</td></tr><tr><td></td><td>Old eBPF</td><td>50,000</td><td>101</td><td>101</td><td>0.00%</td><td>18.33</td></tr><tr><td></td><td>New eBPF</td><td>50,000</td><td>93</td><td>93</td><td>0.00%</td><td>19.47</td></tr><tr class="block"><td>700k/s, all misses · one table</td><td>Rust</td><td>271,305</td><td>542</td><td>534</td><td>0.21%</td><td>3.68</td></tr><tr><td></td><td>Old eBPF</td><td>266,077</td><td>557</td><td>546</td><td>0.12%</td><td>3.76</td></tr><tr><td></td><td>New eBPF</td><td>268,204</td><td>521</td><td>490</td><td>0.10%</td><td>3.71</td></tr><tr class="block"><td>700k/s, all misses · eight tables</td><td>Rust</td><td>87,981</td><td>822</td><td>810</td><td>0.22%</td><td>11.34</td></tr><tr><td></td><td>Old eBPF</td><td>85,355</td><td>726</td><td>687</td><td>0.22%</td><td>11.69</td></tr><tr><td></td><td>New eBPF</td><td>88,430</td><td>712</td><td>664</td><td>0.14%</td><td>11.27</td></tr></tbody></table></div>
+<h2>What did the lookup itself cost?</h2>
+<p>These separate tests replay identical keys and read requests on CPU 2. Each trial checks
+40,960 results after warm-up. The interval ends at the value offset or miss and excludes TCP,
+payload reads and client pacing. A batch holds independent lookups. Lower cost is better.</p><input type="radio" name="cost" id="wcycles" class="toggle" checked><label for="wcycles">Cycles</label><input type="radio" name="cost" id="winstructions" class="toggle" ><label for="winstructions">Instructions</label><input type="radio" name="cost" id="wl2_misses" class="toggle" ><label for="wl2_misses">L2 misses</label><input type="radio" name="cost" id="wns" class="toggle" ><label for="wns">Time in ns, counters off</label><section class="work cycles"><h2>Cycles per lookup</h2><div class="scroll"><table><thead><tr><th>Tables</th><th>Batch</th><th>Rust</th><th>Old eBPF</th><th>New eBPF</th><th>New vs old</th><th>New vs Rust</th></tr></thead><tbody><tr class="block"><td>1</td><td>1</td><td>28,831</td><td>20,781</td><td>19,978</td><td><b class="up">-3.8%</b></td><td><b class="up">-30.7%</b></td></tr><tr><td>1</td><td>2</td><td>21,981</td><td>18,893</td><td>18,081</td><td><b class="up">-3.9%</b></td><td><b class="up">-17.4%</b></td></tr><tr><td>1</td><td>4</td><td>18,125</td><td>17,711</td><td>17,049</td><td><b class="up">-3.5%</b></td><td><b class="up">-5.8%</b></td></tr><tr><td>1</td><td>8</td><td>15,814</td><td>16,822</td><td>16,087</td><td><b class="up">-4.2%</b></td><td><b class="down">+2.0%</b></td></tr><tr><td>1</td><td>16</td><td>14,604</td><td>16,403</td><td>15,601</td><td><b class="up">-4.9%</b></td><td><b class="down">+6.7%</b></td></tr><tr class="block"><td>8</td><td>1</td><td>58,056</td><td>42,109</td><td>39,115</td><td><b class="up">-6.6%</b></td><td><b class="up">-32.2%</b></td></tr><tr><td>8</td><td>2</td><td>48,020</td><td>39,610</td><td>36,461</td><td><b class="up">-8.2%</b></td><td><b class="up">-24.1%</b></td></tr><tr><td>8</td><td>4</td><td>40,434</td><td>38,226</td><td>34,934</td><td><b class="up">-8.7%</b></td><td><b class="up">-13.9%</b></td></tr><tr><td>8</td><td>8</td><td>35,221</td><td>37,132</td><td>33,631</td><td><b class="up">-9.2%</b></td><td><b class="up">-4.5%</b></td></tr><tr><td>8</td><td>16</td><td>31,444</td><td>36,264</td><td>32,531</td><td><b class="up">-10.1%</b></td><td><b class="down">+3.8%</b></td></tr></tbody></table></div></section><section class="work instructions"><h2>Instructions per lookup</h2><div class="scroll"><table><thead><tr><th>Tables</th><th>Batch</th><th>Rust</th><th>Old eBPF</th><th>New eBPF</th><th>New vs old</th><th>New vs Rust</th></tr></thead><tbody><tr class="block"><td>1</td><td>1</td><td>20,447</td><td>24,774</td><td>20,913</td><td><b class="up">-15.6%</b></td><td><b class="down">+2.3%</b></td></tr><tr><td>1</td><td>2</td><td>18,193</td><td>23,939</td><td>20,087</td><td><b class="up">-16.1%</b></td><td><b class="down">+10.4%</b></td></tr><tr><td>1</td><td>4</td><td>17,013</td><td>23,644</td><td>19,796</td><td><b class="up">-16.3%</b></td><td><b class="down">+16.4%</b></td></tr><tr><td>1</td><td>8</td><td>16,210</td><td>23,331</td><td>19,486</td><td><b class="up">-16.5%</b></td><td><b class="down">+20.2%</b></td></tr><tr><td>1</td><td>16</td><td>15,779</td><td>23,159</td><td>19,315</td><td><b class="up">-16.6%</b></td><td><b class="down">+22.4%</b></td></tr><tr class="block"><td>8</td><td>1</td><td>41,902</td><td>60,026</td><td>43,919</td><td><b class="up">-26.8%</b></td><td><b class="down">+4.8%</b></td></tr><tr><td>8</td><td>2</td><td>38,610</td><td>58,979</td><td>42,883</td><td><b class="up">-27.3%</b></td><td><b class="down">+11.0%</b></td></tr><tr><td>8</td><td>4</td><td>36,313</td><td>58,519</td><td>42,427</td><td><b class="up">-27.5%</b></td><td><b class="down">+16.8%</b></td></tr><tr><td>8</td><td>8</td><td>34,474</td><td>58,027</td><td>41,936</td><td><b class="up">-27.7%</b></td><td><b class="down">+21.6%</b></td></tr><tr><td>8</td><td>16</td><td>33,240</td><td>57,676</td><td>41,586</td><td><b class="up">-27.9%</b></td><td><b class="down">+25.1%</b></td></tr></tbody></table></div></section><section class="work l2_misses"><h2>L2 misses per lookup</h2><div class="scroll"><table><thead><tr><th>Tables</th><th>Batch</th><th>Rust</th><th>Old eBPF</th><th>New eBPF</th><th>New vs old</th><th>New vs Rust</th></tr></thead><tbody><tr class="block"><td>1</td><td>1</td><td>19.9</td><td>17.1</td><td>15.8</td><td><b class="down">+1.6%</b></td><td><b class="up">-19.5%</b></td></tr><tr><td>1</td><td>2</td><td>18.3</td><td>21.2</td><td>18.7</td><td><b class="up">-9.4%</b></td><td><b class="down">+14.1%</b></td></tr><tr><td>1</td><td>4</td><td>17.0</td><td>20.0</td><td>19.6</td><td><b class="up">-3.3%</b></td><td><b class="down">+20.7%</b></td></tr><tr><td>1</td><td>8</td><td>17.1</td><td>21.1</td><td>23.4</td><td><b class="down">+5.4%</b></td><td><b class="down">+34.7%</b></td></tr><tr><td>1</td><td>16</td><td>18.0</td><td>21.5</td><td>19.8</td><td><b class="up">-2.0%</b></td><td><b class="down">+7.9%</b></td></tr><tr class="block"><td>8</td><td>1</td><td>41.4</td><td>25.4</td><td>26.7</td><td><b class="down">+2.4%</b></td><td><b class="up">-35.8%</b></td></tr><tr><td>8</td><td>2</td><td>34.4</td><td>29.9</td><td>29.7</td><td><b class="up">-1.0%</b></td><td><b class="up">-13.6%</b></td></tr><tr><td>8</td><td>4</td><td>26.4</td><td>32.4</td><td>32.3</td><td><b class="down">+0.5%</b></td><td><b class="down">+21.0%</b></td></tr><tr><td>8</td><td>8</td><td>28.9</td><td>39.6</td><td>36.3</td><td><b class="up">-6.9%</b></td><td><b class="down">+28.8%</b></td></tr><tr><td>8</td><td>16</td><td>32.5</td><td>38.2</td><td>36.5</td><td><b class="up">-1.6%</b></td><td><b class="down">+15.5%</b></td></tr></tbody></table></div></section><section class="work ns"><h2>Nanoseconds per lookup with counters off</h2><div class="scroll"><table><thead><tr><th>Tables</th><th>Batch</th><th>Rust</th><th>Old eBPF</th><th>New eBPF</th><th>New vs old</th><th>New vs Rust</th></tr></thead><tbody><tr class="block"><td>1</td><td>1</td><td>6,487</td><td>4,697</td><td>4,534</td><td><b class="up">-3.5%</b></td><td><b class="up">-30.1%</b></td></tr><tr><td>1</td><td>2</td><td>4,945</td><td>4,219</td><td>4,090</td><td><b class="up">-3.1%</b></td><td><b class="up">-17.4%</b></td></tr><tr><td>1</td><td>4</td><td>4,120</td><td>4,045</td><td>3,848</td><td><b class="up">-4.8%</b></td><td><b class="up">-6.3%</b></td></tr><tr><td>1</td><td>8</td><td>3,558</td><td>3,819</td><td>3,629</td><td><b class="up">-5.1%</b></td><td><b class="down">+2.1%</b></td></tr><tr><td>1</td><td>16</td><td>3,283</td><td>3,732</td><td>3,550</td><td><b class="up">-5.0%</b></td><td><b class="down">+7.6%</b></td></tr><tr class="block"><td>8</td><td>1</td><td>13,017</td><td>9,503</td><td>8,843</td><td><b class="up">-7.1%</b></td><td><b class="up">-31.8%</b></td></tr><tr><td>8</td><td>2</td><td>10,842</td><td>9,043</td><td>8,290</td><td><b class="up">-7.7%</b></td><td><b class="up">-23.7%</b></td></tr><tr><td>8</td><td>4</td><td>9,206</td><td>8,698</td><td>7,959</td><td><b class="up">-8.1%</b></td><td><b class="up">-13.6%</b></td></tr><tr><td>8</td><td>8</td><td>8,010</td><td>8,429</td><td>7,636</td><td><b class="up">-9.0%</b></td><td><b class="up">-4.3%</b></td></tr><tr><td>8</td><td>16</td><td>7,137</td><td>8,232</td><td>7,425</td><td><b class="up">-9.9%</b></td><td><b class="down">+4.1%</b></td></tr></tbody></table></div></section><p class="fine">The CPU counters include user and kernel execution. L2 misses combine
+instruction and data requests. Time comes from a separate run with counters disabled.</p>
+<h2>Same two reads, different search depth</h2>
+<p>Each key below needs one index page and one candidate read. Changing its position changes
+the number of comparisons. Each batch contains 16 lookups.</p><h2>Instructions per lookup</h2><div class="scroll"><table><thead><tr><th>Comparisons</th><th>Rust</th><th>Old eBPF</th><th>New eBPF</th><th>New vs old</th><th>New vs Rust</th></tr></thead><tbody><tr><td>1</td><td>6,153</td><td>7,396</td><td>7,348</td><td><b class="up">-0.6%</b></td><td><b class="down">+19.4%</b></td></tr><tr><td>3</td><td>6,246</td><td>8,449</td><td>7,625</td><td><b class="up">-9.8%</b></td><td><b class="down">+22.1%</b></td></tr><tr><td>6</td><td>6,360</td><td>10,037</td><td>8,023</td><td><b class="up">-20.1%</b></td><td><b class="down">+26.1%</b></td></tr><tr><td>8</td><td>6,436</td><td>11,095</td><td>8,288</td><td><b class="up">-25.3%</b></td><td><b class="down">+28.8%</b></td></tr><tr><td>10</td><td>6,513</td><td>12,150</td><td>8,555</td><td><b class="up">-29.6%</b></td><td><b class="down">+31.4%</b></td></tr></tbody></table></div><p>The increase between one comparison and ten averages
+<strong>528 instructions per extra comparison</strong> in the old eBPF code,
+<strong>134</strong> with unrolling and <strong>40</strong> in Rust.
+The new code no longer saves and restores the cursor between probes on the same page.</p>
+<footer>AMD Ryzen 9 5900HX · Linux 7.3.0-27-generic · warm ext4 in KVM · loopback TCP<br>
+TCP used one receiver, one query thread, three writers and six generators. Each TCP run warmed
+up for 1.2 s and measured for 1.2 s with a 2 ms deadline and counters disabled. This file embeds its data.</footer></main></html>

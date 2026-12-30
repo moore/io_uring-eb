@@ -13,11 +13,7 @@ use crate::wire::MAX_BODY;
 const MAGIC: &[u8; 8] = b"UKV1IDX\n";
 const ENTRY: u64 = 20; // u64 key, u64 offset, u32 length (big endian)
 
-#[derive(Clone, Copy, Debug)]
-pub struct Record {
-    pub offset: u64,
-    pub len: u32,
-}
+pub use lsm_reader::Record;
 
 pub struct Snapshot {
     pub data: File,

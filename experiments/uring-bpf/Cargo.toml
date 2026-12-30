@@ -1,0 +1,21 @@
+[package]
+name = "uring-search-fixture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+lsm-reader = { path = "../../lsm-reader" }
+
+[lib]
+path = "search.rs"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+
+[[bin]]
+name = "oracle"
+path = "oracle.rs"

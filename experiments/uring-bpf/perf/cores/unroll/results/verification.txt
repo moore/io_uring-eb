@@ -1,0 +1,81 @@
+--- 1 ---
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+libbpf: struct_ops kv_ops: member link not found in kernel, skipping it as it's set to zero
+UKV_BPF type=struct_ops xlated_bytes=11920 jited_bytes=6702 verified_insns=45678
+verification time 67355 usec
+stack depth max 288
+subprog 0 (lookup_loop) main insns_self 572 insns_total 572 stack 64
+subprog 1 (advance) global insns_self 45106 insns_total 45106 stack 216
+processed 45678 insns (limit 1000000) max_states_per_insn 10 total_states 1231 peak_states 395 mark_read 0
+
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_FIXTURE PASS
+--- 8 ---
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+libbpf: struct_ops kv_ops: member link not found in kernel, skipping it as it's set to zero
+UKV_BPF type=struct_ops xlated_bytes=12208 jited_bytes=6776 verified_insns=543357
+verification time 799275 usec
+stack depth max 352
+subprog 0 (lookup_loop) main insns_self 572 insns_total 572 stack 64
+subprog 1 (advance) global insns_self 542785 insns_total 542785 stack 280
+processed 543357 insns (limit 1000000) max_states_per_insn 15 total_states 10958 peak_states 536 mark_read 0
+
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_FIXTURE PASS
+--- unroll-compare ---
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+libbpf: struct_ops kv_ops: member link not found in kernel, skipping it as it's set to zero
+UKV_BPF type=struct_ops xlated_bytes=26640 jited_bytes=14424 verified_insns=433056
+verification time 586080 usec
+stack depth max 304
+subprog 0 (lookup_loop) main insns_self 572 insns_total 572 stack 64
+subprog 1 (advance) global insns_self 432484 insns_total 432484 stack 240
+processed 433056 insns (limit 1000000) max_states_per_insn 13 total_states 17546 peak_states 1339 mark_read 0
+
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_FIXTURE PASS
+--- limit ---
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+libbpf: struct_ops kv_ops: member link not found in kernel, skipping it as it's set to zero
+libbpf: prog 'lookup_loop': BPF program load failed: -E2BIG
+libbpf: prog 'lookup_loop': failed to load: -E2BIG
+libbpf: failed to load object '/lookup.bpf.o'
+BPF verifier:
+BPF program is too large. Processed 1000001 insn
+verification time 1367237 usec
+stack depth max 0
+subprog 0 (lookup_loop) main insns_self 475 insns_total 475 stack 64
+subprog 1 (advance) global insns_self 999526 insns_total 999526 stack 256
+processed 1000001 insns (limit 1000000) max_states_per_insn 12 total_states 17812 peak_states 468 mark_read 0
+
+UKV_FIXTURE FAIL
+--- flat ---
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+libbpf: struct_ops kv_ops: member link not found in kernel, skipping it as it's set to zero
+UKV_BPF type=struct_ops xlated_bytes=23936 jited_bytes=13406 verified_insns=452997
+verification time 583082 usec
+stack depth max 304
+subprog 0 (lookup_loop) main insns_self 475 insns_total 475 stack 64
+subprog 1 (advance) global insns_self 452522 insns_total 452522 stack 232
+processed 452997 insns (limit 1000000) max_states_per_insn 13 total_states 17551 peak_states 1248 mark_read 0
+
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_READS pages=6793 probes=5863 reads=12656 longest=128
+UKV_GROUP 16 passed
+UKV_FIXTURE PASS
+--- trace ---
+UKV_FIXTURE boot linux=7.3.0-27-generic arch=x86_64
+libbpf: struct_ops kv_ops: member link not found in kernel, skipping it as it's set to zero
+UKV_BPF type=struct_ops xlated_bytes=23816 jited_bytes=13350 verified_insns=452980
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_TRACE pages=6793 probes=5863 reads=12656 longest=128
+UKV_ERRORS bad_fd=ok eof=ok short_page=ok short_key=ok key_bounds=ok recovery=ok
+UKV_OVERLAP enters=1 ready_step=7 held_step=9 done_before_release=2
+UKV_YIELD returned_before_release=32 held_reads_before_release=1 resumed=ok
+UKV_FIXTURE PASS

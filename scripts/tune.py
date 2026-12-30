@@ -423,6 +423,40 @@ def check_samples(phases, samples, ms, size):
                       "accepted p99")
             else:
                 check(wire is None and answer is None, "latency without a reply")
+            if "answer_p50_us" in row:
+                lo, hi = row["answer_p50_us"], row["answer_p999_us"]
+                check((lo is None and hi is None) if answer is None else
+                      (lo is not None and hi is not None and 0 <= lo <= answer <= hi),
+                      "verified latency percentiles")
+
+
+def check_file_reads(config, plan, s, hits):
+    """Numeric fixtures have distinct eight-byte keys and no tombstones."""
+    tables = config.get("lsm_tables", 0)
+    check(0 <= tables <= 8 and tables == plan.get("lsm_tables", 0), "wrong index backend")
+    if not tables and "file_sqes" not in s:
+        return  # Archives from before separate file ring counters.
+    check(s["searches"] == (s["completed"] if tables else 0), "search count")
+    check(s["key_reads"] == (hits if tables else 0) and s["tombstones"] == 0,
+          "numeric key comparisons")
+    check(s["searches"] <= s["tables_visited"] <= tables * s["searches"] and
+          s["tables_visited"] <= s["index_pages"] <= 14 * s["tables_visited"], "page visits")
+    check(int(bool(s["searches"])) <= s["max_searches"] <= min(s["searches"], s["max_reads"]),
+          "active searches")
+    if tables and config["case"][4] == 1:
+        # The generator always misses just above the largest key. After
+        # page zero the right-hand search range halves on every step.
+        rows, extra = divmod(config["records"], tables)
+        page_counts = [((rows + (i < extra)) * 16 + 32 + 4095) // 4096 for i in range(tables)]
+        visits = sum(pages.bit_length() for pages in page_counts)
+        check(not hits and s["tables_visited"] == s["completed"] * tables and
+              s["index_pages"] == s["completed"] * visits, "all-miss traversal")
+    logical = s["file_reads"] + s["index_pages"] + s["key_reads"]
+    check(logical <= s["file_sqes"] == s["file_cqes"] and
+          bool(logical) == bool(s["file_enters"]), "file ring accounting")
+    minimum = s["file_reads"] * config["case"][3] + s["index_pages"] * 4096
+    check(minimum + s["key_reads"] * 16 <= s["file_bytes"] <= minimum + s["key_reads"] * 264,
+          "file bytes")
 
 
 def validate(d):
@@ -447,6 +481,7 @@ def validate(d):
     check(s["completed"] == s["admitted"] == a["retired"] ==
           c["verified_hits"] + c["verified_misses"], "lost reply")
     check(s["file_reads"] == (c["verified_hits"] if size else 0), "read count")
+    check_file_reads(d["config"], plan, s, c["verified_hits"])
     check(s["rejected_full"] + s["expired_on_arrival"] == c["unanswered"] ==
           sum(p["unanswered"] for p in phases), "unanswered")
     check(s["received"] == s["completed"] + c["unanswered"], "credits")
@@ -458,7 +493,8 @@ def validate(d):
         check(plan["frame_bytes"] == size + 13 and 2 <= plan["buffers"] <= 2048 and
               plan["frame_bytes"] * plan["buffers"] <= budget, "response memory")
         check(1 <= plan["per_connection"] <= plan["buffers"] // 2, "stream bound")
-        check(s["max_reads"] <= s["max_buffers"] <= s["allocated_buffers"] <= plan["buffers"],
+        check(s["max_buffers"] <= s["allocated_buffers"] <= plan["buffers"] and
+              (plan.get("lsm_tables", 0) or s["max_reads"] <= s["max_buffers"]),
               "response pool accounting")
         check(plan["preallocate"] <= s["allocated_buffers"], "lost payload buffers")
         check(s["max_outstanding"] <= a["ceiling"] == plan["channel_capacity"],
@@ -523,6 +559,12 @@ def trial(config, client, binary, fixture):
                 os.sched_setaffinity(int(task.name), {cpu})
         affinity = [sorted(os.sched_getaffinity(int(task.name))) for task in server_threads]
         check_placement(config, hello.get("tuning", {}), len(server_threads), affinity)
+        # The LSM validation pass reads every record header. Evict only the
+        # private generated fixture after that pass for a storage-dependent start.
+        if config.get("cache") == "evicted":
+            with (fixture if fixture.is_file() else fixture / "records.bin").open("rb") as f:
+                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        ready_bytes = read_bytes(srv.pid)
         bench = [client, "bench", "--addr", hello["listen"], "--connections", str(n),
                  "--generators", str(g), "--bytes", str(b), "--records", str(config["records"]),
                  "--rates", ",".join(map(str, rates)), "--miss-every", str(miss),
@@ -558,6 +600,7 @@ def trial(config, client, binary, fixture):
     row, *bins = map(json.loads, raw.splitlines())
     data = dict(config=config, startup_us=startup_us, client_ready_ms=client_ready_ms,
                 hello=hello, disk_bytes=disk, sample_read_bytes=disk - initial_bytes,
+                runtime_read_bytes=disk - ready_bytes,
                 rss_kib=rss, server=json.loads(final),
                 client=row, cpu=[a, z], server_affinity=affinity, epoch=epoch,
                 phases=[v for v in bins if v["kind"] == "phase"],
@@ -605,7 +648,17 @@ def summarize(d):
     start = d["hello"].get("tuning", {})
     pool = start.get("buffers")
     trace = a.get("recent", [])
+    file_ops = ("tables_visited", "index_pages", "key_reads", "file_reads",
+                "file_sqes", "file_cqes", "file_enters", "file_bytes")
+    per_get = {k + "_per_get": s[k] / s["completed"] if k in s and s["completed"] else None
+               for k in file_ops}
     return dict(case=cfg["name"], variant=cfg["variant"], seed=cfg["seed"],
+                p50_us=p.get("answer_p50_us"), p999_us=p.get("answer_p999_us"),
+                verified_s=completion_rate, hits=p["hits"], misses=p["misses"],
+                timeouts=p["timeouts"], lsm_tables=start.get("lsm_tables", 0),
+                peak_searches=s.get("max_searches"), **per_get,
+                runtime_read_bytes=d.get("runtime_read_bytes"),
+                **{f"cpu_writer_{i+1}": cpu[i+2] if i+2 < len(cpu) else None for i in range(8)},
                 timely=p["goodput"], p99_us=p["answer_p99_us"], sent=p["send_rate"],
                 wire_p99_us=p.get("wire_answer_p99_us"),
                 timeout_pct=100 * p["timeouts"] / max(1, p["sent"]),

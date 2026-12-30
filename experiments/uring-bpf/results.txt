@@ -1,0 +1,8 @@
+UKV_FIXTURE boot linux=7.4.0 arch=x86_64
+UKV_BPF type=struct_ops xlated_bytes=11816 jited_bytes=6539 verified_insns=44993
+UKV_SEARCH cases=1170 enters=1170 hits=975 misses=185 tombstones=2 corrupt=8
+UKV_TRACE pages=6793 probes=5863 reads=12656 longest=128
+UKV_ERRORS bad_fd=ok eof=ok short_page=ok short_key=ok key_bounds=ok recovery=ok
+UKV_OVERLAP enters=1 ready_step=7 held_step=9 done_before_release=2
+UKV_YIELD returned_before_release=32 held_reads_before_release=1 resumed=ok
+UKV_FIXTURE PASS

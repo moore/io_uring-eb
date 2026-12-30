@@ -1,0 +1,2 @@
+suite,instructions,expected,small_misses_per_load,large_misses_per_load
+lookup-unroll-flat-1,10024879,10000000,0.001179,1.023778

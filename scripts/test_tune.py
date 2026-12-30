@@ -2,9 +2,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from tune import (CASES, SMT_CASES, check_history, check_limits, check_overrides, check_placement,
-                  check_samples, check_writer_plan, map_ids, mapped_placement, placement, reached,
-                  run, scheduling, send_paths, server_map, service_threads, stream_counts, transitions)
+from types import SimpleNamespace
+
+from lsm_baseline import schedule
+from tune import (CASES, SMT_CASES, check_file_reads, check_history, check_limits, check_overrides,
+                  check_placement, check_samples, check_writer_plan, map_ids, mapped_placement,
+                  placement, reached, run, scheduling, send_paths, server_map, service_threads,
+                  stream_counts, transitions)
 from tune_report import compare, medians, report
 
 
@@ -98,6 +102,48 @@ class Comparison(unittest.TestCase):
             with self.assertRaises(ValueError):
                 send_paths(dict(stats, **change))
 
+    def test_file_search_credits_include_misses_and_preserve_hash_accounting(self):
+        config = dict(case=CASES["fan"], lsm_tables=2)
+        plan = dict(lsm_tables=2)
+        # Two independent searches, one hit. Three pages, one key, one payload.
+        row = dict(completed=2, searches=2, max_searches=2, max_reads=2, tables_visited=3,
+                   index_pages=3, key_reads=1, file_reads=1, file_enters=3, file_sqes=5,
+                   file_cqes=5, file_bytes=4*4096+264, tombstones=0)
+        check_file_reads(config, plan, row, 1)
+        for field, value in [("searches", 1), ("tables_visited", 5), ("key_reads", 2),
+                             ("max_searches", 3), ("file_cqes", 4), ("file_bytes", 0)]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check_file_reads(config, plan, dict(row, **{field: value}), 1)
+        with self.assertRaisesRegex(ValueError, "backend"):
+            check_file_reads(config, dict(lsm_tables=1), row, 1)
+        # 4 x 1024 records. Each miss visits pages 0, 3 and 4 in all four tables.
+        misses = dict(lsm_tables=4, case=CASES["miss"], records=4096)
+        probe = dict(row, tables_visited=8, key_reads=0, file_reads=0, index_pages=24,
+                     file_sqes=24, file_cqes=24, file_bytes=24*4096)
+        check_file_reads(misses, misses, probe, 0)
+        with self.assertRaisesRegex(ValueError, "all-miss"):
+            check_file_reads(misses, misses, dict(probe, index_pages=23), 0)
+        # An all-miss hash trial never needs the file ring.
+        check_file_reads(dict(case=CASES["miss"]), {}, dict(dict.fromkeys(row, 0), completed=5), 0)
+
+    def test_lsm_schedule_matches_input_load_and_reverses_the_second_pass(self):
+        args = SimpleNamespace(pairs=2, seed=17, ms=1000, generators=2, cpu_map="0,2,4",
+                               records=[4096], connections=[128], cache=["warm", "evicted"])
+        trials = list(schedule(args, [[0, 1], [2, 3], [4, 5], [6, 7]], "binary"))
+        self.assertEqual(len(trials), 30)
+        for first, second in zip(trials[:15], reversed(trials[15:])):
+            self.assertEqual(first, dict(second, seed=17))
+            self.assertEqual(first["cpus"], [[0, 2, 4], [6, 7]])
+            self.assertEqual(len(first["case"][-1]), 1 if first["cache"] == "evicted" else 2)
+        for i in range(0, 30, 5):
+            group = trials[i:i+5]
+            self.assertEqual({x["lsm_tables"] for x in group}, {0, 1, 2, 4, 8})
+            self.assertTrue(all(x["case"] == group[0]["case"] for x in group))
+        a, b = self.group([100]), self.group([101])
+        b[0][1]["cache"] = "evicted"
+        with self.assertRaisesRegex(ValueError, "cache"):
+            compare(a, b)
+
     def test_samples_keep_late_answers_and_timing_gaps_visible(self):
         row = dict(ms=100, start_ms=0, phase=0, load=100, hits=0, misses=0, late=1, sent=1,
                    unanswered=0, goodput=0, useful_bytes=0, answer_p99_us=2100,
@@ -105,6 +151,9 @@ class Comparison(unittest.TestCase):
         quiet = dict(row, start_ms=100, sent=0, late=0, answer_p99_us=None, wire_answer_p99_us=None)
         phase = dict(row, ms=200)
         check_samples([phase], [row, quiet], 200, 64)
+        with self.assertRaisesRegex(ValueError, "verified latency"):
+            check_samples([phase], [dict(row, answer_p50_us=2101, answer_p999_us=2110), quiet],
+                          200, 64)
         with self.assertRaisesRegex(ValueError, "missing or out-of-order"):
             check_samples([phase], [row], 200, 64)
         with self.assertRaisesRegex(ValueError, "accepted p99"):

@@ -1,4 +1,5 @@
 //! Real loopback and io_uring checks. Run with cargo test -- --include-ignored.
+mod lsm_lookup;
 use super::*;
 use crate::{Cli, Command, fixture};
 use crate::{
@@ -75,7 +76,7 @@ fn req(id: u64, key: u64) -> Request {
 // disconnect assertions. Tests that call run() use all live threads.
 impl Server {
     fn admit(&mut self, id: usize, req: Request) -> Result<()> {
-        self.front.admit(id, req, &self.shared)
+        self.front.admit(id, req, 0..0, &self.shared)
     }
 
     fn dispatch(&mut self) -> Result<()> {
@@ -625,7 +626,10 @@ fn short_read_seen_before_output_resubmits_without_another_arrival() -> Result<(
     let _peer = connect(&s)?;
     s.front.accept()?;
     // Simulate a truncated snapshot. Only 63 of 64 bytes remain.
-    s.worker.index.get_mut(&3).unwrap().offset += 1;
+    let Index::Hash(index) = &mut s.worker.index else {
+        unreachable!()
+    };
+    index.get_mut(&3).unwrap().offset += 1;
     s.admit(0, req(1, 3))?;
     s.dispatch()?;
     for _ in 0..2 {

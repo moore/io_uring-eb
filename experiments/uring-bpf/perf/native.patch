@@ -1,0 +1,55 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -38,7 +38,24 @@
+     },
+ }
+ 
++static NATIVE_MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++
+ fn main() -> Result<()> {
++    use std::ffi::{CStr, CString};
++    use std::os::unix::ffi::OsStrExt;
++    unsafe extern "C" {
++        fn native_start(exe: *const libc::c_char, serving: libc::c_int) -> *const libc::c_char;
++    }
++    let mut args = std::env::args_os();
++    let exe = CString::new(args.next().expect("missing argv[0]").as_bytes())?;
++    let serving = args.next().is_some_and(|s| s == "serve");
++    // SAFETY: the first startup call receives a valid C string. It returns
++    // either null or a static literal and clears capabilities before returning.
++    let name = unsafe { native_start(exe.as_ptr(), serving.into()) };
++    if !name.is_null() {
++        let s = unsafe { CStr::from_ptr(name) }.to_str()?;
++        NATIVE_MODE.set(s.to_owned()).unwrap();
++    }
+     let cli = Cli::try_parse().unwrap_or_else(|mut error| {
+         use clap::error::{ContextKind, ContextValue, ErrorKind};
+         if error.kind() == ErrorKind::UnknownArgument
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -311,6 +311,8 @@
+             let result = if reports.iter().count() == count {
+                 let hello = serde_json::json!({
+                     "listen": self.front.listener.local_addr()?,
++                    "pid": std::process::id(),
++                    "lookup": crate::NATIVE_MODE.get(),
+                     "tuning": self.front.plan
+                 });
+                 writeln!(io::stdout(), "{hello}")?;
+--- a/src/server/worker/bpf.rs
++++ b/src/server/worker/bpf.rs
+@@ -1,4 +1,4 @@
+-//! Guest-only adapter. A batch never waits for another client to fill a lane.
++//! Native adapter. A batch never waits for another client to fill a lane.
+ //! A call drains its own search CQEs, then normal payload I/O and writers resume.
+ use super::*;
+ 
+@@ -34,7 +34,7 @@
+ 
+ impl Worker {
+     pub(in crate::server) fn open_bpf(&mut self) -> Result<()> {
+-        let Ok(mode) = std::env::var("UKV_LOOKUP") else {
++        let Some(mode) = crate::NATIVE_MODE.get() else {
+             return Ok(());
+         };
+         let Index::Lsm(runs) = &self.index else {

@@ -1,0 +1,5 @@
+# Preserve byte-for-byte replays, including CRLF emitted by CSV and guest consoles.
+*.csv -text whitespace=cr-at-eol
+verification.txt -text whitespace=cr-at-eol
+# A unified diff represents an unchanged empty line with a single space.
+*.patch -text whitespace=-blank-at-eol,-blank-at-eof

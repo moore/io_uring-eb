@@ -12,8 +12,8 @@ past the client deadline.
 
 ## One connection, two GETs
 
-We sent a 52-byte write over a single TCP connection to a snapshot with
-4,096 records of 4 KiB each. ID 12 asked for key 783. ID 20 asked for
+We sent a 52-byte write over a single TCP connection to a hash fixture
+with 4,096 records of 4 KiB each. ID 12 asked for key 783. ID 20 asked for
 key 4096, just past the end. We received the 13-byte miss for ID 20
 first, followed by the 4,109-byte hit for ID 12. The table shows the
 case where the file read is still pending at the first socket write.
@@ -37,6 +37,67 @@ offset and sends only the receipt for the miss.
 A successful server write means the local socket accepted bytes. The
 client still has to receive and verify the reply. A later GET can
 finish first, so clients correlate replies by ID.
+
+## Searching sorted tables
+
+A [single-file snapshot](SPEC.md#static-lsm-file) changes the lookup
+step. Before listening, the server uses positional reads to validate
+the chain and each indexed record. It keeps the file open and retains
+the file header. This pass can populate the Linux page cache.
+
+After admission the job owns the key. Eight-byte keys fit inline.
+Other LSM keys use exactly the received length in a separate allocation.
+There is still **one job and one receipt per GET**. Both builds use
+the same [Rust search](lsm-reader/src/lib.rs). Each read ring registers
+the immutable snapshot once, then addresses it as fixed file 0.
+
+1. Start at the newest table. Read its first 4 KiB index page through
+   the file ring. It includes the pointer to the next table.
+2. Compare the query with the first and last keys on the page. If the
+   query falls outside, exclude that page and those beyond it in the
+   same direction. Read the middle page of the surviving range.
+3. If the query falls inside, binary search the remaining slots on
+   that same page. Equal prefixes at any step require a record read
+   of up to 264 bytes for metadata and the full key. Keep the page
+   while waiting. A matching tombstone ends the search with a miss.
+   A table with no exact match passes the search to the next table.
+4. A nonempty hit enters the existing payload path. If response
+   buffers are busy, keep the resolved offset and length until a
+   buffer returns. An empty hit or a miss needs only a reply header.
+
+Every completion advances one search. Independent searches submit
+their next reads together. A single search has at most one read in
+flight and never rereads a discarded index page.
+
+The default [userspace driver](src/server/worker/runs.rs) uses the
+payload ring for traversal as well. The worker reuses
+a pair of scratch allocations per concurrent traversal. The page and
+key buffers cost at most 4,360 bytes of requested storage per slot,
+separate from the response pool. Only the buffer for the current
+read moves into the ring. Disconnects stop further work on that GET
+when observed. An outstanding read still owns its buffer through its
+last completion.
+
+The [eBPF driver](src/server/worker/ebpf.rs) uses a second, single-issuer
+ring for traversal. The pinned query thread attaches the embedded
+program before the receiver announces readiness. It stages at most 16
+admitted GETs, then enters the ring when the group fills or the worker
+runs out of dispatchable work for this turn. It never waits for a new
+arrival. The program can handle 16 starts or completions per callback,
+submit the ready reads together and consume immediate completions.
+One enter can run several callbacks.
+
+The caller waits for the whole group, then checks each result and queues
+nonempty hits on the shared payload path. A slow page read can therefore
+delay other keys in the group. Disconnects during search are observed on
+return. A short index read or corrupt lookup closes the affected peer.
+A broken ring invariant stops the server. The [bridge](src/server/worker/ebpf.c)
+copies keys into the ring region and keeps page and candidate scratch
+there. A staged job reserves one read slot, as does a resolved hit
+waiting for a response buffer. Neither can be dispatched a second time.
+
+See the [matched TCP runs](experiments/uring-bpf/perf/server/README.md)
+for the number of file operations and kernel entries per completed GET.
 
 ## When the server reads time
 
@@ -203,8 +264,9 @@ timer drives admission.
 | Query worker | Index lookup and `io_uring` file reads | Read ring completion, new jobs, returned buffers or cancellation |
 | Writer | Direct vectored write or a group of `io_uring` socket sends | New replies or a previously blocked socket becoming writable |
 
-The query worker registers the file ring descriptor with its
-[reactor](src/net.rs). Writers reap a submitted send group directly
+The query worker watches the shared file ring descriptor in its
+[reactor](src/net.rs). The optional eBPF search ring drains within the
+query thread's system call. Writers reap a submitted send group directly
 from their send ring before returning to the idle path. Shutdown can
 wake all three roles through their event descriptors.
 
@@ -234,7 +296,9 @@ only empty values needs no initial allocation. Empty hits and misses
 use inline headers. The budget covers the pooled frames alone.
 
 The file ring has space for the smaller of the buffer and channel
-capacities. An empty-only snapshot uses a single entry. Initially allow
+capacities. An empty-only hash fixture uses a single entry. An LSM
+still needs index reads for misses and empty hits. Resolved LSM hits
+waiting for a response buffer retain their depth slots. Initially allow
 half of the starting GETs to be reading at once, rounded up. The worker
 observes the pending reads plus deferred work with available buffers.
 The [read limit](src/server/width.rs) grows when there is excess demand
@@ -434,7 +498,7 @@ window before a submission is possible is measured separately.
 | `timeouts` | Late replies plus requests unanswered after the final drain. |
 | `late`, `unanswered` | Verified late answers and IDs without a reply after the final drain, respectively. |
 | `p50_us`, `p99_us`, `p999_us` | Submission to complete answer for timely hits and misses. |
-| `answer_p99_us` | All verified hits and misses including late ones, with pacing. |
+| `answer_p50_us`, `answer_p99_us`, `answer_p999_us` | All verified hits and misses including late ones, with pacing. |
 | `wire_answer_p99_us` | Same answers, measured from socket write to complete reply. |
 | `paced_gets`, `pacing_ns` | Sent GETs delayed by pacing and their combined delay. |
 | `window_wait_pct` | Share of virtual-client time waiting for room or a scheduled backoff to finish. |

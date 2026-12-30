@@ -1,6 +1,7 @@
 mod admission;
 mod client;
 mod fixture;
+mod lsm;
 mod net;
 mod server;
 mod transfer;
@@ -19,12 +20,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Fetch one numeric fixture key.
+    /// Fetch a numeric fixture key or a byte key in hex.
     Get(client::Get),
     /// Generate verified GETs as send windows allow and emit JSON lines.
     Bench(client::Bench),
     /// Serve TCP GETs on separate receive, query and write threads.
     Serve(server::Config),
+    /// Build a single immutable file of sorted runs, newest first.
+    LsmBuild(lsm::Build),
     /// Generate a new directory of immutable test records, with keys 0..records.
     Build {
         dir: PathBuf,
@@ -67,6 +70,7 @@ fn main() -> Result<()> {
         Command::Get(cfg) => client::get(cfg),
         Command::Bench(cfg) => client::bench(cfg),
         Command::Serve(cfg) => server::serve(cfg),
+        Command::LsmBuild(cfg) => lsm::build(cfg),
         Command::Build {
             dir,
             records,

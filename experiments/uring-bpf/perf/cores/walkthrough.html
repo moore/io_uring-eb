@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Follow one GET through io_uring and eBPF</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#163238;background:#f6f5f0;font:16px/1.55 system-ui,sans-serif;
+font-variant-numeric:tabular-nums;--sea:#006c63;--ink:#163238;--rust:#a23d1d;--line:#d1ded9}
+main{max-width:980px;margin:auto;padding:40px 26px 54px}h1,h2,h3,p{margin:0}
+h1,h2{line-height:1.15;letter-spacing:-.035em}h1{font-size:clamp(33px,5vw,54px);margin:14px 0 16px}
+h2{font-size:clamp(23px,3.5vw,30px);margin:30px 0 10px}h3{font-size:17px}p{margin:6px 0 12px;max-width:830px}
+p,footer{color:#385456}.intro{font-size:18px}code,b,strong{color:var(--ink)}
+code{font:600 .93em ui-monospace,monospace}
+.tag,small,dt{font:600 12px/1.4 ui-monospace,monospace;letter-spacing:.065em;text-transform:uppercase}
+.tag{color:var(--sea)}.stage{display:grid;grid-template-columns:132px 1fr;gap:15px;padding:14px 18px;
+border-bottom:1px solid var(--line)}.stage:last-child{border-bottom:0}.stage p{margin:0}
+.stage small{color:var(--sea);padding-top:4px}.stage:nth-child(2),.stage:nth-child(3){background:#edf5f2}
+.stage:first-child small,.stage:last-child small{color:#425975}
+.card,.flow{border-radius:12px;border:1px solid var(--line);background:white;overflow:hidden}
+.flow{margin:21px 0}.card{padding:22px;margin-top:16px}fieldset{border:0;margin:0;padding:0}legend{font-weight:650;margin-bottom:6px}
+input{position:absolute;opacity:0;width:1px;height:1px}button,label{display:inline-block;cursor:pointer;background:white;
+border-radius:6px;border:1px solid #99aca6;font:600 15px system-ui,sans-serif;color:var(--ink);padding:9px 14px}
+label{margin:0 5px 5px 0}input:checked+label{background:var(--ink);color:white;border-color:var(--ink)}
+button:focus-visible,input:focus-visible+label,summary:focus-visible{outline:3px solid #d87545;outline-offset:2px}
+button:disabled{cursor:default;color:#839490;background:#f5f6f4}.slots{display:grid;grid-template-columns:repeat(8,1fr);gap:6px}
+.slots button{font-size:19px;padding:9px 0;background:#f5f9f7}.slots button[aria-pressed=true]{background:var(--sea);color:white}
+.slots button i{display:block;font-size:12px;font-style:normal;font-weight:500}.slots button.end{box-shadow:inset 0 -4px #db7146}
+.guide,.hint,footer{font-size:14px}.hint{margin:15px 0 6px}.guide{margin:9px 0 14px;color:var(--rust)}
+#explain{min-height:110px;background:#f1f6f4;border-radius:8px;padding:15px 18px}#explain p{margin:5px 0 0}
+.nav{display:flex;align-items:center;gap:12px;margin:12px 0 14px}.nav span{flex:1;text-align:center;font-size:14px}
+dl{display:grid;grid-template-columns:repeat(4,1fr);margin:18px 0 0;border-top:1px solid var(--line);padding-top:16px;gap:10px}
+dd{font-size:28px;font-weight:680;margin:0}dt{color:#48615e}dl div:first-child dd{color:var(--rust)}
+details{margin-top:20px}summary{cursor:pointer;font-weight:600}footer{border-top:1px solid var(--line);margin-top:28px;padding-top:13px}
+@media(max-width:710px){main{padding:24px 15px}.stage{grid-template-columns:1fr;gap:4px;padding:12px 15px}
+.card{padding:14px}.slots{grid-template-columns:repeat(4,1fr)}dl{grid-template-columns:1fr 1fr}label,button{padding:9px 11px}
+.intro{font-size:16px}#explain{min-height:156px}.nav{gap:5px}.nav span{font-size:13px}}
+</style>
+</head>
+<body><main>
+<div class="tag">One lookup &nbsp; / &nbsp; Rust + io_uring</div>
+<h1>How the kernel finds key 4</h1>
+<p class="intro">The server wants to find the value’s location in a file. In the ordinary server, a Rust
+thread decides what to read next. In the experiment, that same decision runs as Rust compiled
+to eBPF inside the kernel. A small C callback connects it to io_uring.</p>
+<div class="flow">
+<div class="stage"><small>Server thread</small><p><strong>Pass in the key.</strong> The worker copies key 4 into
+a slot in memory shared with its search ring. It calls <code>io_uring_enter</code> once.</p></div>
+<div class="stage"><small>Kernel · read 1</small><p><strong>Get the index page.</strong> The search asks for 4,096 bytes at
+file offset 4,096. The callback submits a read. When it completes, the search can inspect all
+254 entries on the page.</p></div>
+<div class="stage"><small>Kernel · read 2</small><p><strong>Confirm the key.</strong> The eight comparisons below identify
+a possible match. The callback reads 264 bytes at offset 90,176 so the search can check the
+record header and full key. It reports a hit and the value’s offset and length.</p></div>
+<div class="stage"><small>Server thread</small><p><strong>Get the value.</strong> The worker receives offset 90,192 and length
+4,096. It queues the value read on its usual file ring. A writer sends the result. The search
+benchmark ends before this value read.</p></div>
+</div>
+<h2>What happens between the two reads?</h2>
+<p>In this one-table file, slot 0 holds key 0 and slot 253 holds key 253. The search checks
+both ends of the page, then repeatedly halves the remaining range. All eight comparisons use
+the page already in memory.</p>
+<div class="card">
+<fieldset><legend>How many prefix comparisons can one search call do?</legend>
+<input type="radio" name="limit" value="1" id="one"><label for="one">1 · previous</label>
+<input type="radio" name="limit" value="4" id="four"><label for="four">Up to 4</label>
+<input type="radio" name="limit" value="8" id="eight"><label for="eight">Up to 8</label>
+<input type="radio" name="limit" value="10" id="ten" checked><label for="ten">Up to 10 · current</label>
+</fieldset>
+<p class="hint">Select a slot in the order the search visits it.</p>
+<div class="slots" id="slots" role="group" aria-label="Slots compared in order"></div>
+<p class="guide" id="guide"></p>
+<div id="explain" aria-live="polite"><h3 id="slot"></h3><p id="action"></p></div>
+<div class="nav"><button id="prev">Previous</button><span id="position"></span><button id="next">Next</button></div>
+<dl>
+<div><dt>Extra cursor saves</dt><dd id="saves"></dd></div>
+<div><dt>Search calls</dt><dd id="calls"></dd></div>
+<div><dt>Lookup reads</dt><dd>2</dd></div>
+<div><dt>Kernel entries</dt><dd>1</dd></div>
+</dl>
+<p class="hint">Totals for this GET. Search calls include one to start and one to verify the full key.
+The two saves needed for the reads are excluded from the extra saves.</p>
+</div>
+<h2>Why save anything?</h2>
+<p>When the callback submits a read, it can return to io_uring and handle another lookup while
+the read completes. Local variables disappear on return. Each lookup therefore has a <b>cursor</b>,
+a 72-byte record of which table, page and range to search next. The key and page bytes stay in
+their own buffers.</p>
+<p>The previous code also saved the cursor between comparisons on the same page.
+It immediately called the search function again, which restored and validated the fields.
+The unrolled version can check two edges and eight interior entries before it needs more data.
+Key 4 takes eight probes. Key 1 would use all ten. Select the previous version above to see the extra saves.</p>
+<details><summary>What if the key is elsewhere?</summary>
+<p>The search can request another index page, follow the next table, or finish with a miss.
+Each GET has its own slot and at most one dependent read outstanding. The grouped experiment
+runs up to 16 independent GETs in one kernel entry. They can take different paths and finish
+in different orders. The worker gets the group back when its last search finishes.</p></details>
+<footer>Worked example from the 4,096-record numeric fixture. Slot order and offsets were checked
+by replaying the Rust code used for eBPF on x86-64. This illustration needs no server or data files.</footer>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const slots = [0,253,127,64,32,16,8,4];
+let i = 2;
+for (const [n, slot] of slots.entries()) {
+  const b = document.createElement('button');
+  b.innerHTML = '<i>Slot</i>'+slot;
+  b.onclick = () => {i=n; draw()};
+  el('slots').append(b);
+}
+function draw() {
+  const step = Number(document.querySelector('input:checked').value);
+  const saves = Math.ceil(slots.length/step)-1;
+  const end = n => n<7 && (n+1)%step===0;
+  for (const [n, b] of Array.from(el('slots').children).entries()) {
+    b.classList.toggle('end',end(n));
+    b.setAttribute('aria-pressed',String(i===n));
+    b.setAttribute('aria-label','Slot '+slots[n]+(end(n)?', save and resume':''));
+  }
+  el('guide').textContent = saves ? 'An orange line marks a cursor save and immediate restart on this page.'
+                                  : 'All eight comparisons finish in one call. No intermediate save is needed.';
+  el('prev').disabled = i===0;
+  el('next').disabled = i===7;
+  el('position').textContent = 'Comparison '+(i+1)+' of 8';
+  el('saves').textContent = saves;
+  el('calls').textContent = saves+3;
+  const rest = i===0 ? 'The search checks the last slot to see whether key 4 is on this page.'
+                     : 'The remaining slots are 1 through '+(slots[i]-1)+'.';
+  el('slot').textContent = i===7 ? 'Slot 4 matches the eight-byte prefix.'
+    : (i===0 ? 'Key 4 is larger than key 0.' : 'Key 4 is smaller than key '+slots[i]+'.');
+  el('action').textContent = i===7
+    ? 'Save the cursor and request the candidate record. The next call checks the full key after the read finishes.'
+    : rest + (end(i)
+      ? ' Save the cursor with slot '+slots[i+1]+' next. Return COMPARE. The callback immediately calls the search again to restore that state.'
+      : ' Continue to slot '+slots[i+1]+' in the same function call, keeping the bounds in local variables.');
+}
+el('prev').onclick = () => {if (i>0) {i--; draw()}};
+el('next').onclick = () => {if (i<7) {i++; draw()}};
+document.querySelectorAll('input').forEach(r => r.onchange=draw);
+draw();
+</script>
+</body></html>
