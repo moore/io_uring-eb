@@ -140,7 +140,7 @@ def prepare(run, cases, fs, executables=WORK, group_object=None, *, previous=Fal
     return pack(run, files, binaries, fs, env)
 
 
-def pack(run, files, binaries, fs="ext4", env=None):
+def pack(run, files, binaries, fs="ext4", env=None, *, fs_mib=128):
     """Pack the guest binaries and observations plan without attaching a host disk."""
     for p in binaries:
         for line in sp.check_output(["ldd", p], env=env, text=True).splitlines():
@@ -158,7 +158,7 @@ def pack(run, files, binaries, fs="ext4", env=None):
         # Blank temporary filesystem in the initramfs, no host disk passed to QEMU.
         blank = run/"empty.ext4"
         with blank.open("xb") as f:
-            f.truncate(128 << 20)
+            f.truncate(fs_mib << 20)
         sp.run(["/usr/sbin/mkfs.ext4", "-q", "-b", "4096", "-O", "^has_journal",
                 "-E", "lazy_itable_init=0,nodiscard", blank], check=True)
         files["/empty.ext4"] = blank

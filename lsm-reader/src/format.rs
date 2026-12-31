@@ -198,6 +198,22 @@ impl Entry {
         max_value: u32,
     ) -> Option<(&[u8], Option<Record>)> {
         let b = buf.get(..usize::from(self.read_len))?;
+        self.decode(b, table, max_value)
+    }
+
+    pub(super) fn parse_record(
+        self,
+        bytes: &[u8],
+        table: Table,
+        max_value: u32,
+    ) -> Option<(&[u8], Option<Record>)> {
+        let (key, value) = self.decode(bytes, table, max_value)?;
+        let size = META + key.len() + value.map_or(0, |r| r.len as usize);
+        (size == bytes.len()).then_some((key, value))
+    }
+
+    #[cfg_attr(target_arch = "bpf", inline(always))]
+    fn decode(self, b: &[u8], table: Table, max_value: u32) -> Option<(&[u8], Option<Record>)> {
         let meta = b.get(..META)?;
         let key_len = u16::from_be_bytes(meta[..2].try_into().ok()?) as usize;
         if !(1..=KEY_LIMIT).contains(&key_len) || b[3] != 0 {

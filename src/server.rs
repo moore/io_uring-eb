@@ -61,6 +61,10 @@ pub struct Config {
     #[cfg(not(feature = "ebpf"))]
     #[arg(long)]
     lsm_fences: bool,
+    /// How to fetch LSM records. Defaults to reuse. Mapped records require an immutable file.
+    #[cfg(not(feature = "ebpf"))]
+    #[arg(long, value_enum)]
+    lsm_records: Option<worker::RecordMode>,
     #[arg(long, default_value = "127.0.0.1:7070")]
     addr: SocketAddr,
     /// Exit once this many accepted connections have disconnected and drained.
@@ -219,8 +223,9 @@ impl Server {
             ensure!(
                 cfg.lsm_index == worker::IndexMode::Buffered
                     && cfg.index_pages.is_none()
-                    && !cfg.lsm_fences,
-                "index options require an LSM file"
+                    && !cfg.lsm_fences
+                    && matches!(cfg.lsm_records, None | Some(worker::RecordMode::Read)),
+                "index and record options require an LSM file"
             );
             let Snapshot { data, index } = Snapshot::open(&cfg.dir)?;
             let largest = index.values().map(|r| r.len as usize).max().unwrap_or(0);

@@ -1,0 +1,122 @@
+--- a/src/server/worker/mapped.rs
++++ b/src/server/worker/mapped.rs
+@@ -19,6 +19,8 @@
+     Populate,
+     /// Populate on first use, then trust the unlocked mapping. Reclaimed pages can stall a GET.
+     Reuse,
++    /// Guest-only whole buffered read of a numeric fixture record.
++    Whole,
+ }
+
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+@@ -86,6 +88,7 @@
+ pub(super) enum RecordAccess<'a> {
+     Ready(&'a [u8]),
+     Pending(usize),
++    Whole(u16),
+ }
+
+ pub(in crate::server) struct RecordAdvice {
+@@ -121,6 +124,11 @@
+         let (row, record) = state
+             .candidate_record(page, &table.ends)
+             .context("invalid candidate extent")?;
++        if self.mode == RecordMode::Whole {
++            // Same validated extent. Never touch the record mapping in this arm.
++            ensure!(record.len == 4112, "expected 4 KiB numeric fixture");
++            return Ok(RecordAccess::Whole(record.len.try_into()?));
++        }
+         if table.seen.as_ref().is_some_and(|bits| bits.has(row)) {
+             return Ok(RecordAccess::Ready(self.region.bytes(record)?));
+         }
+--- a/src/server/worker/runs.rs
++++ b/src/server/worker/runs.rs
+@@ -62,6 +62,7 @@
+     pub(super) pages: Pages,
+     active: Slab<Lookup>,
+     spare: Vec<Scratch>,
++    pub(super) whole_free: Vec<Vec<u8>>,
+     // Already resolved hits retain their read slot while waiting for a
+     // response buffer. They never need to restart a binary search.
+     pub(super) ready: VecDeque<(Job, Payload)>,
+@@ -74,6 +75,7 @@
+             pages,
+             active: Slab::new(),
+             spare: Vec::new(),
++            whole_free: Vec::new(),
+             ready: VecDeque::new(),
+         }
+     }
+@@ -157,6 +159,21 @@
+             return Ok(Some((self.release(slot), End::Disconnected)));
+         }
+         let page = q.scratch.index_page(&self.pages, q.mapped)?;
++        if let Action::ReadKey { offset, .. } = q.state.action()
++            && q.scratch.key.len() == 4112
++        {
++            let Action::Found(record) =
++                q.state
++                    .resume_record(q.job.key.bytes(), page, &q.scratch.key)
++            else {
++                bail!("expected exact numeric fixture hit");
++            };
++            anyhow::ensure!(record.offset == offset + 16 && record.len == 4096);
++            let bytes = mem::take(&mut q.scratch.key);
++            let job = self.release(slot);
++            self.ready.push_back((job, Payload::Whole(bytes)));
++            return Ok(None);
++        }
+         q.state.resume(q.job.key.bytes(), page, &q.scratch.key);
+         self.advance(slot, io, stats, None)
+     }
+@@ -275,6 +292,15 @@
+                     } else {
+                         stats.key_reads += 1;
+                         match records.access(io, slot, &q.state, page)? {
++                            RecordAccess::Whole(n) => {
++                                // A spare is returned when the reply has a credit.
++                                if let Some(buf) = self.whole_free.pop() {
++                                    q.scratch.key = buf;
++                                }
++                                q.read_key(slot, io, offset, n)?;
++                                stats.file_reads += 1;
++                                return Ok(None);
++                            }
+                             RecordAccess::Pending(count) => {
+                                 stats.record_populates += 1;
+                                 stats.record_pages += count as u64;
+--- a/src/server/worker.rs
++++ b/src/server/worker.rs
+@@ -94,6 +94,7 @@
+     Read(Record),
+     #[cfg(not(feature = "ebpf"))]
+     Mapped(Record),
++    Whole(Vec<u8>),
+ }
+
+ enum End {
+@@ -131,6 +132,7 @@
+     pub record_population_errors: u64,
+     #[cfg(not(feature = "ebpf"))]
+     pub mapped_values: u64,
++    pub whole_values: u64,
+     pub tombstones: u64,
+     pub max_reads: usize,
+     pub read_contractions: u64,
+@@ -326,6 +328,16 @@
+             } else if self.reads.available() != 0 {
+                 match payload {
+                     Payload::Read(record) => self.value(job, record)?,
++                    Payload::Whole(bytes) => {
++                        let frame = self.reads.copy_value(job.id, &bytes[16..]);
++                        runs.whole_free.push(bytes);
++                        self.stats.whole_values += 1;
++                        self.stats.max_buffers = self.stats.max_buffers.max(self.reads.in_use());
++                        self.publish(Reply {
++                            peer: job.peer,
++                            frame: Frame::Value(frame),
++                        })?;
++                    }
+                     #[cfg(not(feature = "ebpf"))]
+                     Payload::Mapped(record) => {
+                         let records = runs

@@ -1,0 +1,47 @@
+--- a/main.rs
++++ b/main.rs
+@@ -187,7 +187,25 @@
+         .find_map(|l| l.strip_prefix("read_bytes: "))
+         .context("read_bytes")?
+         .parse()?;
+-    Ok(json!([elapsed, threads, cpus, read_bytes]))
++    // In addition to the five named application threads, record the
++    // schedstat counters of any io-wq workers that survive both snapshots.
++    let mut workers = Vec::new();
++    for tid in ids(tids[0] as u32)? {
++        if tids.contains(&tid) { continue; }
++        let task = format!("/proc/{tid}");
++        if let (Ok(name), Ok(stat)) = (fs::read_to_string(format!("{task}/comm")),
++                                       fs::read_to_string(format!("{task}/schedstat"))) {
++            let runtime: u64 = stat.split_whitespace().next().context("worker time")?.parse()?;
++            let stat = fs::read_to_string(format!("{task}/stat"))?;
++            let cpu = stat.rsplit_once(')').context("bad worker stat")?.1
++                .split_whitespace().nth(39-3).context("missing cpu")?.parse::<u32>()?;
++            workers.push(json!([tid, name.trim(), runtime, cpu]));
++        }
++    }
++    let stat = fs::read_to_string(format!("/proc/{}/stat", tids[0]))?;
++    let fields: Vec<_> = stat.rsplit_once(')').context("bad stat")?.1.split_whitespace().collect();
++    let faults = [fields[10-3].parse::<u64>()?, fields[12-3].parse::<u64>()?];
++    Ok(json!([elapsed, threads, cpus, read_bytes, workers, faults]))
+ }
+
+ fn kv(cpus: &'static [usize]) -> Command {
+@@ -218,9 +236,13 @@
+         "700",
+     ]);
+-    check::options(c, &mut cmd, "read")?;
+-    if c.mode == "rust" {
+-        cmd.args(["--lsm-index", "locked", "--lsm-fences"]);
+-    }
++    ensure!(c.mode == "rust", "expected Rust record comparison");
++    let records = c.name.strip_prefix("trace-").unwrap_or(&c.name);
++    let records = if records == "forced" {
++        cmd.env("UKV_FORCE_KEY", "1");
++        "read"
++    } else { records };
++    check::options(c, &mut cmd, records)?;
++    cmd.args(["--lsm-index", "locked", "--lsm-fences"]);
+     let mut srv = cmd.spawn().context("serve")?;
+     let mut server = BufReader::new(srv.stdout.take().unwrap()).lines();
+     let hello: Value = serde_json::from_str(&server.next().context("missing ready")??)?;

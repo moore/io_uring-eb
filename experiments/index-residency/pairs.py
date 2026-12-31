@@ -45,7 +45,8 @@ def cool(fd, addr, extents, state):
 
 def measure(binary, db, fd, addr, extents, body, mode, state, seed, options):
     with tune.run(SERVER, [binary, "serve", db, "--addr", "127.0.0.1:0",
-                           "--clients", "2", "--cpu-map", MAP, *options]) as proc:
+                           "--clients", "2", "--cpu-map", MAP, *options,
+                           *tune.buffered_record_args(binary)]) as proc:
         hello = json.loads(proc.stdout.readline())
         host, port = hello["listen"].rsplit(":", 1)
         threads = tune.ready(proc, len(SERVER), server=True)

@@ -85,6 +85,10 @@ def main():
     digest = tune.signature(binary)
     cores = tune.topology()
     jobs = list(schedule(args, cores, digest))
+    common = list(tune.buffered_record_args(binary))
+    if common:
+        for cfg in jobs:
+            cfg["common"] = common
     args.out.mkdir(parents=True, exist_ok=True)
     host = args.out / "machine.json"
     info = tune.machine(cores)

@@ -1,7 +1,7 @@
 //! Compile-time alternative to runs.rs. Batch only already admitted work.
 //! Each search enter returns a complete set of offsets or terminal answers.
 //! Value reads, writer ownership and retirement stay on the common path.
-use super::{End, Index, Job, Record, Status, Worker};
+use super::{End, Index, Job, Payload, Record, Status, Worker};
 use anyhow::{Context, Result, ensure};
 use lsm_reader::Header;
 use serde::Serialize;
@@ -83,7 +83,7 @@ pub(in crate::server) struct Runs {
     file: Header,
     driver: Option<Driver>,
     jobs: VecDeque<Job>,
-    pub(super) ready: VecDeque<(Job, Record)>,
+    pub(super) ready: VecDeque<(Job, Payload)>,
 }
 
 impl Runs {
@@ -191,10 +191,10 @@ impl Worker {
                     {
                         runs.ready.push_back((
                             job,
-                            Record {
+                            Payload::Read(Record {
                                 offset: item.offset,
                                 len: item.len,
-                            },
+                            }),
                         ));
                         continue;
                     }

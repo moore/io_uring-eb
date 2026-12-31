@@ -75,6 +75,35 @@ impl Search {
         self.ordinal as usize
     }
 
+    /// Row within this table and extent of its packed record, including the header.
+    /// Validation supplies the end of each index page's last record so that
+    /// even a page-edge probe never has to fetch a second index page.
+    #[cfg(not(target_arch = "bpf"))]
+    pub fn candidate_record(&self, page: &IndexPage, ends: &[u64]) -> Option<(usize, Record)> {
+        let Action::ReadKey { offset, .. } = self.action else {
+            return None;
+        };
+        let t = self.table?;
+        if page.len() != PAGE || self.slot >= t.page_rows(self.page)? {
+            return None;
+        }
+        let first = match self.page {
+            0 => 0,
+            n => FIRST_ENTRIES + (n - 1) * PAGE_ENTRIES,
+        };
+        let end = if self.slot + 1 < t.page_rows(self.page)? {
+            t.entry(self.page, self.slot + 1, page)?.offset
+        } else {
+            *ends.get(self.page as usize)?
+        };
+        let len = u32::try_from(end.checked_sub(offset)?).ok()?;
+        (offset >= t.data
+            && end <= t.end
+            && len > META as u32
+            && len <= (KEY_READ as u32).checked_add(self.file.max_value)?)
+        .then_some(((first + self.slot) as usize, Record { offset, len }))
+    }
+
     /// Supply the validated header and the only candidate page in the
     /// current table. None skips a table whose key range excludes this
     /// lookup. Restrict both page bounds, including after a prefix tie.
@@ -110,16 +139,33 @@ impl Search {
     /// Resume exactly the requested read. Retain the page while reading key
     /// bytes. The same immutable query must be passed on every resumption.
     pub fn resume(&mut self, key: &[u8], page: &IndexPage, record: &[u8]) -> Action {
-        self.action = self.advance(key, page, record).unwrap_or(Action::Corrupt);
+        self.action = self
+            .advance::<false>(key, page, record)
+            .unwrap_or(Action::Corrupt);
         self.action
     }
 
-    fn advance(&mut self, key: &[u8], page: &IndexPage, record: &[u8]) -> Option<Action> {
+    /// Supply exactly one packed candidate instead of a bounded key read.
+    /// Even a prefix collision must agree with the next record's offset.
+    #[cfg(not(target_arch = "bpf"))]
+    pub fn resume_record(&mut self, key: &[u8], page: &IndexPage, record: &[u8]) -> Action {
+        self.action = self
+            .advance::<true>(key, page, record)
+            .unwrap_or(Action::Corrupt);
+        self.action
+    }
+
+    fn advance<const WHOLE: bool>(
+        &mut self,
+        key: &[u8],
+        page: &IndexPage,
+        record: &[u8],
+    ) -> Option<Action> {
         if !(1..=KEY_LIMIT).contains(&key.len()) || core::mem::size_of_val(page) != PAGE {
             return None;
         }
         let from_record = match self.action {
-            Action::ReadPage { first, .. } => {
+            Action::ReadPage { first, .. } if !WHOLE => {
                 if first {
                     let t = Table::parse(self.file, self.base, self.ordinal, page)?;
                     self.table = Some(t);
@@ -133,7 +179,7 @@ impl Search {
                 self.slot = 0;
                 false
             }
-            Action::ReadKey { len, .. } if record.len() == usize::from(len) => true,
+            Action::ReadKey { len, .. } if WHOLE || record.len() == usize::from(len) => true,
             _ => return None,
         };
         let t = self.table?;
@@ -146,7 +192,11 @@ impl Search {
                 'pass: {
                     let entry = t.entry(self.page, self.slot, page)?;
                     let cmp = if $from_record {
-                        let (stored, value) = entry.parse(record, t, self.file.max_value)?;
+                        let (stored, value) = if WHOLE {
+                            entry.parse_record(record, t, self.file.max_value)?
+                        } else {
+                            entry.parse(record, t, self.file.max_value)?
+                        };
                         #[cfg(target_arch = "bpf")]
                         let order = if key.len() <= 8 || stored.len() <= 8 {
                             // parse validated prefix(stored). Zero padding preserves

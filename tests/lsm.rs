@@ -103,6 +103,26 @@ fn exact_fences_route_shared_prefixes_across_tables() -> Result<()> {
 
 #[cfg(not(feature = "ebpf"))]
 #[test]
+#[ignore = "requires io_uring memory advice, loopback TCP and 20 KiB of lockable memory"]
+fn populated_records_preserve_binary_keys_tombstones_and_page_edges() -> Result<()> {
+    for mode in ["buffered", "first", "locked", "advisory"] {
+        let mut opts = vec!["--lsm-index", mode];
+        if mode == "advisory" {
+            opts.extend(["--index-pages", "1"]);
+        }
+        for records in ["read", "populate", "reuse"] {
+            let mut args = opts.clone();
+            args.extend(["--lsm-records", records]);
+            check_binary(&args)?;
+            args.push("--lsm-fences");
+            check_binary(&args)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "ebpf"))]
+#[test]
 fn failed_lock_prevents_service_before_listening() -> Result<()> {
     use std::os::unix::process::CommandExt;
     // Privileged guests can bypass RLIMIT_MEMLOCK.
@@ -214,7 +234,13 @@ fn check_binary(options: &[&str]) -> Result<()> {
         "rust"
     };
     assert_eq!(hello["lookup"], engine);
-    let mode = options.get(1).copied().unwrap_or("buffered");
+    let option = |flag| {
+        options
+            .windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1])
+    };
+    let mode = option("--lsm-index").unwrap_or("buffered");
     assert_eq!(hello["index"]["mode"], mode);
     let locked = match mode {
         "first" => 3 * 4096,
@@ -293,7 +319,13 @@ fn check_binary(options: &[&str]) -> Result<()> {
     assert_eq!(stats["searches"], 12);
     assert_eq!(stats["completed"], 12);
     assert_eq!(stats["tombstones"], 2);
-    assert_eq!(stats["file_reads"], 7);
+    let records = option("--lsm-records").unwrap_or(if cfg!(feature = "ebpf") {
+        "read"
+    } else {
+        "reuse"
+    });
+    let populated = records != "read";
+    assert_eq!(stats["file_reads"], if populated { 0 } else { 7 });
     assert!(stats["key_reads"].as_u64().unwrap() > 12);
     assert_eq!(stats["io_errors"], 0);
     assert_eq!(stats["file_sqes"], stats["file_cqes"]);
@@ -303,7 +335,37 @@ fn check_binary(options: &[&str]) -> Result<()> {
         assert_eq!(stats["file_sqes"], stats["file_reads"]);
     } else {
         assert!(stats.get("bpf_enters").is_none());
-        assert!(stats["file_sqes"].as_u64().unwrap() > 12);
+        if populated {
+            let reuse = records == "reuse";
+            assert_eq!(hello["index"]["records"], records);
+            assert_eq!(
+                hello["index"]["record_bitmap_bytes"].as_u64().unwrap() > 0,
+                reuse
+            );
+            assert_eq!(hello["index"]["record_end_bytes"], 5 * 8);
+            assert_eq!(
+                hello["index"]["record_mapping_bytes"],
+                fs::metadata(&file)?.len()
+            );
+            assert_eq!(stats["mapped_values"], 7);
+            assert_eq!(
+                stats["record_populates"].as_u64().unwrap()
+                    + stats["record_reuses"].as_u64().unwrap(),
+                stats["key_reads"]
+            );
+            assert_eq!(stats["record_reuses"].as_u64().unwrap() > 0, reuse);
+            assert_eq!(stats["record_population_errors"], 0);
+            assert_eq!(stats["advice_sqes"], stats["advice_cqes"]);
+            if mode != "advisory" {
+                assert_eq!(stats["advice_sqes"], stats["record_populates"]);
+            }
+        } else {
+            assert_eq!(hello["index"]["records"], "read");
+            assert_eq!(hello["index"]["record_mapping_bytes"], 0);
+            assert_eq!(hello["index"]["record_end_bytes"], 0);
+            assert_eq!(stats["record_populates"], 0);
+            assert!(stats["file_sqes"].as_u64().unwrap() > 12);
+        }
         let mapped = match mode {
             "first" if fences => {
                 assert!(stats["mapped_pages"].as_u64().unwrap() > 0);
@@ -320,7 +382,10 @@ fn check_binary(options: &[&str]) -> Result<()> {
                 assert_eq!(stats["discard_errors"], 0);
                 assert_eq!(stats["population_errors"], 0);
                 assert!(stats["promotions"].as_u64().unwrap() > 0);
-                assert!(stats["peak_eligible"].as_u64().unwrap() <= options[3].parse()?);
+                assert!(
+                    stats["peak_eligible"].as_u64().unwrap()
+                        <= option("--index-pages").unwrap().parse()?
+                );
                 stats["mapped_pages"].as_u64().unwrap()
             }
             _ => 0,
@@ -329,8 +394,11 @@ fn check_binary(options: &[&str]) -> Result<()> {
         assert_eq!(
             stats["file_sqes"].as_u64().unwrap(),
             stats["index_pages"].as_u64().unwrap() - mapped
-                + stats["key_reads"].as_u64().unwrap()
-                + 7
+                + if populated {
+                    0
+                } else {
+                    stats["key_reads"].as_u64().unwrap() + 7
+                }
         );
     }
     Ok(())
@@ -349,11 +417,13 @@ fn short_index_read_closes_peer_without_a_false_miss() -> Result<()> {
             .status()?
             .success()
     );
+    let mut cmd = Command::new(KV);
+    cmd.arg("serve").arg(&file);
+    // Truncation is only valid as fault injection with an unmapped file.
+    #[cfg(not(feature = "ebpf"))]
+    cmd.args(["--lsm-records", "read"]);
     let mut server = Service(
-        Command::new(KV)
-            .arg("serve")
-            .arg(&file)
-            .args(["--addr", "127.0.0.1:0", "--clients", "1"])
+        cmd.args(["--addr", "127.0.0.1:0", "--clients", "1"])
             .stdout(Stdio::piped())
             .spawn()?,
     );

@@ -51,7 +51,7 @@
 -    if !matches!(c.mode.as_str(), "rust" | "hash") {
 -        cmd.env("UKV_LOOKUP", &c.mode);
 -    }
-+    check::options(c, &mut cmd)?;
++    check::options(c, &mut cmd, "read")?;
      let mut srv = cmd.spawn().context("serve")?;
      let mut server = BufReader::new(srv.stdout.take().unwrap()).lines();
      let hello: Value = serde_json::from_str(&server.next().context("missing ready")??)?;

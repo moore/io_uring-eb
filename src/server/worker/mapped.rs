@@ -1,14 +1,25 @@
-//! Optional, read-only index mappings. Only the query thread borrows them.
+//! Optional, read-only index and record mappings. Only the query thread borrows them.
 //! The operator must keep the published snapshot immutable until shutdown.
 use super::{
     Reads, Token,
-    cache::{Access, Cache},
+    cache::{Access, Bits, Cache},
 };
 use std::{fs::File, io, num::NonZeroUsize, os::fd::AsRawFd, path::Path, ptr::NonNull, sync::Arc};
 
 use super::fences::Fences;
 use anyhow::{Context, Result, bail, ensure};
-use lsm_reader::{Header, PAGE};
+use lsm_reader::{Header, PAGE, Record, Search};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::server) enum RecordMode {
+    /// Read the key and then a matching value into separate buffers.
+    Read,
+    /// Populate one mapped range for the header, full key and value.
+    Populate,
+    /// Populate on first use, then trust the unlocked mapping. Reclaimed pages can stall a GET.
+    Reuse,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -17,7 +28,7 @@ pub(in crate::server) enum IndexMode {
     Buffered,
     /// Lock the first page of each table. Read the rest through io_uring.
     First,
-    /// Lock every index page. Candidate keys and payloads still use io_uring.
+    /// Lock every index page. This never locks the records.
     Locked,
     /// Try unlocked pages after a second access. A stale hint can block.
     Advisory,
@@ -40,6 +51,7 @@ impl IndexMode {
 pub(super) struct Pages {
     mode: IndexMode,
     regions: Vec<Arc<Region>>,
+    pub records: Option<Records>,
     pub cache: Option<Cache>,
     pub fences: Vec<Fences>,
 }
@@ -56,6 +68,87 @@ pub(in crate::server) struct Advice {
     _region: Arc<Region>,
     pub(super) target: Page,
     pub(super) discard: Option<Page>,
+}
+
+/// Keep record access independent of the index policy. This separate view
+/// of the file never touches the index and is never locked or discarded.
+pub(super) struct Records {
+    region: Arc<Region>,
+    tables: Vec<RecordTable>,
+    mode: RecordMode,
+}
+
+struct RecordTable {
+    ends: Vec<u64>,
+    seen: Option<Bits>,
+}
+
+pub(super) enum RecordAccess<'a> {
+    Ready(&'a [u8]),
+    Pending(usize),
+}
+
+pub(in crate::server) struct RecordAdvice {
+    region: Arc<Region>,
+    pub(super) slot: usize,
+    row: usize,
+    record: Record,
+}
+
+impl RecordAdvice {
+    pub(super) fn complete(&self, records: &mut Records, table: usize) -> Result<&[u8]> {
+        // Only a successful CQE grants permission to skip future advice.
+        // The index is immutable. This is a history bit, not a pin.
+        if let Some(bits) = &mut records.tables[table].seen {
+            bits.set(self.row);
+        }
+        self.region.bytes(self.record)
+    }
+}
+
+impl Records {
+    pub(super) fn access(
+        &self,
+        io: &mut Reads<Token>,
+        slot: usize,
+        state: &Search,
+        page: &[u8],
+    ) -> Result<RecordAccess<'_>> {
+        let table = self
+            .tables
+            .get(state.ordinal())
+            .context("missing record table")?;
+        let (row, record) = state
+            .candidate_record(page, &table.ends)
+            .context("invalid candidate extent")?;
+        if table.seen.as_ref().is_some_and(|bits| bits.has(row)) {
+            return Ok(RecordAccess::Ready(self.region.bytes(record)?));
+        }
+        let range = self.region.range(record)?;
+        let start = range.start / PAGE * PAGE;
+        let len = range.end - start;
+        let op = RecordAdvice {
+            region: Arc::clone(&self.region),
+            slot,
+            row,
+            record,
+        };
+        // SAFETY: the token owns the immutable mapping through the CQE.
+        // madvise rounds the length up to include the last partial page.
+        unsafe {
+            io.advise(
+                Token::Record(op),
+                self.region.base.as_ptr().add(start).cast(),
+                len.try_into()?,
+                libc::MADV_POPULATE_READ,
+            )?;
+        }
+        Ok(RecordAccess::Pending(len.div_ceil(PAGE)))
+    }
+
+    pub(super) fn value(&self, record: Record) -> Result<&[u8]> {
+        self.region.bytes(record)
+    }
 }
 
 struct Region {
@@ -85,10 +178,10 @@ impl Region {
     /// The complete file must remain immutable while this region exists.
     unsafe fn map(file: &File, offset: u64, len: usize, first_id: usize) -> Result<Self> {
         ensure!(
-            len >= PAGE && len <= isize::MAX as usize && len.is_multiple_of(PAGE),
-            "invalid index length"
+            len >= PAGE && len <= isize::MAX as usize && offset.is_multiple_of(PAGE as u64),
+            "invalid mapping extent"
         );
-        // SAFETY: aligned index bytes from the validated table extent.
+        // SAFETY: aligned start and checked extent in the validated snapshot.
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -100,12 +193,12 @@ impl Region {
             )
         };
         if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error()).context("map index");
+            return Err(io::Error::last_os_error()).context("map snapshot");
         }
         let Some(base) = NonNull::new(ptr.cast::<u8>()) else {
             // SAFETY: mmap succeeded but a Rust reference cannot start at zero.
             unsafe { libc::munmap(ptr, len) };
-            bail!("null index mapping");
+            bail!("null snapshot mapping");
         };
         Ok(Self {
             base,
@@ -113,6 +206,27 @@ impl Region {
             len,
             first_id,
         })
+    }
+
+    fn range(&self, record: Record) -> Result<std::ops::Range<usize>> {
+        let start = usize::try_from(
+            record
+                .offset
+                .checked_sub(self.offset)
+                .context("before mapping")?,
+        )?;
+        let end = start
+            .checked_add(record.len as usize)
+            .context("record overflow")?;
+        ensure!(start < end && end <= self.len, "record outside mapping");
+        Ok(start..end)
+    }
+
+    fn bytes(&self, record: Record) -> Result<&[u8]> {
+        let range = self.range(record)?;
+        // SAFETY: the mapping outlives this borrow, is read-only and checked
+        // to the byte, including when EOF ends inside the last mapped page.
+        Ok(unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(range.start), range.len()) })
     }
 
     fn lock(&self) -> Result<()> {
@@ -149,6 +263,7 @@ impl Pages {
         mode: IndexMode,
         budget: Option<NonZeroUsize>,
         fences: bool,
+        records: RecordMode,
     ) -> Result<(File, Header, Self)> {
         ensure!(
             mode.selective() == budget.is_some(),
@@ -157,33 +272,57 @@ impl Pages {
         let mut pages = Self {
             mode,
             regions: Vec::new(),
+            records: None,
             cache: None,
             fences: Vec::new(),
         };
-        if mode == IndexMode::Buffered && !fences {
+        if mode == IndexMode::Buffered && !fences && records == RecordMode::Read {
             let (file, header) = crate::lsm::open(path)?;
             return Ok((file, header, pages));
         }
         let mut tables = Vec::new();
-        let (file, header) = crate::lsm::inspect(path, |offset, table, p, minimum, last| {
+        let mut record_tables = Vec::new();
+        let (file, header) = crate::lsm::inspect(path, |offset, table, p, minimum, last, end| {
             if p == 0 {
                 tables.push((offset, table.data - offset));
                 if fences {
                     pages.fences.push(Fences::new(table, minimum));
                 }
+                if records != RecordMode::Read {
+                    record_tables.push(RecordTable {
+                        ends: Vec::with_capacity(lsm_reader::pages(table.rows) as usize),
+                        seen: (records == RecordMode::Reuse)
+                            .then(|| Bits::new(table.rows as usize)),
+                    });
+                }
+            }
+            if let Some(boundaries) = record_tables.last_mut() {
+                boundaries.ends.push(end);
             }
             if let Some(t) = pages.fences.last_mut() {
                 t.push(last);
             }
         })?;
-        if mode == IndexMode::Buffered {
+        if mode == IndexMode::Buffered && records == RecordMode::Read {
             return Ok((file, header, pages));
         }
         // SAFETY: reads a system configuration constant.
         ensure!(
             unsafe { libc::sysconf(libc::_SC_PAGESIZE) } == PAGE as libc::c_long,
-            "mapped indexes require 4096-byte system pages"
+            "snapshot mappings require 4096-byte system pages"
         );
+        if records != RecordMode::Read {
+            // SAFETY: the same immutable descriptor validated by inspect.
+            let region = unsafe { Region::map(&file, 0, header.size.try_into()?, 0)? };
+            pages.records = Some(Records {
+                region: Arc::new(region),
+                tables: record_tables,
+                mode: records,
+            });
+        }
+        if mode == IndexMode::Buffered {
+            return Ok((file, header, pages));
+        }
         let mut count = 0;
         for (offset, bytes) in tables {
             let len = if mode == IndexMode::First {
@@ -215,7 +354,23 @@ impl Pages {
         let locked = if self.cache.is_some() { 0 } else { bytes };
         let directory = self.fences.capacity() * size_of::<Fences>()
             + self.fences.iter().map(Fences::storage).sum::<usize>();
+        let records = self.records.as_ref().map_or(RecordMode::Read, |r| r.mode);
+        let bits = self.records.as_ref().map_or(0, |r| {
+            r.tables
+                .iter()
+                .filter_map(|t| t.seen.as_ref())
+                .map(Bits::bytes)
+                .sum::<usize>()
+        });
+        let end_bytes = self.records.as_ref().map_or(0, |r| {
+            r.tables
+                .iter()
+                .map(|t| t.ends.len() * size_of::<u64>())
+                .sum::<usize>()
+        });
         serde_json::json!({"mode":self.mode,"locked_bytes":locked,"mapped_bytes":bytes,
+            "records": records, "record_end_bytes": end_bytes, "record_bitmap_bytes": bits,
+            "record_mapping_bytes":self.records.as_ref().map_or(0, |r| r.region.len),
             "fence_bytes": directory,
             "eligible_limit":self.cache.as_ref().map(|cache| cache.limit)})
     }

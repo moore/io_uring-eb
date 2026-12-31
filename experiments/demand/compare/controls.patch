@@ -1,0 +1,22 @@
+--- a/main.rs
++++ b/main.rs
+@@ -218,8 +218,17 @@
+         "700",
+     ]);
+     check::options(c, &mut cmd, "read")?;
+-    if c.mode == "rust" {
+-        cmd.args(["--lsm-index", "locked", "--lsm-fences"]);
++    match c.name.as_str() {
++        "ebpf" => ensure!(c.mode == "ebpf", "eBPF expected"),
++        "locked" | "locked-directory" | "buffered" | "buffered-directory" => {
++            ensure!(c.mode == "rust", "Rust expected");
++            let access = c.name.split('-').next().unwrap();
++            cmd.args(["--lsm-index", access]);
++            if c.name.ends_with("-directory") {
++                cmd.arg("--lsm-fences");
++            }
++        }
++        _ => anyhow::bail!("unexpected lookup control"),
+     }
+     let mut srv = cmd.spawn().context("serve")?;
+     let mut server = BufReader::new(srv.stdout.take().unwrap()).lines();

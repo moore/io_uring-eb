@@ -15,15 +15,18 @@ pub(super) struct Counts {
     pub peak_eligible: usize,
 }
 
-struct Bits(Vec<u64>);
+pub(super) struct Bits(Vec<u64>);
 impl Bits {
-    fn new(n: usize) -> Self {
+    pub(super) fn new(n: usize) -> Self {
         Self(vec![0; n.div_ceil(64)])
     }
-    fn has(&self, i: usize) -> bool {
+    pub(super) fn bytes(&self) -> usize {
+        self.0.len() * size_of::<u64>()
+    }
+    pub(super) fn has(&self, i: usize) -> bool {
         (self.0[i / 64] & (1 << (i % 64))) != 0
     }
-    fn set(&mut self, i: usize) {
+    pub(super) fn set(&mut self, i: usize) {
         self.0[i / 64] |= 1 << (i % 64);
     }
     fn clear(&mut self, i: usize) {

@@ -133,7 +133,7 @@ def trial(binary, client, resp, case, previous=None):
             raise ValueError("random comparison needs --previous")
         binary = previous
         mode = "advisory"
-    options = ["--lsm-index", mode] if tables and name != "checkpoint" else []
+    options = ["--lsm-index", mode, *tune.buffered_record_args(binary)] if tables and name != "checkpoint" else []
     service = WORK / "base/uring-kv" if name == "checkpoint" else binary
     bench = resp if red else client
     path = fixture(binary, records, tables)

@@ -20,6 +20,16 @@ fn invalid_index_options_fail_before_listening() {
         (tmp.path(), vec!["--lsm-fences"], "require an LSM file"),
         (
             tmp.path(),
+            vec!["--lsm-records", "populate"],
+            "require an LSM file",
+        ),
+        (
+            tmp.path(),
+            vec!["--lsm-records", "reuse"],
+            "require an LSM file",
+        ),
+        (
+            tmp.path(),
             vec!["--lsm-index", "first"],
             "require an LSM file",
         ),
@@ -64,6 +74,8 @@ fn serve_exposes_contracts_and_explains_obsolete_flags() {
             "--lsm-fences",
             #[cfg(not(feature = "ebpf"))]
             "--lsm-index",
+            #[cfg(not(feature = "ebpf"))]
+            "--lsm-records",
             "--max-connections",
             "--outbound",
             "--retire-every",

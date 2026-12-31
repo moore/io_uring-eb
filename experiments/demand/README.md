@@ -1,7 +1,8 @@
 # Application demand on loopback
 
 [Inspect individual surges](report.html) · [60 measured phases](summary.csv) ·
-[Machine](machine.json) · [Model and counters](../../docs/demand.md)
+[Machine](machine.json) · [Model and counters](../../docs/demand.md) ·
+[mmap, eBPF and Redis under the same demand in KVM](compare/README.md)
 
 **Question.** Can we generate repeatable independent demand and tell
 whether the application, client or test driver accounts for missing work?
@@ -108,7 +109,8 @@ to decide when to allow growth despite a long mean inter-arrival time.
   receive, query and three writers. Six generator threads on CPUs
   10, 12, 14, 11, 13, 15. Both sides share the host.
 - Warm immutable Rust LSM with eight overlapping tables, locked indexes,
-  a page directory, 65,536 numeric keys, 4 KiB values and one scheduled
+  a page directory and separate record reads (`--lsm-records read`).
+  The fixture has 65,536 numeric keys, 4 KiB values and one scheduled
   miss in 20 per stream. No writes or compactions. 128 TCP clients,
   16-slot ceiling, no shared cap, one GET per write. Server mean target
   700 µs, client deadline 2 ms, maximum launch lag 50 µs.

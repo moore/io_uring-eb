@@ -206,13 +206,13 @@ pub fn build(cfg: Build) -> Result<()> {
 /// Reject corrupt ordering, pointers or record framing before accepting a GET.
 /// The buffered reader needs only the file header.
 pub fn open(path: &Path) -> Result<(File, Header)> {
-    inspect(path, |_, _, _, _, _| {})
+    inspect(path, |_, _, _, _, _, _| {})
 }
 
 /// Optional index metadata comes from the same descriptor and checked chain.
 pub fn inspect(
     path: &Path,
-    mut index_page: impl FnMut(u64, Table, u32, &[u8], &[u8]),
+    mut index_page: impl FnMut(u64, Table, u32, &[u8], &[u8], u64),
 ) -> Result<(File, Header)> {
     let file = File::open(path)?;
     let mut page = [0; PAGE];
@@ -250,7 +250,7 @@ pub fn inspect(
                 max_value = max_value.max(len);
                 next += (META + key.len()) as u64 + u64::from(len);
             }
-            index_page(base, table, p, &first, &previous);
+            index_page(base, table, p, &first, &previous, next);
         }
         ensure!(next == table.end, "table length mismatch");
         base = table.next;

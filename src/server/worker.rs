@@ -12,7 +12,7 @@ mod mapped;
 #[cfg(not(feature = "ebpf"))]
 mod runs;
 #[cfg(not(feature = "ebpf"))]
-pub(super) use mapped::IndexMode;
+pub(super) use mapped::{IndexMode, RecordMode};
 
 use runs::Runs;
 pub(super) const ENGINE: &str = if cfg!(feature = "ebpf") {
@@ -55,8 +55,13 @@ impl Index {
         };
         #[cfg(not(feature = "ebpf"))]
         let (file, h, runs) = {
-            let (file, h, mapping) =
-                mapped::Pages::open(&cfg.dir, cfg.lsm_index, cfg.index_pages, cfg.lsm_fences)?;
+            let (file, h, mapping) = mapped::Pages::open(
+                &cfg.dir,
+                cfg.lsm_index,
+                cfg.index_pages,
+                cfg.lsm_fences,
+                cfg.lsm_records.unwrap_or(RecordMode::Reuse),
+            )?;
             (file, h, Runs::new(h, mapping))
         };
         Ok((file, h, Self::Lsm(Box::new(runs))))
@@ -79,6 +84,16 @@ pub(super) enum Token {
     Lookup(usize),
     #[cfg(not(feature = "ebpf"))]
     Advice(mapped::Advice),
+    #[cfg(not(feature = "ebpf"))]
+    Record(mapped::RecordAdvice),
+}
+
+/// A failed population retries via the normal buffered path. Keep the
+/// chosen source with the result even if a writer holds the last buffer.
+pub(super) enum Payload {
+    Read(Record),
+    #[cfg(not(feature = "ebpf"))]
+    Mapped(Record),
 }
 
 enum End {
@@ -106,6 +121,16 @@ pub(super) struct Stats {
     #[serde(flatten)]
     cache: cache::Counts,
     pub key_reads: u64,
+    #[cfg(not(feature = "ebpf"))]
+    pub record_populates: u64,
+    #[cfg(not(feature = "ebpf"))]
+    pub record_reuses: u64,
+    #[cfg(not(feature = "ebpf"))]
+    pub record_pages: u64,
+    #[cfg(not(feature = "ebpf"))]
+    pub record_population_errors: u64,
+    #[cfg(not(feature = "ebpf"))]
+    pub mapped_values: u64,
     pub tombstones: u64,
     pub max_reads: usize,
     pub read_contractions: u64,
@@ -189,6 +214,23 @@ impl Worker {
         })
     }
 
+    #[cfg(not(feature = "ebpf"))]
+    pub(super) fn finish_record(
+        &mut self,
+        op: mapped::RecordAdvice,
+        result: std::io::Result<()>,
+    ) -> Result<()> {
+        let Index::Lsm(runs) = &mut self.index else {
+            anyhow::bail!("unexpected record completion")
+        };
+        if let Some((job, outcome)) =
+            runs.populated(op, result, &mut self.reads, &mut self.stats)?
+        {
+            self.answer(job, outcome)?;
+        }
+        Ok(())
+    }
+
     fn complete(&mut self) -> Result<()> {
         while let Some(done) = self.reads.reap()? {
             #[cfg(feature = "ebpf")]
@@ -196,6 +238,10 @@ impl Worker {
             #[cfg(not(feature = "ebpf"))]
             let peer = match done.conn {
                 Token::Value(peer) => peer,
+                Token::Record(op) => {
+                    self.finish_record(op, done.result)?;
+                    continue;
+                }
                 Token::Advice(op) => {
                     let Index::Lsm(runs) = &mut self.index else {
                         anyhow::bail!("unexpected advice completion")
@@ -271,19 +317,36 @@ impl Worker {
             if skipped == runs.ready.len() {
                 break;
             }
-            let (job, record) = runs.ready.pop_front().unwrap();
+            let (job, payload) = runs.ready.pop_front().unwrap();
             if job.peer.closed.load(Acquire) {
                 self.publish(Reply {
                     peer: job.peer,
                     frame: Frame::Canceled,
                 })?;
             } else if self.reads.available() != 0 {
-                self.value(job, record)?;
+                match payload {
+                    Payload::Read(record) => self.value(job, record)?,
+                    #[cfg(not(feature = "ebpf"))]
+                    Payload::Mapped(record) => {
+                        let records = runs
+                            .pages
+                            .records
+                            .as_ref()
+                            .expect("mapped payload without mapping");
+                        let frame = self.reads.copy_value(job.id, records.value(record)?);
+                        self.stats.mapped_values += 1;
+                        self.stats.max_buffers = self.stats.max_buffers.max(self.reads.in_use());
+                        self.publish(Reply {
+                            peer: job.peer,
+                            frame: Frame::Value(frame),
+                        })?;
+                    }
+                }
             } else if cancel {
-                runs.ready.push_back((job, record));
+                runs.ready.push_back((job, payload));
                 skipped += 1;
             } else {
-                runs.ready.push_front((job, record));
+                runs.ready.push_front((job, payload));
                 self.stats.buffer_stalls += 1;
                 break;
             }
@@ -353,6 +416,9 @@ impl Worker {
                                 runs.start(job, &mut self.reads, &mut self.stats)?
                             {
                                 self.answer(job, outcome)?;
+                            } else if !runs.ready.is_empty() && self.reads.available() != 0 {
+                                // A reused record can complete inside start() without a CQE.
+                                self.start_ready(false)?;
                             }
                             self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
                         }

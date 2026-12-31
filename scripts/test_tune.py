@@ -3,9 +3,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from lsm_baseline import schedule
-from tune import (CASES, SMT_CASES, check_file_reads, check_history, check_limits, check_overrides,
+from tune import (CASES, SMT_CASES, buffered_record_args, check_file_reads, check_history, check_limits, check_overrides,
                   check_placement, check_samples, check_writer_plan, map_ids, mapped_placement,
                   placement, reached, run, scheduling, send_paths, server_map, service_threads,
                   stream_counts, transitions)
@@ -13,6 +14,11 @@ from tune_report import compare, medians, report
 
 
 class Comparison(unittest.TestCase):
+    def test_snapshot_controls_preserve_split_reads_across_server_versions(self):
+        with patch("tune.subprocess.check_output", side_effect=["--lsm-index", "--lsm-records <MODE>"]):
+            self.assertEqual(buffered_record_args("old-server"), ())
+            self.assertEqual(buffered_record_args("current-server"), ("--lsm-records", "read"))
+
     def test_explicit_layout_uses_physical_groups_and_preserves_role_order(self):
         cores = [[2, 11], [3, 12], [51], [60, 69], [80], [110, 112]]
         case = list(CASES["placement"])

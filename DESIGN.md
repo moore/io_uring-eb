@@ -51,7 +51,9 @@ There is still **one job and one receipt per GET**. Both builds use
 the same [Rust search](lsm-reader/src/lib.rs). Each read ring registers
 the immutable snapshot once, then addresses it as fixed file 0.
 
-With the default settings both engines follow this sequence.
+The eBPF build and the Rust build with `--lsm-index buffered --lsm-records read`
+follow this sequence. The Rust default changes how steps 3 and 4
+access records, as described below.
 
 1. Start at the newest table. Read its first 4 KiB index page through
    the file ring. It includes the pointer to the next table.
@@ -95,6 +97,24 @@ continuation. Completion makes every waiter a borrower before any can
 advance and trigger replacement. One lookup disconnecting cannot cancel
 another's fill. Advice tokens retain the mapping until completion. A
 failed population retries with independent buffered reads.
+
+The default Rust [mapped record reader](docs/lsm.md#rust-record-options)
+uses the next entry's offset to bound a candidate. For the last slot
+of each index page, validation saves the end of that page's final
+record. This keeps page selection independent of record access.
+The file ring submits one `MADV_POPULATE_READ` covering the candidate,
+including its value. The query worker waits for the completion before
+reading those bytes. It can work on other GETs in the meantime.
+
+After checking the record length, full key and kind, the worker queues
+a resolved value offset as it does for buffered reads. It copies
+the mapped value into a pooled frame when a credit becomes available.
+The writers never borrow the mapping. Failed advice falls back to the
+bounded key read, and only an exact hit can trigger a payload read.
+In the default `reuse` mode a successful population sets one bit for
+that table and row. A repeat candidate needs no further record I/O
+submission. Reclaim can then cause a synchronous fault. The `populate`
+mode requests population again on every matching prefix.
 
 The [eBPF driver](src/server/worker/ebpf.rs) uses a second, single-issuer
 ring for traversal. The pinned query thread attaches the embedded

@@ -11,6 +11,7 @@ import statistics
 import subprocess
 import time
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -731,6 +732,13 @@ def summarize(d):
 
 def signature(file):
     return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+@cache
+def buffered_record_args(binary):
+    """Keep the split-read baseline across releases that changed the LSM default."""
+    help_text = subprocess.check_output([binary, "serve", "--help"], text=True)
+    return ("--lsm-records", "read") if "--lsm-records" in help_text else ()
 
 
 def variants(values):

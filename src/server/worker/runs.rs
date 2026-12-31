@@ -1,9 +1,9 @@
 //! One reusable pair of scratch buffers per active traversal. While a
 //! read is outstanding its Vec lives in Reads, never in two places.
 use super::{
-    End, Job, Reads, Record, Stats, Status, Token,
+    End, Job, Payload, Reads, Stats, Status, Token,
     cache::Access,
-    mapped::{Advice, Page, Pages},
+    mapped::{Advice, Page, Pages, RecordAccess, RecordAdvice},
 };
 use anyhow::{Context, Result, bail};
 use lsm_reader::{Action, Header, KEY_READ, PAGE, Search};
@@ -23,7 +23,31 @@ struct Lookup {
     mapped: Option<Page>,
 }
 
+impl Scratch {
+    fn index_page<'a>(&'a self, pages: &'a Pages, mapped: Option<Page>) -> Result<&'a [u8]> {
+        match mapped {
+            Some(page) => pages.page(page),
+            None => Ok(&self.page),
+        }
+    }
+}
+
 impl Lookup {
+    fn read_key(
+        &mut self,
+        slot: usize,
+        io: &mut Reads<Token>,
+        offset: u64,
+        len: u16,
+    ) -> Result<()> {
+        self.scratch.key.resize(usize::from(len), 0);
+        io.scratch(
+            Token::Lookup(slot),
+            offset,
+            mem::take(&mut self.scratch.key),
+        )
+    }
+
     fn release_page(&mut self, pages: &mut Pages) {
         if let Some(page) = self.mapped.take()
             && let Some(cache) = &mut pages.cache
@@ -40,7 +64,7 @@ pub(in crate::server) struct Runs {
     spare: Vec<Scratch>,
     // Already resolved hits retain their read slot while waiting for a
     // response buffer. They never need to restart a binary search.
-    pub(super) ready: VecDeque<(Job, Record)>,
+    pub(super) ready: VecDeque<(Job, Payload)>,
 }
 
 impl Runs {
@@ -72,7 +96,41 @@ impl Runs {
         });
         stats.searches += 1;
         stats.max_searches = stats.max_searches.max(self.active.len());
-        self.advance(slot, io, stats)
+        self.advance(slot, io, stats, None)
+    }
+
+    /// A successful CQE lets this lookup inspect the whole candidate. A
+    /// partial or failed population must not expose any of its mapped bytes.
+    pub(super) fn populated(
+        &mut self,
+        op: RecordAdvice,
+        result: std::io::Result<()>,
+        io: &mut Reads<Token>,
+        stats: &mut Stats,
+    ) -> Result<Option<(Job, End)>> {
+        let slot = op.slot;
+        let q = self
+            .active
+            .get_mut(slot)
+            .context("unknown candidate slot")?;
+        let Action::ReadKey { offset, len } = q.state.action() else {
+            bail!("unexpected candidate completion")
+        };
+        stats.record_population_errors += u64::from(result.is_err());
+        if q.job.peer.closed.load(Acquire) {
+            return Ok(Some((self.release(slot), End::Disconnected)));
+        }
+        if result.is_err() {
+            q.read_key(slot, io, offset, len)?;
+            return Ok(None);
+        }
+        let records = self
+            .pages
+            .records
+            .as_mut()
+            .context("unexpected record advice")?;
+        let bytes = op.complete(records, q.state.ordinal())?;
+        self.advance(slot, io, stats, Some(bytes))
     }
 
     /// Submit the dependent read, queue a resolved payload, or return a
@@ -98,12 +156,9 @@ impl Runs {
         if q.job.peer.closed.load(Acquire) {
             return Ok(Some((self.release(slot), End::Disconnected)));
         }
-        let page = match q.mapped {
-            Some(page) => self.pages.page(page)?,
-            None => &q.scratch.page,
-        };
+        let page = q.scratch.index_page(&self.pages, q.mapped)?;
         q.state.resume(q.job.key.bytes(), page, &q.scratch.key);
-        self.advance(slot, io, stats)
+        self.advance(slot, io, stats, None)
     }
 
     /// A replacement holds one read slot through discard and population.
@@ -147,7 +202,7 @@ impl Runs {
                     self.pages.page(op.target)?,
                     &q.scratch.key,
                 );
-                if let Some(end) = self.advance(slot, io, stats)? {
+                if let Some(end) = self.advance(slot, io, stats, None)? {
                     finished.push(end);
                 }
             }
@@ -161,6 +216,7 @@ impl Runs {
         slot: usize,
         io: &mut Reads<Token>,
         stats: &mut Stats,
+        mut populated: Option<&[u8]>,
     ) -> Result<Option<(Job, End)>> {
         let q = &mut self.active[slot];
         let outcome = loop {
@@ -206,14 +262,42 @@ impl Runs {
                     }
                 }
                 Action::ReadKey { offset, len } => {
-                    stats.key_reads += 1;
-                    q.scratch.key.resize(usize::from(len), 0);
-                    io.scratch(Token::Lookup(slot), offset, mem::take(&mut q.scratch.key))?;
-                    return Ok(None);
+                    let Some(records) = &self.pages.records else {
+                        stats.key_reads += 1;
+                        q.read_key(slot, io, offset, len)?;
+                        return Ok(None);
+                    };
+                    let page = q.scratch.index_page(&self.pages, q.mapped)?;
+                    // Only the first probe can consume this completion. A
+                    // prefix collision may need another candidate immediately.
+                    let bytes = if let Some(bytes) = populated.take() {
+                        bytes
+                    } else {
+                        stats.key_reads += 1;
+                        match records.access(io, slot, &q.state, page)? {
+                            RecordAccess::Pending(count) => {
+                                stats.record_populates += 1;
+                                stats.record_pages += count as u64;
+                                return Ok(None);
+                            }
+                            RecordAccess::Ready(bytes) => {
+                                stats.record_reuses += 1;
+                                bytes
+                            }
+                        }
+                    };
+                    if let Action::Found(record) =
+                        q.state.resume_record(q.job.key.bytes(), page, bytes)
+                        && record.len != 0
+                    {
+                        let job = self.release(slot);
+                        self.ready.push_back((job, Payload::Mapped(record)));
+                        return Ok(None);
+                    }
                 }
                 Action::Found(record) if record.len != 0 => {
                     let job = self.release(slot);
-                    self.ready.push_back((job, record));
+                    self.ready.push_back((job, Payload::Read(record)));
                     return Ok(None);
                 }
                 Action::Found(_) => break End::Empty(Status::Hit),
@@ -272,6 +356,7 @@ fn failed_population_retries_every_waiter_against_the_file() -> Result<()> {
         super::IndexMode::Advisory,
         std::num::NonZeroUsize::new(1),
         false,
+        super::RecordMode::Read,
     )?;
     let mut io = Reads::new(file, io_uring::IoUring::new(2)?, 2, 2, 0, 13)?;
     let mut runs = Runs::new(header, pages);

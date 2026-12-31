@@ -1,0 +1,72 @@
+--- a/main.rs
++++ b/main.rs
+@@ -256,13 +256,14 @@
+     let servers = tasks.len();
+     ensure!((3..=5).contains(&servers), "server threads {tasks:?}");
+     let n = CLIENT.len().min(c.connections);
+-    let exe = if c.mode == "redis" {
+-        "/bench-redis"
++    let exe = if c.name == "original" {
++        "/original"
+     } else {
+         "/uring-kv"
+     };
+-    let mut cli = program(exe, CLIENT)
+-        .args([
++    let mut cmd = program(exe, CLIENT);
++    let paced = matches!(c.name.as_str(), "original" | "paced");
++    cmd.args([
+             "bench",
+             "--addr",
+             addr,
+@@ -279,19 +280,20 @@
+             "--phase-ms",
+             &c.ms.to_string(),
+             "--sample-ms",
+-            "1",
++            if paced { "100" } else { "1" },
+             "--deadline-us",
+             "2000",
+-            "--demand",
+-            "combined",
+             "--miss-every",
+             &c.miss.to_string(),
+-            "--seed",
+-            "42",
+-            "--arrival-seed",
+-            &c.seed.to_string(),
+-        ])
+-        .spawn()
++            "--batch-size",
++            "16",
++        ]);
++    if paced {
++        cmd.args(["--seed", &c.seed.to_string()]);
++    } else {
++        cmd.args(["--demand", &c.name, "--seed", "42", "--arrival-seed", &c.seed.to_string()]);
++    }
++    let mut cli = cmd.spawn()
+         .context("bench")?;
+     let launch = Instant::now();
+     let threads = loop {
+@@ -327,20 +329,7 @@
+         .lines()
+         .map(|s| Ok(serde_json::from_str(&s?)?))
+         .collect::<Result<_>>()?;
+-    // Keep phase and client reports intact. Send the 1 ms series column-wise
+-    // to keep the emulated serial port out of the next trial's warmup.
+-    let mut bins = json!({"kind":"bins"});
+-    for key in [
+-        "start_ms", "offered", "on_ns", "offered_on", "sent", "wire_starts",
+-        "generator_late", "suppressed", "window_full", "shared_full", "backoff",
+-        "socket_blocked", "local_rejected", "rtt_rejected", "hits", "misses",
+-        "late", "timeouts", "unanswered", "answer_p99_us", "dispatch_lag_p99_us",
+-    ] {
+-        bins[key] = Value::Array(rows.iter().filter(|r| r["kind"] == "sample")
+-            .map(|r| r[key].clone()).collect());
+-    }
+     rows.retain(|row| row["kind"] != "sample");
+-    rows.push(bins);
+     Ok((rows, cpu))
+ }
+

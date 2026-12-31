@@ -1,0 +1,103 @@
+--- a/src/server/worker/mapped.rs
++++ b/src/server/worker/mapped.rs
+@@ -19,6 +19,8 @@
+     Populate,
+     /// Populate on first use, then trust the unlocked mapping. Reclaimed pages can stall a GET.
+     Reuse,
++    Inline,
++    Direct,
+ }
+
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+@@ -85,6 +87,7 @@
+
+ pub(super) enum RecordAccess<'a> {
+     Ready(&'a [u8]),
++    Diagnostic(&'a [u8]),
+     Pending(usize),
+ }
+
+@@ -127,6 +130,19 @@
+         let range = self.region.range(record)?;
+         let start = range.start / PAGE * PAGE;
+         let len = range.end - start;
++        if matches!(self.mode, RecordMode::Inline | RecordMode::Direct) {
++            if self.mode == RecordMode::Inline {
++                // Same address, length, and advice as the ring operation.
++                // SAFETY: checked, immutable range with the owner in scope.
++                let rc = unsafe {
++                    libc::madvise(self.region.base.as_ptr().add(start).cast(), len, libc::MADV_POPULATE_READ)
++                };
++                if rc != 0 {
++                    return Err(io::Error::last_os_error()).context("inline madvise");
++                }
++            }
++            return Ok(RecordAccess::Diagnostic(self.region.bytes(record)?));
++        }
+         let op = RecordAdvice {
+             region: Arc::clone(&self.region),
+             slot,
+--- a/src/server/worker/runs.rs
++++ b/src/server/worker/runs.rs
+@@ -280,6 +280,10 @@
+                                 stats.record_pages += count as u64;
+                                 return Ok(None);
+                             }
++                            RecordAccess::Diagnostic(bytes) => {
++                                stats.direct_candidates += 1;
++                                bytes
++                            }
+                             RecordAccess::Ready(bytes) => {
+                                 stats.record_reuses += 1;
+                                 bytes
+--- a/src/server/worker.rs
++++ b/src/server/worker.rs
+@@ -125,6 +125,7 @@
+     pub record_populates: u64,
+     #[cfg(not(feature = "ebpf"))]
+     pub record_reuses: u64,
++    pub direct_candidates: u64,
+     #[cfg(not(feature = "ebpf"))]
+     pub record_pages: u64,
+     #[cfg(not(feature = "ebpf"))]
+--- a/src/transfer.rs
++++ b/src/transfer.rs
+@@ -61,6 +61,7 @@
+     pending: Slab<Pending<T>>,
+     pool: Pool,
+     pub counters: Counters,
++    force_key: bool,
+ }
+
+ #[derive(Default, Debug, serde::Serialize)]
+@@ -71,6 +72,7 @@
+     pub file_bytes: u64,
+     pub advice_sqes: u64,
+     pub advice_cqes: u64,
++    pub forced_key_sqes: u64,
+ }
+
+ // A credit may be unallocated, free, in the ring or owned by a writer.
+@@ -143,6 +145,7 @@
+             pending: Slab::with_capacity(depth),
+             pool: Pool::new(buffers, initial, frame_size),
+             counters: Counters::default(),
++            force_key: std::env::var_os("UKV_FORCE_KEY").is_some(),
+         })
+     }
+
+@@ -258,6 +261,14 @@
+             .offset(read.offset)
+             .build()
+             .user_data(slot as u64);
++        // On the locked index every zero-filled scratch request is a key.
++        // The payload starts after its nonempty wire header. Leave it alone.
++        let entry = if self.force_key && read.filled == 0 {
++            self.counters.forced_key_sqes += 1;
++            entry.flags(io_uring::squeue::Flags::ASYNC)
++        } else {
++            entry
++        };
+         // SAFETY: each pending read owns a distinct allocation, which stays
+         // untouched until its CQE, even when the client has disconnected.
+         unsafe { self.ring.submission().push(&entry) }.context("submission queue full")?;

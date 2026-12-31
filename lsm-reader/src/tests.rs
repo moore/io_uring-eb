@@ -143,3 +143,81 @@ fn malformed_completions_never_look_like_absences() {
         Action::Corrupt
     );
 }
+
+#[test]
+fn whole_candidates_use_the_adjacent_offset_or_the_page_end() {
+    // 254 entries on the header page, 256 on the next, one on the last.
+    // Each record has an eight-byte key and one byte of value.
+    let rows = FIRST_ENTRIES + PAGE_ENTRIES + 1;
+    let data = 4 * PAGE as u64;
+    let table = Table {
+        next: 0,
+        rows,
+        data,
+        end: data + 17 * u64::from(rows),
+    };
+    let file = Header {
+        tables: 1,
+        max_value: 1,
+        size: table.end,
+    };
+    let ends = [data + 17 * 254, data + 17 * 510, table.end];
+    for (page_no, first) in [0, 254, 510].into_iter().enumerate() {
+        let mut page = [0; PAGE];
+        let start = if page_no == 0 { HEADER } else { 0 };
+        let n = table.page_rows(page_no as u32).unwrap() as usize;
+        for i in 0..n {
+            let row = (first + i) as u64;
+            let pos = start + i * ENTRY;
+            page[pos..pos + 8].copy_from_slice(&row.to_be_bytes());
+            page[pos + 8..pos + 16].copy_from_slice(&(row * 17).to_be_bytes());
+        }
+        for row in first..first + n {
+            let key = (row as u64).to_be_bytes();
+            let mut search = Search::new(file);
+            search.select_page(table, Some(page_no as u32));
+            assert!(matches!(
+                search.resume(&key, &page, &[]),
+                Action::ReadKey { .. }
+            ));
+            let offset = data + row as u64 * 17;
+            assert_eq!(
+                search.candidate_record(&page, &ends),
+                Some((row, Record { offset, len: 17 }))
+            );
+            if row == first + n - 1 {
+                assert!(search.candidate_record(&page, &[]).is_none());
+            }
+            let mut packed = [0u8; 17];
+            packed[1] = 8;
+            packed[7] = 1;
+            packed[8..16].copy_from_slice(&key);
+            assert_eq!(
+                search.resume_record(&key, &page, &packed),
+                Action::Found(Record {
+                    offset: offset + 16,
+                    len: 1
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn an_inconsistent_mapped_extent_is_corruption_even_on_a_prefix_tie() {
+    let mut page = [0; PAGE];
+    page[..HEADER].copy_from_slice(&Table::encode(1, 10, 0));
+    let file = Header {
+        tables: 1,
+        max_value: 1,
+        size: 2 * PAGE as u64 + 10,
+    };
+    for n in [0, 7, 8, 9, 11] {
+        let mut s = Search::new(file);
+        let key = [0, 0]; // Same padded prefix as the stored one-byte key.
+        assert!(matches!(s.resume(&key, &page, &[]), Action::ReadKey { .. }));
+        let packed = [0, 1, 0, 0, 0, 0, 0, 1, 0, 42, 99];
+        assert!(s.candidate_record(&page, &[file.size + 1]).is_none());
+        assert_eq!(s.resume_record(&key, &page, &packed[..n]), Action::Corrupt);
+    }
+}

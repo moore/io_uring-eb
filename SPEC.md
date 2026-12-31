@@ -17,9 +17,11 @@ format and wire semantics below. Engine selection happens at build time.
 Clients do not negotiate a reader. The hash directory always uses the
 resident index.
 
-The Rust server's [index residency and boundary key options](docs/lsm.md#rust-index-options)
-change only how it accesses a validated LSM. They add no on-disk or wire
-fields. A mapped snapshot must remain immutable and accessible through
+The Rust server's [index](docs/lsm.md#rust-index-options) and
+[record options](docs/lsm.md#rust-record-options) change only how it
+accesses a validated LSM. The Rust defaults are `--lsm-index buffered`
+and `--lsm-records reuse`. These add no on-disk or wire fields.
+A mapped snapshot must remain immutable and accessible through
 shutdown. Replacing or truncating the bytes in place violates this contract.
 
 ### Hash fixture directory

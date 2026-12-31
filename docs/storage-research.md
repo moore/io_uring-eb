@@ -4,11 +4,13 @@
 [Seven earlier experiments](../experiments/read-path/README.md) ·
 [Index residency and flash results](../experiments/index-residency/README.md)
 
-**Decision.** Keep buffered Rust as the default. For this immutable LSM,
-try the full-key page directory when locked memory is scarce. When
-the whole index fits and the snapshot is trustworthy, lock the index at
-startup. Both approaches leave value reads asynchronous. Use the unlocked
-cache as an experiment where an occasional query-thread stall is acceptable.
+**Decision.** The Rust LSM defaults to a buffered index and
+[`--lsm-records reuse`](lsm.md#rust-record-options). Repeated probes
+of a populated row bypass the file ring for the record. If Linux
+reclaims those pages, the query worker can stall on a fault. Use
+`--lsm-records read` for separate asynchronous key and value reads.
+The index policy is independent. Try the full-key page directory when
+locked memory is scarce or lock the index at startup when it fits.
 
 ## Can a second query worker raise timely throughput?
 
@@ -105,10 +107,51 @@ A matching tombstone ends the search. The [shared Rust traversal](../lsm-reader/
 requests one dependent read at a time. The default [Rust driver](../src/server/worker/runs.rs)
 interleaves searches. The optional [eBPF driver](../src/server/worker/ebpf.rs)
 runs the traversal inside `io_uring`. The Rust server now offers
-[multiple index policies](lsm.md#rust-index-options). A hash cache in
+[multiple index policies](lsm.md#rust-index-options) and
+[record access modes](lsm.md#rust-record-options). A hash cache in
 front of the LSM remains a proposal.
 
 ## Which results guide the decision?
+
+### Does one asynchronous population beat two reads?
+
+The [whole-record experiment](../experiments/demand/compare/records/README.md)
+keeps the locked index and the directory. Each matching prefix supplies
+an offset and a length, so one `MADV_POPULATE_READ` can cover the key
+and value. After completion the query thread checks the full key and
+copies the value directly from that mapping into a reply buffer.
+
+**Linux execution context matters.** In the warm KVM trace, all
+835,605 ring population requests became `io-wq` jobs. None of the
+2,265,230 ordinary reads took that path. Forcing only the key read
+onto a worker reduced timely replies by a median 30.4% across ten
+paired schedules at 700k/s. A lower number of submitted operations
+does not guarantee less work. Count worker CPU, query CPU, submissions
+and actual kernel entries separately.
+
+**Separate the operation from its dispatch.** In the
+[fixed-work check](../experiments/demand/compare/records/README.md#deliver-the-same-65536-records-without-tcp)
+with one warm hit in flight, a direct mapped load plus copy took
+0.29 µs. Adding synchronous population raised that to 1.18 µs.
+Submitting the population on the ring took 5.96 µs. A single ordinary
+buffered read of the entire record plus a copy took 1.64 µs. With
+32 hits in flight the respective costs were 0.29, 1.12, 1.54 and
+1.01 µs. The batch spread dispatch costs over more hits.
+
+The [`reuse` mode](lsm.md#rust-record-options) avoids most repeated
+advice by remembering which records were populated. Each bit records
+a past success. It cannot identify later eviction. Before relying
+on this path under memory pressure, measure how a cold record affects
+an unrelated hot client on the same query worker.
+
+In the [TCP control](../experiments/demand/compare/records/README.md#can-an-ordinary-read-fetch-the-whole-candidate),
+one ordinary read covered an entire 4,112-byte record. At 200k/s,
+it improved timely throughput by a paired median 6.3% over split
+reads and 22.3% over ring population. At 700k/s it still improved
+throughput, but its p99 exceeded that of split reads in 11 of 12
+pairs. The control assumes fixed-size values and unique prefixes.
+A general implementation would need to account for speculative
+value reads, bound scratch memory and preserve collisions and deletes.
 
 ### Earlier warm throughput
 

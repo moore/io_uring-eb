@@ -1,0 +1,140 @@
+--- a/main.rs
++++ b/main.rs
+@@ -32,7 +32,7 @@
+ }
+
+ const SERVER: &[usize] = &[0, 2, 4, 6, 8];
+-const CLIENT: &[usize] = &[10, 11, 12, 13, 14, 15];
++const CLIENT: &[usize] = &[10, 12, 14, 11, 13, 15];
+
+ fn pin(tid: i32, cpus: &[usize]) -> std::io::Result<()> {
+     unsafe {
+@@ -127,10 +127,11 @@
+     println!("UKV_FS type=0x{:x}", fs.f_type);
+     pin(0, &[1])?;
+     println!(
+-        "UKV_BOOT {} online={} ticks={}",
++        "UKV_BOOT {} online={} ticks={} clock={}",
+         fs::read_to_string("/proc/sys/kernel/osrelease")?.trim(),
+         fs::read_to_string("/sys/devices/system/cpu/online")?.trim(),
+-        unsafe { libc::sysconf(libc::_SC_CLK_TCK) }
++        unsafe { libc::sysconf(libc::_SC_CLK_TCK) },
++        fs::read_to_string("/sys/devices/system/clocksource/clocksource0/current_clocksource")?.trim()
+     );
+     Ok(())
+ }
+@@ -217,6 +218,9 @@
+         "700",
+     ]);
+     check::options(c, &mut cmd, "read")?;
++    if c.mode == "rust" {
++        cmd.args(["--lsm-index", "locked", "--lsm-fences"]);
++    }
+     let mut srv = cmd.spawn().context("serve")?;
+     let mut server = BufReader::new(srv.stdout.take().unwrap()).lines();
+     let hello: Value = serde_json::from_str(&server.next().context("missing ready")??)?;
+@@ -275,10 +279,16 @@
+             "--phase-ms",
+             &c.ms.to_string(),
+             "--sample-ms",
+-            "100",
++            "1",
++            "--deadline-us",
++            "2000",
++            "--demand",
++            "combined",
+             "--miss-every",
+             &c.miss.to_string(),
+             "--seed",
++            "42",
++            "--arrival-seed",
+             &c.seed.to_string(),
+         ])
+         .spawn()
+@@ -312,11 +322,25 @@
+     }
+     let out = cli.wait_with_output()?;
+     ensure!(out.status.success(), "client {}", out.status);
+-    let rows: Vec<Value> = out
++    let mut rows: Vec<Value> = out
+         .stdout
+         .lines()
+         .map(|s| Ok(serde_json::from_str(&s?)?))
+         .collect::<Result<_>>()?;
++    // Keep phase and client reports intact. Send the 1 ms series column-wise
++    // to keep the emulated serial port out of the next trial's warmup.
++    let mut bins = json!({"kind":"bins"});
++    for key in [
++        "start_ms", "offered", "on_ns", "offered_on", "sent", "wire_starts",
++        "generator_late", "suppressed", "window_full", "shared_full", "backoff",
++        "socket_blocked", "local_rejected", "rtt_rejected", "hits", "misses",
++        "late", "timeouts", "unanswered", "answer_p99_us", "dispatch_lag_p99_us",
++    ] {
++        bins[key] = Value::Array(rows.iter().filter(|r| r["kind"] == "sample")
++            .map(|r| r[key].clone()).collect());
++    }
++    rows.retain(|row| row["kind"] != "sample");
++    rows.push(bins);
+     Ok((rows, cpu))
+ }
+
+--- a/redis.rs
++++ b/redis.rs
+@@ -24,7 +24,7 @@
+
+ pub(super) fn trial(c: &Case, file: &str) -> Result<Value> {
+     ensure!(
+-        c.tables == 0 && c.bytes == 4096 && c.records == 4096,
++        c.tables == 0 && c.bytes == 4096 && c.records == 65536,
+         "Redis reference fixture"
+     );
+     let mut srv = program("/redis-server", SERVER)
+@@ -77,17 +77,25 @@
+         data.len() == c.records as usize * c.bytes,
+         "wrong fixture size"
+     );
+-    for (i, value) in data.chunks_exact(c.bytes).enumerate() {
+-        let socket = s.get_mut();
+-        socket.write_all(b"*3\r\n$3\r\nSET\r\n$8\r\n")?;
+-        socket.write_all(&(i as u64).to_be_bytes())?;
+-        socket.write_all(b"\r\n$4096\r\n")?;
+-        socket.write_all(value)?;
+-        socket.write_all(b"\r\n")?;
+-        let mut reply = [0; 5];
+-        s.read_exact(&mut reply)?;
+-        ensure!(&reply == b"+OK\r\n", "Redis SET failed");
++    // Pipeline fixture SETs only. Every timed GET still has its own write.
++    let mut batch = Vec::new();
++    for (group, chunk) in data.chunks(64 * c.bytes).enumerate() {
++        batch.clear();
++        for (offset, value) in chunk.chunks_exact(c.bytes).enumerate() {
++            batch.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$8\r\n");
++            batch.extend_from_slice(&((group * 64 + offset) as u64).to_be_bytes());
++            batch.extend_from_slice(b"\r\n$4096\r\n");
++            batch.extend_from_slice(value);
++            batch.extend_from_slice(b"\r\n");
++        }
++        s.get_mut().write_all(&batch)?;
++        for _ in 0..chunk.len() / c.bytes {
++            let mut reply = [0; 5];
++            s.read_exact(&mut reply)?;
++            ensure!(&reply == b"+OK\r\n", "Redis SET failed");
++        }
+     }
++    drop(data);
+     let mut tasks = vec![srv.id() as i32];
+     let task_ids = ids(srv.id())?;
+     for i in 1..SERVER.len() {
+@@ -113,7 +121,11 @@
+         .parse::<u64>()?;
+     let stats = json!({"version":field(&end,"redis_version:")?,"received":gets,
+         "hits":count("keyspace_hits:")?,"misses":count("keyspace_misses:")?,
+-        "used_memory":count("used_memory:")?,"io_threads":5});
++        "used_memory":count("used_memory:")?,"io_threads":5,
++        "io_threads_active":count("io_threads_active:")?,
++        "evicted_keys":count("evicted_keys:")?,
++        "rejected_connections":count("rejected_connections:")?,
++        "total_error_replies":count("total_error_replies:")?});
+     s.get_mut().write_all(b"SHUTDOWN NOSAVE\r\n")?;
+     ensure!(srv.wait()?.success(), "Redis shutdown");
+     Ok(json!({"config":c,"rows":rows,"cpu":cpu,"server":{"stats":stats}}))

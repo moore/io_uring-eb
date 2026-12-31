@@ -180,6 +180,16 @@ impl<T> Reads<T> {
         self.pool.recycle(frame);
     }
 
+    #[cfg(not(feature = "ebpf"))]
+    pub fn copy_value(&mut self, id: u64, value: &[u8]) -> Vec<u8> {
+        let mut frame = self.pool.take();
+        debug_assert!(HEADER + value.len() <= frame.capacity());
+        frame.clear();
+        frame.extend_from_slice(&wire::header(id, Status::Hit, value.len() as u32));
+        frame.extend_from_slice(value);
+        frame
+    }
+
     pub fn start(&mut self, conn: T, id: u64, record: Record) -> Result<()> {
         debug_assert!(self.can_start(self.depth) && record.len != 0);
         let mut frame = self.pool.take();

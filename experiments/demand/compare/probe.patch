@@ -1,0 +1,18 @@
+--- a/main.rs
++++ b/main.rs
+@@ -432,7 +432,14 @@
+                 .open(format!("{event}/trigger"))?
+                 .write_all(b"hist:keys=opcode\n")?;
+         }
+-        let result = if c.mode == "redis" {
++        let result = if c.mode == "probe" {
++            let probe = program("/probe", &[2])
++                .args([&file, &c.name, &c.variant, &c.seed.to_string()])
++                .output()?;
++            ensure!(probe.status.success(), "probe {}", probe.status);
++            let stat: Value = serde_json::from_slice(&probe.stdout)?;
++            Ok(json!({"config": c, "probe": stat}))
++        } else if c.mode == "redis" {
+             redis::trial(c, &file)
+         } else {
+             trial(c, &file)

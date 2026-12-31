@@ -46,7 +46,11 @@ pub(super) fn server(c: &Case) -> Result<Command> {
     Ok(cmd)
 }
 
-pub(super) fn options(c: &Case, cmd: &mut Command) -> Result<()> {
+pub(super) fn options(c: &Case, cmd: &mut Command, records: &str) -> Result<()> {
+    // Index and placement controls keep the original split record reads.
+    if c.mode == "rust" {
+        cmd.args(["--lsm-records", records]);
+    }
     let map = match c.variant.as_str() {
         "one" => "0,2,4",
         "two" | "spare" | "rx" | "query" | "tx" => "0,2,4,6",

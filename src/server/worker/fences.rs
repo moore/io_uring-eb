@@ -67,7 +67,7 @@ mod tests {
             runs: vec![run],
         })?;
         let mut index = None;
-        let (_, header) = lsm::inspect(&file, |_, table, _, first, last| {
+        let (_, header) = lsm::inspect(&file, |_, table, _, first, last, _| {
             index
                 .get_or_insert_with(|| Fences::new(table, first))
                 .push(last);

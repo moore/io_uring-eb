@@ -67,7 +67,8 @@ def verify(d):
 def trial(args, model, rate, seed, client_binary):
     server, client = args.server_cpus, args.client_cpus
     service = [BINARY, "serve", args.fixture, "--addr", "127.0.0.1:0", "--clients", str(CLIENTS),
-               "--lsm-index", "locked", "--lsm-fences", "--cpu-map", ",".join(map(str, server))]
+               "--lsm-index", "locked", "--lsm-fences", *tune.buffered_record_args(BINARY),
+               "--cpu-map", ",".join(map(str, server))]
     with tune.run(server, service) as db:
         hello = json.loads(db.stdout.readline())
         threads = tune.ready(db, len(server), server=True)
