@@ -26,6 +26,16 @@ guest privileges. The [native record study](../experiments/demand/compare/record
 replays the saved arrival schedules on the host. Earlier KVM timings
 remain separate.
 
+## Does a busy receiver need another core?
+
+In the [independent worker experiment](../experiments/query-workers/README.md#is-the-receiver-out-of-cpu)
+with one query worker and three writers, turning off just the
+receiver's idle polling dropped its CPU from 99% to 75% at roughly
+331k timely replies/s. Client generator lag limited the test. There
+is still a reason to measure more receivers, especially during
+bursts, but average CPU with polling enabled overstates the amount
+of work that must run on that thread.
+
 ## How does a warm table compare with Redis?
 
 **Result, 2026-12-31.** In the [native mixed-demand study](../experiments/demand/compare/warm-redis/README.md),

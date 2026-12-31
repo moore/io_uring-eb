@@ -1,0 +1,50 @@
+{
+  "kernel": "7.3.0-27-generic",
+  "arch": "x86_64",
+  "processor": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "cpu_groups": [
+    [
+      0,
+      1
+    ],
+    [
+      2,
+      3
+    ],
+    [
+      4,
+      5
+    ],
+    [
+      6,
+      7
+    ],
+    [
+      8,
+      9
+    ],
+    [
+      10,
+      11
+    ],
+    [
+      12,
+      13
+    ],
+    [
+      14,
+      15
+    ]
+  ],
+  "page_bytes": 4096,
+  "timing": {
+    "clocksource": "hpet",
+    "governor": "powersave",
+    "driver": "amd-pstate-epp"
+  },
+  "execution": "native",
+  "binary": "362660f8e95711daa6e1ca28bdb453401cc8dd2acbf514dbf8253b401d0713a8",
+  "lab": "777a8c540eec3ee0a78a24f9e5714660c51aa16cbc85938db73a6305d686cca6",
+  "fixture": "febc0406ddb0c75d790f6beddf4b7565c8318ef1bfc949bdc87fa6682e2fc02f",
+  "fixture_pages": 66057
+}

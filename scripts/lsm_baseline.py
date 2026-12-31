@@ -17,6 +17,7 @@ RATES = {8: 700_000, 128: 700_000, 1024: 300_000, 4000: 700_000}
 
 def schedule(args, cores, digest):
     """Keep each matched group together. Reverse the order on alternating seeds."""
+    queries = getattr(args, "queries", 1)
     for rep in range(args.pairs):
         rng = random.Random(args.seed + rep // 2)
         groups = []
@@ -30,11 +31,12 @@ def schedule(args, cores, digest):
                     evict = mode == "evicted"
                     case = [streams, 0, args.generators, 4096, 1 if mode == "miss" else 20,
                             700, [rate] if evict else [rate, rate]]
-                    cpus = tune.mapped_placement(cores, case, args.cpu_map)
+                    cpus = tune.mapped_placement(cores, case, args.cpu_map, queries=queries)
                     tune.check(len(cpus[1]) == args.generators <= streams,
                                "need one free logical CPU and one stream per generator")
                     common = dict(name=f"{mode}-{records}-{streams}c", case=case, records=records,
-                                  options=[], cpus=cpus, cpu_map=args.cpu_map, ms=args.ms,
+                                  options=["--queries", str(queries)] if queries > 1 else [],
+                                  cpus=cpus, cpu_map=args.cpu_map, ms=args.ms,
                                   client_sha=digest, server_sha=digest, kernel=os.uname().release,
                                   seed=args.seed + rep, cache="evicted" if evict else "warm")
                     group = [dict(common, variant=f"lsm{n}" if n else "hash", lsm_tables=n)
@@ -70,7 +72,7 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--table-policy", choices=["warm", "mlock", "cold"],
                    help="Required for current servers. Omit for the archived split-read control.")
-    p.add_argument("--cpu-map", required=True, metavar="RX,QUERY,WRITER[,...]")
+    tune.cpu_arguments(p)
     p.add_argument("--generators", type=int, default=6)
     p.add_argument("--pairs", type=int, default=5)
     p.add_argument("--ms", type=int, default=1000)
@@ -79,6 +81,7 @@ def main():
     p.add_argument("--connections", type=int, choices=RATES, nargs="+", default=list(RATES))
     p.add_argument("--cache", choices=["warm", "evicted"], nargs="+")
     args = p.parse_args()
+    args.cpu_map, args.queries = tune.manual_map(p, args, required=True)
     if args.cache is None:
         args.cache = ["warm"] if args.table_policy == "mlock" else ["warm", "evicted"]
     if args.table_policy == "mlock" and "evicted" in args.cache:
@@ -86,7 +89,6 @@ def main():
     tune.check(args.pairs > 0 and args.ms >= 400 and args.ms % 100 == 0 and
                args.generators > 0 and 0 < min(args.records) <= max(args.records) < 2**20,
                "invalid experiment dimensions")
-    tune.check(not args.cpu_map.startswith("auto:"), "use a fixed writer count")
     binary = args.binary.resolve()
     digest = tune.signature(binary)
     cores = tune.topology()

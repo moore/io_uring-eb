@@ -118,20 +118,29 @@ decision when more elaborate adaptation has no reproducible benefit.
 
 ## CPU placement
 
-`serve --cpu-map RX,QUERY,W1[,W2,...]` assigns one Linux logical CPU
-to each service thread. Use decimal IDs in role order. An exact map
-chooses the writer count. One to eight writers are supported, up to
-`--max-connections`. Reuse a CPU ID to put two roles on the same CPU.
-The server rejects a map outside its inherited affinity and never
-silently moves a role to a different CPU. Without this flag the server
-keeps its inherited affinity.
+Use one option for each role you want to pin. Pick Linux logical CPU
+IDs within the inherited affinity. A role with no explicit CPU keeps
+that affinity. Repeated IDs let threads share a CPU.
 
-| Argument | Receiver | Query worker | Writers |
-| --- | ---: | ---: | --- |
-| `--cpu-map 0,2,4,6,8` | 0 | 2 | Three, in order on 4, 6, 8 |
-| `--cpu-map 8,2,0,6,4` | 8 | 2 | Three, in order on 0, 6, 4 |
-| `--cpu-map 0,2,4,4` | 0 | 2 | Two, both on 4 |
-| `--cpu-map auto:0,2,4,6,8` | 0 | 2 | Up to three, taking 4 first, then 6 and 8 |
+```sh
+target/release/uring-kv serve snapshot.lsm --table-policy warm \
+  --receiver-cpu 0 --query-cpus 2,10 --writer-cpus 4,6,8
+```
+
+| Options | Receiver | Query workers | Writers |
+| --- | --- | --- | --- |
+| None | Unpinned | One unpinned | Automatic, unpinned |
+| `--queries 2` | Unpinned | Two unpinned | Automatic, unpinned |
+| `--query-cpus 2,10` | Unpinned | 2, 10 | Automatic, unpinned |
+| `--writer-cpus 4,6` | Unpinned | One unpinned | 4, 6 |
+| `--receiver-cpu 0 --query-cpus 2,8 --writer-cpus 4,6` | 0 | 2, 8 | 4, 6 |
+| `--receiver-cpu 0 --query-cpus 2 --writer-cpus auto:4,6,8` | 0 | 2 | Up to three, in list order |
+
+Query and writer lists each take one to eight entries. Use
+`--queries` only when omitting `--query-cpus`. An exact writer list
+cannot exceed `--max-connections`. An `auto:` prefix lets calibration
+choose the first N writer CPUs in the order given. The laboratory
+`--writers` override must match an exact list or fit the candidate list.
 
 Inspect `lscpu -e=CPU,CORE,SOCKET,NODE` and the current
 `Cpus_allowed_list` in `/proc/self/status` before choosing IDs.
@@ -140,25 +149,31 @@ sets [thread affinity](https://man7.org/linux/man-pages/man2/sched_setaffinity.2
 only. It provides no exclusive reservation, memory binding, page cache
 placement or IRQ routing. Keep those factors in mind in NUMA experiments.
 
-The startup JSON contains `tuning.cpu_map` with `receiver`, `query`,
-`writers` in service order and `automatic_writers`. The map is `null`
-without a request. For an automatic map only the writer CPUs actually
-used appear in the result. The startup probe sees the union of the
-requested CPUs, including all candidate writer slots. The laboratory
-`--writers` override must agree with an exact map or fit the slots in
-an automatic map.
+The startup JSON reports counts in `tuning.queries` and `tuning.writers`.
+The `tuning.cpu_map` field is null if no CPUs are specified. Otherwise
+`receiver` and `query` give the receiver and first query CPU, or null
+for unpinned roles. `queries` lists the query CPUs and is omitted when
+exactly one is pinned. `writers` lists only selected writer CPUs.
+Unpinned groups have empty CPU lists. `automatic_writers` indicates
+automatic sizing. When all roles are pinned, the startup probe runs on
+the union of the requested CPUs including all candidate writer CPUs.
+Partial pinning leaves the probe on the inherited CPU set.
+
+Older commands can still use `--cpu-map` with the receiver first, then
+the number of query CPUs specified by `--queries` (default one), then
+the writers. It cannot be combined with any of the three role options.
 
 ### Placement experiments
 
-By default `scripts/tune.py` passes a rotating `auto:` map to capable
-servers. For older binaries it applies the same order externally.
+By default `scripts/tune.py` rotates placement and passes an automatic
+writer list to capable servers. For older binaries it applies the same order externally.
 When a case assigns fewer CPUs than service threads the runner leaves
-the threads free within that set. An explicit `--cpu-map` replaces the
-rotation and fixes the server CPU set across seeds. This requires a
+the threads free within that set. To fix the server CPU set across
+seeds, provide all three role options to the runner. This requires a
 server with native map support. The runner excludes the mapped physical
 cores and their siblings from generator placement unless sharing was
 requested or the case specifically tests SMT. The standalone demo and
-`scripts/slow_streams.py` accept the same flag for their private servers,
+`scripts/slow_streams.py` accept the role options for their private servers,
 leaving the client processes on their inherited CPUs.
 
 For a paired placement test on our eight-core host, use the same
@@ -171,7 +186,8 @@ cargo build --release --locked
 kv=target/release/uring-kv
 out=$(mktemp -d target/placement.XXXXXXXX)
 python3 scripts/tune.py --client "$kv" --out "$out" \
-  --cases placement busy --cpu-map 0,2,4,6,8 --unpin-variant linux \
+  --cases placement busy --receiver-cpu 0 --query-cpus 2 --writer-cpus 4,6,8 \
+  --unpin-variant linux \
   --warm --ms 1200 --pairs 8 --seed 73601 \
   --variant linux="$kv" --variant pinned="$kv"
 python3 scripts/tune_report.py "$out" linux
@@ -187,7 +203,7 @@ rejects a change in writer count in a placement comparison. To hold
 that count fixed when calibration varies, use the same `tuning-lab`
 binary and `,writers=3` on both labels.
 
-### Checking the new CPU map on loopback
+### Checking CPU placement on loopback
 
 We tested five workloads on the Ryzen 9 5900HX with the same client
 executable from `74e4656`. Each row compares free scheduling within
@@ -267,7 +283,10 @@ individual stage after startup.
 | `--retire-every` | 10,000 | Sample at this many retirements or a full drain, whichever comes first |
 | `--outbound` | 67,108,864 | Maximum pooled response storage |
 | `--max-connections` | 4,096 | Maximum simultaneous streams, including disconnects that still own work |
-| `--cpu-map` | Unpinned | Optional ordered assignment of receiver, query worker and writer CPUs |
+| `--queries` | 1 | Query workers sharing the snapshot and admission limit, from 1 to 8 |
+| `--receiver-cpu` | Unpinned | Receiver CPU ID |
+| `--query-cpus` | Unpinned | One query worker per ID, mutually exclusive with `--queries` |
+| `--writer-cpus` | Automatic | One writer per ID, or automatic sizing with the `auto:` prefix |
 
 Start with the default measurement interval. A lower count gives
 the controller more opportunities to react during sustained load,
@@ -304,7 +323,7 @@ the new server would still use the new feedback code and accounting.
 
 ## Learning useful concurrency
 
-The job, per-writer reply and receipt queues each reserve one slot per
+The per-worker job, per-writer reply and shared receipt queues each reserve one slot per
 possible admitted GET, with an absolute cap of 4,096. This is a memory
 and correctness bound. The live limit is usually much lower. On a
 pressured interval the receiver calculates retirements per second and
@@ -330,9 +349,12 @@ contribute residence time but invalidate the interval for control.
 ## Payload storage
 
 The startup report gives the frame size, hard buffer count and initial
-allocation. The final counters `max_buffers` and `allocated_buffers`
-describe peak simultaneous use and actual retained allocations in
-frames. `buffer_stalls` counts newly deferred jobs when there were no
+allocation. Each worker has its own pool. Divide the global counts
+evenly with any remainder assigned to the lowest worker IDs. Each
+worker needs at least two frames. The per-stream cap cannot exceed
+half the smallest pool. The final counters `max_buffers` and
+`allocated_buffers` describe the highest peak on any individual worker
+and the total retained allocation in frames. `buffer_stalls` counts newly deferred jobs when there were no
 buffer credits. `depth_stalls` counts those deferred with spare buffers
 when the read limit was reached. Empty spins do not repeat a stall.
 The harness also samples the process's resident high-water mark from
@@ -340,8 +362,12 @@ Linux near the end of the measured phase. It includes memory outside
 the pool.
 
 `tuning.ring_depth` is the maximum simultaneous reads the server allows.
-`tuning.depth` is the initial working limit. The final `read_depth`
-includes changes and the last working limit. A full file ring does not
+`tuning.depth` is the initial working limit. Both totals are divided
+over the query workers with at least one slot each. Each controller
+then adapts independently within its share. The final
+`queries[].resources` describes the allocation. `queries[].read_depth`
+shows the adjustments and last limit. The original `read_depth`,
+`query_turn` and `query_idle` fields describe the first worker. A full file ring does not
 stall an inline miss unless a prior GET is already waiting for a slot.
 The depth controller counts only turns starting at least one read.
 If runnable demand exceeds the current width, grow by at most a factor
@@ -357,7 +383,7 @@ no ownership information and never cancels an issued read.
 Allocate service rings before announcing the listener. On a kernel
 resource error (`ENOMEM`, `ENOSPC` or `EAGAIN`), halve the requested
 capacity and retry. A smaller read ring immediately constrains the
-working read depth. The file ring is required, even at depth one.
+working read depth. Retry all file rings together, with a floor of one slot per worker.
 Retry the socket rings as a set. If necessary every writer can do
 single-socket sends directly. No live socket changes owner.
 
@@ -387,8 +413,8 @@ At startup count distinct physical cores in the allowed CPU list,
 accounting for SMT siblings and capping the count at Rust's process
 parallelism estimate. This respects a smaller CPU affinity set or
 CPU-time quota where visible. The following rules apply to automatic
-writer selection. An exact CPU map sets the writer count directly.
-Reserve a receiver and a query worker. At least one writer runs even
+writer selection. An exact writer CPU list sets the writer count directly.
+Reserve a receiver and all requested query workers. At least one writer runs even
 when that means sharing a core. Use at most eight, the width of the
 notification mask, and at most one per permitted connection.
 
@@ -398,7 +424,10 @@ readiness and receives one 26-byte request. The second looks up a key,
 writes a response header and copies up to 8 KiB from an anonymous
 memory file with a positional read. This estimates warm lookup and
 copy cost without asking a kernel worker to service an isolated read.
-Skip it when all values are empty.
+Skip it when all values are empty. With M query workers the estimate
+is `U = max(receive_ns, query_ns / M)`. It assumes even distribution
+and perfect scaling of lookup work. It does not model cache misses,
+handoff costs or a busy socket tied to one writer.
 
 If `S <= U`, use one writer. With evenly distributed work, adding
 writer `n` saves about `S / (n − 1) − S / n` per GET. Stop at the

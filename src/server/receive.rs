@@ -71,7 +71,9 @@ pub(super) struct Front {
     pub conns: Slab<Connection>,
     per_stream: usize,
     active_streams: usize,
-    jobs: Sender<Job>,
+    jobs: Vec<Sender<Job>>,
+    pub route: super::routing::Router,
+    notify: u8,
     receipts: Receiver<Receipt>,
     pub admission: Admission,
     pub stats: Stats,
@@ -82,7 +84,7 @@ impl Front {
         cfg: Config,
         plan: super::tuning::Plan,
         admission: Admission,
-        jobs: Sender<Job>,
+        jobs: Vec<Sender<Job>>,
         receipts: Receiver<Receipt>,
     ) -> Result<Self> {
         let listener = TcpListener::bind(cfg.addr)?;
@@ -112,6 +114,8 @@ impl Front {
             ),
             scratch: Box::new([0; READ_CAPACITY]),
             idle: super::idle::Idle::new(plan.receive_polls, cfg.fixed.receive_polls.is_some()),
+            route: super::routing::Router::new(plan.queries, plan.writers),
+            notify: 0,
             cfg,
             plan,
             listener,
@@ -170,7 +174,7 @@ impl Front {
                 peer: Arc::new(Peer {
                     stream,
                     id,
-                    writer: id % self.plan.writers,
+                    writer: self.route.connect(id),
                     closed: false.into(),
                     blocked: false.into(),
                 }),
@@ -194,14 +198,18 @@ impl Front {
         }
         self.reactor.remove(&c.peer.stream)?;
         c.disconnected = true;
+        self.route.disconnect(c.peer.writer);
         c.peer.close();
         if c.outstanding == 0 {
             self.conns.remove(conn);
             self.waiting_for_fd = false;
         } else {
             // A closed GET may be waiting behind a completely stalled pool.
-            shared.cancel_pending.store(true, Release);
-            shared.query.notify();
+            // A single connection can have work on every query worker.
+            for q in &shared.queries {
+                q.cancel_pending.store(true, Release);
+                q.bell.notify();
+            }
         }
         Ok(())
     }
@@ -218,6 +226,7 @@ impl Front {
             }
             let c = &mut self.conns[conn];
             c.outstanding -= 1;
+            self.route.retire(c.peer.writer);
             if c.outstanding == 0 {
                 self.active_streams -= 1;
             }
@@ -286,8 +295,14 @@ impl Front {
         }
         let stream_full = self.stream_full(self.conns[conn].outstanding);
         let c = &mut self.conns[conn];
-        let blocked = c.peer.blocked.load(Acquire)
-            || shared.blocked_buffers.load(Acquire) >= self.plan.buffers;
+        let query = if c.peer.blocked.load(Acquire)
+            || shared.blocked_buffers.load(Acquire) >= self.plan.buffers
+        {
+            None
+        } else {
+            self.route.query(&shared.queries)
+        };
+        let blocked = query.is_none();
         if !self.admission.admit(!blocked && !stream_full) {
             self.stats.rejected_full += 1;
             if blocked {
@@ -307,8 +322,11 @@ impl Front {
         self.stats.max_stream_outstanding = self.stats.max_stream_outstanding.max(c.outstanding);
         self.stats.admitted += 1;
         self.stats.max_outstanding = self.stats.max_outstanding.max(self.admission.outstanding());
+        let query = query.expect("only eligible jobs are admitted");
+        self.route.dispatch(query, c.peer.writer);
+        self.notify |= 1 << query;
         deliver(
-            &self.jobs,
+            &self.jobs[query],
             Job {
                 peer: Arc::clone(&c.peer),
                 id: req.id,
@@ -430,7 +448,11 @@ impl Front {
                 }
             }
             if self.stats.admitted != before {
-                shared.query.notify();
+                while self.notify != 0 {
+                    let i = self.notify.trailing_zeros() as usize;
+                    self.notify &= self.notify - 1;
+                    shared.queries[i].bell.notify();
+                }
                 self.idle.worked();
             }
         }
@@ -440,6 +462,7 @@ impl Front {
     pub(super) fn finish(&self) -> Result<()> {
         ensure!(
             self.conns.is_empty()
+                && self.route.drained()
                 && self.receipts.is_empty()
                 && self.active_streams == 0
                 && self.admission.outstanding() == 0

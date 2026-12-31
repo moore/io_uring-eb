@@ -88,7 +88,7 @@ pub(super) enum Check {
 }
 
 impl Calibration {
-    pub(super) fn idle_turns(&self, writers: usize, target_us: u64, check: Check) -> usize {
+    pub(super) fn idle_turns(&self, roles: usize, target_us: u64, check: Check) -> usize {
         let Some(cost) = &self.wait else { return 0 };
         let available = self.allowed_cores.unwrap_or(0).min(self.parallelism);
         if available <= 1 {
@@ -103,7 +103,7 @@ impl Calibration {
         // getting its receipt back may each require a wake. Use one
         // complete exchange for the whole cycle, prorated if several
         // roles must share a core.
-        let roles = (2 + writers) as u64;
+        let roles = roles as u64;
         let cycle = cost.wake_ns * 2;
         let budget = (cycle * roles.min(available as u64) / roles).min(target_us * 1000);
         (budget / poll).min(u16::MAX as u64) as usize
@@ -121,26 +121,26 @@ mod tests {
             parallelism: 4,
             ..Default::default()
         };
-        assert_eq!(c.idle_turns(2, 700, Check::Receiver), 0);
+        assert_eq!(c.idle_turns(4, 700, Check::Receiver), 0);
         c.wait = Some(WaitCost {
             poll_ns: 200,
             channel_ns: 20,
             ready_ns: 10,
             wake_ns: 8000,
         });
-        assert_eq!(c.idle_turns(2, 700, Check::Receiver), 80);
-        assert_eq!(c.idle_turns(2, 1, Check::Receiver), 5);
-        assert_eq!(c.idle_turns(2, 700, Check::Query), 800);
-        assert_eq!(c.idle_turns(2, 700, Check::Writer), 1600);
-        assert_eq!(c.idle_turns(2, 1, Check::Writer), 100);
-        assert_eq!(c.idle_turns(3, 700, Check::Query), 640);
+        assert_eq!(c.idle_turns(4, 700, Check::Receiver), 80);
+        assert_eq!(c.idle_turns(4, 1, Check::Receiver), 5);
+        assert_eq!(c.idle_turns(4, 700, Check::Query), 800);
+        assert_eq!(c.idle_turns(4, 700, Check::Writer), 1600);
+        assert_eq!(c.idle_turns(4, 1, Check::Writer), 100);
+        assert_eq!(c.idle_turns(5, 700, Check::Query), 640);
         c.parallelism = 2;
-        assert_eq!(c.idle_turns(1, 700, Check::Query), 533);
+        assert_eq!(c.idle_turns(3, 700, Check::Query), 533);
         c.parallelism = 1;
-        assert_eq!(c.idle_turns(1, 700, Check::Query), 0);
+        assert_eq!(c.idle_turns(3, 700, Check::Query), 0);
         c.parallelism = 4;
         c.allowed_cores = None;
-        assert_eq!(c.idle_turns(2, 700, Check::Receiver), 0);
+        assert_eq!(c.idle_turns(4, 700, Check::Receiver), 0);
     }
 
     #[test]

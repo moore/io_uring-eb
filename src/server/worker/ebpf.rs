@@ -86,7 +86,22 @@ pub(in crate::server) struct Runs {
     pub(super) ready: VecDeque<(Job, Payload)>,
 }
 
+impl Counters {
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.bpf_jit_bytes += other.bpf_jit_bytes;
+        self.bpf_enters += other.bpf_enters;
+        self.bpf_submits += other.bpf_submits;
+        self.bpf_callbacks += other.bpf_callbacks;
+        self.bpf_idle_callbacks += other.bpf_idle_callbacks;
+    }
+}
+
 impl Runs {
+    pub(super) fn fresh(&self) -> Self {
+        // Attach a private struct_ops program and ring on the issuing thread.
+        Self::new(self.file)
+    }
+
     pub(super) fn new(file: Header) -> Self {
         Self {
             file,

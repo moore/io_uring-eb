@@ -81,11 +81,10 @@ load and attach the program. The [cold policy tests](../experiments/uring-bpf/pe
 verify successful attachment and permission failure in a diskless KVM guest.
 Building the binary, creating a snapshot and running the client do not
 attach anything. The feature
-adds `cold` alongside both userspace policies. Only the cold query
-worker loads a program. A missing feature or failed attachment stops
+adds `cold` alongside both userspace policies. Each cold query worker attaches its own program. A missing feature or failed attachment stops
 startup. The server never silently selects another policy.
 
-In both builds, the file ring holds a registered reference to the
+In both builds, each file ring holds a registered reference to the
 snapshot. The eBPF search ring registers the same file independently.
 We kept ordinary read buffers and ring descriptors based on the
 [registration measurements](../experiments/uring-bpf/perf/search/README.md#which-registrations-help).
@@ -154,6 +153,22 @@ Use `--no-lsm-fences` to disable the directory while keeping the
 chosen index mode. For the earlier buffered baseline, pass both
 `--lsm-index buffered --no-lsm-fences`. The server reports zero
 `index.fence_bytes` and zero `index.locked_bytes` for that combination.
+
+**Multiple workers.** All query workers share the same immutable
+snapshot, page directory, record boundaries, locked mappings and
+record mapping. The warm row bitmap uses atomic bits. Two workers can
+race to read the same new record, but a successful read by either
+makes later lookups eligible for mapped access. Each worker owns its
+file ring, lookup state and scratch buffers.
+
+For advisory mode, first cap the page budget at the snapshot's index
+size. Divide that total across independent worker mappings, giving
+any remainder to the lowest worker IDs. A zero share uses buffered
+reads. Each worker decides which pages to populate and discard.
+The same hot page can consume a slot in several workers. Each mapping
+has its own page tables, while the file data still uses the Linux
+page cache. The startup `index` describes the entire snapshot.
+The final `queries[].index` reports each worker's effective policy.
 
 **Unlocked cache.** The [policy](../src/server/worker/cache.rs) counts
 logical page visits, halving the per-page counters every 16,384 visits.
@@ -596,14 +611,15 @@ space for temporary fixtures.
 ```sh
 cargo build --release --locked
 python3 scripts/lsm_baseline.py --binary target/release/uring-kv \
-    --table-policy warm --cpu-map 0,2,4,6,8 --out target/lsm-results
+    --table-policy warm --receiver-cpu 0 --query-cpus 2 --writer-cpus 4,6,8 \
+    --out target/lsm-results
 python3 scripts/tune_report.py target/lsm-results hash \
     --medians-csv target/lsm-results/medians.csv \
     --csv target/lsm-results/paired.csv
 ```
 
-Choose a CPU map within your process's allowed set. Leave enough
-physical cores for the generators. Use `--generators` to change
+Give the runner all three CPU options within the allowed set. Leave
+enough physical cores for the generators. Use `--generators` to change
 their count. For a short check, add `--connections 128 --records 4096
 --pairs 1` to the driver and use a separate output directory.
 Completed trials are verified and reused when the same command resumes.

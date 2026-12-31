@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import time
 
+import tune
+
 
 ROOT = Path(__file__).resolve().parents[1]
 QUERY = struct.Struct("!QQHQ")
@@ -168,9 +170,20 @@ def main():
     parser.add_argument("--independent", action="store_true",
                         help="remove the shared 64 GET ceiling on the 8 busy streams")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/uring-kv")
-    parser.add_argument("--cpu-map", metavar="RX,QUERY,WRITER[,...]",
-                        help="pin the server roles, leaving client affinity unchanged")
+    tune.cpu_arguments(parser)
     args = parser.parse_args()
+    roles = ("receiver_cpu", "query_cpus", "writer_cpus")
+    placement = []
+    if args.cpu_map is not None or any(getattr(args, key) is not None for key in roles):
+        if args.cpu_map is None and "--query-cpus" in tune.serve_help(args.binary).split():
+            # No separate server mask, so callers may pin just one role.
+            for key in roles:
+                if getattr(args, key) is not None:
+                    placement.extend(["--" + key.replace("_", "-"), getattr(args, key)])
+        else:
+            spec, queries = tune.manual_map(parser, args)
+            placement = tune.mapped_options(args.binary, spec,
+                                            ["--queries", str(queries)] if queries > 1 else [])
     if args.idle_ms < 0 or (args.independent and not args.busy):
         parser.error("use a nonnegative idle duration and --independent only with --busy 8")
     if not args.busy < args.connections <= 65536 or not 1500 <= args.ms <= 14000 or args.ms % 100:
@@ -179,9 +192,7 @@ def main():
         snapshot = Path(tmp) / "fixture"
         subprocess.run([args.binary, "build", snapshot], check=True)
         cmd = [args.binary, "serve", snapshot, "--addr", "127.0.0.1:0",
-               "--clients", str(args.connections), "--max-connections", str(args.connections)]
-        if args.cpu_map is not None:
-            cmd.extend(["--cpu-map", args.cpu_map])
+               "--clients", str(args.connections), "--max-connections", str(args.connections), *placement]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as server:
             try:
                 ready = server.stdout.readline()
@@ -189,7 +200,7 @@ def main():
                     raise SystemExit("server failed to start")
                 hello = json.loads(ready)
                 result = exercise(args, snapshot, server, hello["listen"])
-                if args.cpu_map is not None:
+                if placement:
                     result["cpu_map"] = hello["tuning"]["cpu_map"]
                 stdout, _ = server.communicate(timeout=15)
                 if server.returncode:

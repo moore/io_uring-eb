@@ -1,7 +1,10 @@
-//! Per-snapshot policy, owned by one query worker. A bit grants permission
+//! Shared record history and worker-local advisory index state. A bit grants permission
 //! to attempt a load. Only the kernel knows whether the page is still there.
 use super::mapped::Page;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
 
 #[derive(Debug, Default, serde::Serialize)]
 pub(super) struct Counts {
@@ -15,18 +18,34 @@ pub(super) struct Counts {
     pub peak_eligible: usize,
 }
 
-pub(super) struct Bits(Vec<u64>);
-impl Bits {
+// Workers can finish reads of different rows in the same word concurrently.
+// Only the hint is shared here. The mapping was immutable before startup,
+// so the hint does not publish any bytes from a worker's scratch buffer.
+pub(super) struct History(Box<[AtomicU64]>);
+impl History {
     pub(super) fn new(n: usize) -> Self {
-        Self(vec![0; n.div_ceil(64)])
+        Self((0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
     }
     pub(super) fn bytes(&self) -> usize {
-        self.0.len() * size_of::<u64>()
+        size_of_val(&*self.0)
     }
     pub(super) fn has(&self, i: usize) -> bool {
+        self.0[i / 64].load(Relaxed) & (1 << (i % 64)) != 0
+    }
+    pub(super) fn set(&self, i: usize) {
+        self.0[i / 64].fetch_or(1 << (i % 64), Relaxed);
+    }
+}
+
+struct Bits(Vec<u64>);
+impl Bits {
+    fn new(n: usize) -> Self {
+        Self(vec![0; n.div_ceil(64)])
+    }
+    fn has(&self, i: usize) -> bool {
         (self.0[i / 64] & (1 << (i % 64))) != 0
     }
-    pub(super) fn set(&mut self, i: usize) {
+    fn set(&mut self, i: usize) {
         self.0[i / 64] |= 1 << (i % 64);
     }
     fn clear(&mut self, i: usize) {

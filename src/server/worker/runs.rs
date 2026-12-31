@@ -66,6 +66,20 @@ impl Runs {
         }
     }
 
+    /// Split a newly validated reader before any traversals start. Lookup
+    /// slots, scratch space and pending payloads belong to individual workers.
+    pub(super) fn split(self, file: &std::fs::File, count: usize) -> Result<Vec<Self>> {
+        if !self.drained() || !self.spare.is_empty() {
+            bail!("only a fresh LSM reader can be split");
+        }
+        Ok(self
+            .pages
+            .split(file, count)?
+            .into_iter()
+            .map(|pages| Self::new(self.file, pages))
+            .collect())
+    }
+
     pub(super) fn start(
         &mut self,
         job: Job,

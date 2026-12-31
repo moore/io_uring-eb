@@ -58,6 +58,11 @@ fn main() -> Result<()> {
             let tip = format!(
                 "remove {arg} from the command. The server now selects this setting automatically."
             );
+            let tip = if arg == "--writers" {
+                format!("{tip} To pin writers, use --writer-cpus with one CPU ID per writer.")
+            } else {
+                tip
+            };
             error.remove(ContextKind::SuggestedArg);
             error.insert(
                 ContextKind::Suggested,

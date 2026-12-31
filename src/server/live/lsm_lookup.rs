@@ -16,7 +16,7 @@ fn stepped(cfg: Config) -> Result<Server> {
     #[cfg(feature = "ebpf")]
     let server = {
         let mut s = server;
-        s.worker.attach()?;
+        s.workers[0].attach()?;
         s
     };
     Ok(server)
@@ -54,17 +54,17 @@ fn one_read_covers_the_key_and_unaligned_payload_even_at_eof() -> Result<()> {
         s.admit(0, req(10, 7))?;
         s.admit(0, req(11, 8))?;
         s.dispatch()?;
-        assert_eq!(s.worker.reads.pending(), 1);
+        assert_eq!(s.workers[0].reads.pending(), 1);
         reap_all(&mut s)?;
         s.step_writer()?;
         drained(&s);
-        let io = &s.worker.reads.counters;
+        let io = &s.workers[0].reads.counters;
         assert_eq!(
             (io.file_sqes, io.file_cqes, io.file_bytes),
             (1, 1, u64::from(bytes) + 16)
         );
         assert_eq!((io.advice_sqes, io.advice_cqes), (0, 0));
-        let stats = &s.worker.stats;
+        let stats = &s.workers[0].stats;
         assert_eq!((stats.key_reads, stats.record_reads), (1, 1));
         assert_eq!(stats.whole_values, u64::from(bytes > 0));
         assert_eq!(stats.mapped_values, 0);
@@ -82,7 +82,7 @@ fn one_read_covers_the_key_and_unaligned_payload_even_at_eof() -> Result<()> {
                 assert_eq!(value, expected);
             }
         }
-        s.worker.finish(s.front.plan.buffers)?;
+        s.workers[0].finish(s.front.plan.buffers)?;
     }
     Ok(())
 }
@@ -112,23 +112,23 @@ fn whole_record_waits_for_a_reply_buffer_and_disconnect_releases_the_slot() -> R
         }
         s.dispatch()?;
         reap_all(&mut s)?;
-        assert_eq!(s.worker.reads.available(), 0);
+        assert_eq!(s.workers[0].reads.available(), 0);
         s.admit(2, req(2, 4))?;
         s.dispatch()?;
         reap_all(&mut s)?;
-        assert_eq!(s.worker.stats.whole_values, 2);
+        assert_eq!(s.workers[0].stats.whole_values, 2);
         if cancel {
             s.front.disconnect(2, &s.shared)?;
         }
         s.step_writer()?;
         s.dispatch()?;
         s.step_writer()?;
-        assert_eq!(s.worker.stats.whole_values, if cancel { 2 } else { 3 });
-        assert_eq!(s.worker.reads.counters.advice_sqes, 0);
-        assert_eq!(s.worker.reads.counters.file_sqes, 3);
+        assert_eq!(s.workers[0].stats.whole_values, if cancel { 2 } else { 3 });
+        assert_eq!(s.workers[0].reads.counters.advice_sqes, 0);
+        assert_eq!(s.workers[0].reads.counters.file_sqes, 3);
         assert_eq!(s.front.stats.canceled, u64::from(cancel));
         drained(&s);
-        s.worker.finish(2)?;
+        s.workers[0].finish(2)?;
     }
     Ok(())
 }
@@ -144,7 +144,7 @@ fn warm_reads_once_then_maps_each_row_independently_across_runs() -> Result<()> 
     for (i, key) in [0, 1, 0, 1, 3, 2, 3, 2].into_iter().enumerate() {
         s.admit(0, req(i as u64, key))?;
         s.dispatch()?;
-        assert_eq!(s.worker.reads.pending(), usize::from(i % 4 < 2));
+        assert_eq!(s.workers[0].reads.pending(), usize::from(i % 4 < 2));
         reap_all(&mut s)?;
         s.step_writer()?;
         let mut answer = [0; HEADER + 4096];
@@ -155,12 +155,12 @@ fn warm_reads_once_then_maps_each_row_independently_across_runs() -> Result<()> 
         assert_eq!(answer[HEADER..], expected);
         drained(&s);
     }
-    assert_eq!(s.worker.stats.record_reads, 4);
-    assert_eq!(s.worker.stats.record_reuses, 4);
-    assert_eq!(s.worker.stats.mapped_values, 4);
-    assert_eq!(s.worker.stats.whole_values, 4);
-    assert_eq!(s.worker.reads.counters.file_sqes, 4);
-    s.worker.finish(s.front.plan.buffers)?;
+    assert_eq!(s.workers[0].stats.record_reads, 4);
+    assert_eq!(s.workers[0].stats.record_reuses, 4);
+    assert_eq!(s.workers[0].stats.mapped_values, 4);
+    assert_eq!(s.workers[0].stats.whole_values, 4);
+    assert_eq!(s.workers[0].reads.counters.file_sqes, 4);
+    s.workers[0].finish(s.front.plan.buffers)?;
     Ok(())
 }
 
@@ -175,8 +175,8 @@ fn failed_invalid_and_canceled_whole_reads_do_not_warm_the_row() -> Result<()> {
         s.front.accept()?;
         s.admit(0, req(9, 5))?;
         s.dispatch()?;
-        readable(s.worker.reads.fd())?;
-        let mut done = s.worker.reads.reap()?.unwrap();
+        readable(s.workers[0].reads.fd())?;
+        let mut done = s.workers[0].reads.reap()?.unwrap();
         let worker::Token::Record { slot, row } = done.conn else {
             panic!("expected a whole candidate")
         };
@@ -185,16 +185,16 @@ fn failed_invalid_and_canceled_whole_reads_do_not_warm_the_row() -> Result<()> {
             "invalid" => done.frame[2] = 9,
             _ => s.front.disconnect(0, &s.shared)?,
         }
-        s.worker.finish_record(slot, row, done.frame, done.result)?;
+        s.workers[0].finish_record(slot, row, done.frame, done.result)?;
         s.dispatch()?;
         s.step_writer()?;
         drained(&s);
-        assert_eq!(s.worker.io_errors, u64::from(failure != "disconnect"));
+        assert_eq!(s.workers[0].io_errors, u64::from(failure != "disconnect"));
         assert_eq!(s.front.stats.canceled, 1);
         // A different peer requests the same record and must read it anew.
         s.admit(1, req(10, 5))?;
         s.dispatch()?;
-        assert_eq!(s.worker.reads.pending(), 1);
+        assert_eq!(s.workers[0].reads.pending(), 1);
         reap_all(&mut s)?;
         s.step_writer()?;
         let mut answer = [0; HEADER + 4096];
@@ -203,11 +203,11 @@ fn failed_invalid_and_canceled_whole_reads_do_not_warm_the_row() -> Result<()> {
         fixture::pattern(5, &mut value);
         assert_eq!(answer[..HEADER], wire::header(10, Status::Hit, 4096));
         assert_eq!(answer[HEADER..], value);
-        assert_eq!(s.worker.stats.record_reads, 2);
-        assert_eq!(s.worker.stats.record_reuses, 0);
-        assert_eq!(s.worker.stats.whole_values, 1);
+        assert_eq!(s.workers[0].stats.record_reads, 2);
+        assert_eq!(s.workers[0].stats.record_reuses, 0);
+        assert_eq!(s.workers[0].stats.whole_values, 1);
         drained(&s);
-        s.worker.finish(s.front.plan.buffers)?;
+        s.workers[0].finish(s.front.plan.buffers)?;
     }
     Ok(())
 }
@@ -242,17 +242,17 @@ fn disconnect_during_shared_fill_only_cancels_that_peer() -> Result<()> {
     s.admit(1, req(2, 0))?;
     s.admit(1, req(3, 0))?;
     s.dispatch()?;
-    assert_eq!(s.worker.reads.pending(), 2);
-    assert_eq!(s.worker.reads.counters.advice_sqes, 1);
+    assert_eq!(s.workers[0].reads.pending(), 2);
+    assert_eq!(s.workers[0].reads.counters.advice_sqes, 1);
     s.front.disconnect(0, &s.shared)?;
     reap_all(&mut s)?;
     s.step_writer()?;
-    assert_eq!(s.worker.reads.counters.advice_cqes, 1);
-    assert_eq!(s.worker.stats.key_reads, 2);
+    assert_eq!(s.workers[0].reads.counters.advice_cqes, 1);
+    assert_eq!(s.workers[0].stats.key_reads, 2);
     assert_eq!(s.front.stats.canceled, 2);
     assert_eq!(s.front.stats.completed, 2);
     drained(&s);
-    s.worker.finish(s.front.plan.buffers)?;
+    s.workers[0].finish(s.front.plan.buffers)?;
     Ok(())
 }
 
@@ -269,24 +269,27 @@ fn disconnect_during_each_dependent_read_releases_credits_once() -> Result<()> {
         s.admit(0, req(1, 0))?;
         s.dispatch()?;
         for _ in 0..phase {
-            readable(s.worker.reads.fd())?;
+            readable(s.workers[0].reads.fd())?;
             s.dispatch()?;
         }
-        assert_eq!(s.worker.reads.pending(), 1);
+        assert_eq!(s.workers[0].reads.pending(), 1);
         s.front.disconnect(0, &s.shared)?;
         reap_all(&mut s)?;
         s.step_writer()?;
         assert_eq!(s.front.stats.canceled, 1);
-        assert_eq!(s.worker.stats.file_reads, u64::from(cfg!(feature = "ebpf")));
-        assert_eq!(s.worker.stats.record_reads, u64::from(phase == 1));
         assert_eq!(
-            s.worker.stats.key_reads,
+            s.workers[0].stats.file_reads,
+            u64::from(cfg!(feature = "ebpf"))
+        );
+        assert_eq!(s.workers[0].stats.record_reads, u64::from(phase == 1));
+        assert_eq!(
+            s.workers[0].stats.key_reads,
             u64::from(phase >= 1 || payload == 0)
         );
-        assert_eq!(s.worker.io_errors, 0);
+        assert_eq!(s.workers[0].io_errors, 0);
         assert!(s.front.conns.is_empty());
         drained(&s);
-        s.worker.finish(s.front.plan.buffers)?;
+        s.workers[0].finish(s.front.plan.buffers)?;
     }
     Ok(())
 }
@@ -305,11 +308,11 @@ fn index_io_failure_cancels_without_a_false_miss() -> Result<()> {
     s.dispatch()?;
     reap_all(&mut s)?;
     s.step_writer()?;
-    assert_eq!(s.worker.io_errors, 1);
+    assert_eq!(s.workers[0].io_errors, 1);
     // The BPF search ring sees the short page. The shared ring has
     // no value to submit. Rust retries the page remainder on that ring.
     let entries = if cfg!(feature = "ebpf") { 0 } else { 2 };
-    assert_eq!(s.worker.reads.counters.file_sqes, entries);
+    assert_eq!(s.workers[0].reads.counters.file_sqes, entries);
     assert_eq!(s.writers[0].stats.output_calls, 0);
     assert_eq!(s.front.stats.canceled, 1);
     drained(&s);
@@ -327,15 +330,15 @@ fn empty_hits_and_misses_still_overlap_without_buffers() -> Result<()> {
     }
     s.dispatch()?;
     assert_eq!(
-        s.worker.reads.pending(),
+        s.workers[0].reads.pending(),
         if cfg!(feature = "ebpf") { 0 } else { 8 }
     );
     reap_all(&mut s)?;
     s.step_writer()?;
-    assert_eq!(s.worker.stats.searches, 8);
-    assert_eq!(s.worker.stats.tables_visited, 12);
-    assert_eq!(s.worker.stats.file_reads, 0);
-    assert_eq!(s.worker.reads.allocated(), 0);
+    assert_eq!(s.workers[0].stats.searches, 8);
+    assert_eq!(s.workers[0].stats.tables_visited, 12);
+    assert_eq!(s.workers[0].stats.file_reads, 0);
+    assert_eq!(s.workers[0].reads.allocated(), 0);
     assert_eq!(s.front.stats.completed, 8);
     drained(&s);
     Ok(())
@@ -356,11 +359,11 @@ fn resolved_payloads_wait_without_repeating_the_lookup() -> Result<()> {
         }
         s.dispatch()?;
         reap_all(&mut s)?;
-        assert_eq!(s.worker.reads.available(), 0);
-        assert_eq!(s.worker.stats.searches, 3);
+        assert_eq!(s.workers[0].reads.available(), 0);
+        assert_eq!(s.workers[0].stats.searches, 3);
         // The first two reads overlap. The third search cannot start
         // until one completes, so a warm table already knows this row.
-        assert_eq!(s.worker.stats.file_reads, 2);
+        assert_eq!(s.workers[0].stats.file_reads, 2);
         if cancel {
             s.front.disconnect(2, &s.shared)?;
         }
@@ -368,17 +371,17 @@ fn resolved_payloads_wait_without_repeating_the_lookup() -> Result<()> {
         s.dispatch()?;
         reap_all(&mut s)?;
         s.step_writer()?;
-        assert_eq!(s.worker.stats.key_reads, 3);
+        assert_eq!(s.workers[0].stats.key_reads, 3);
         if cfg!(feature = "ebpf") {
-            assert_eq!(s.worker.stats.file_reads, if cancel { 2 } else { 3 });
+            assert_eq!(s.workers[0].stats.file_reads, if cancel { 2 } else { 3 });
         } else {
-            assert_eq!(s.worker.stats.whole_values, 2);
-            assert_eq!(s.worker.stats.record_reuses, 1);
-            assert_eq!(s.worker.stats.mapped_values, u64::from(!cancel));
+            assert_eq!(s.workers[0].stats.whole_values, 2);
+            assert_eq!(s.workers[0].stats.record_reuses, 1);
+            assert_eq!(s.workers[0].stats.mapped_values, u64::from(!cancel));
         }
         assert_eq!(s.front.stats.canceled, u64::from(cancel));
         drained(&s);
-        s.worker.finish(2)?;
+        s.workers[0].finish(2)?;
     }
     Ok(())
 }
@@ -421,48 +424,48 @@ fn two_get_walkthrough(options: &[&str]) -> Result<()> {
     s.admit(0, req(20, 4096))?;
     s.dispatch()?;
     assert_eq!(
-        s.worker.reads.pending(),
+        s.workers[0].reads.pending(),
         if cfg!(feature = "ebpf") || warm_default {
             1
         } else {
             2
         }
     );
-    assert_eq!(s.worker.stats.max_searches, 2);
+    assert_eq!(s.workers[0].stats.max_searches, 2);
     reap_all(&mut s)?;
     s.step_writer()?;
     drained(&s);
     assert_eq!(s.front.stats.completed, 2);
-    assert_eq!(s.worker.stats.tables_visited, 8);
+    assert_eq!(s.workers[0].stats.tables_visited, 8);
     // 783 lies on page 0 of the fourth run. Without the directory the
     // absent 4096 probes pages 0, 3 and 4 in each of the four runs.
     if warm_default {
-        assert_eq!(s.worker.stats.range_skips, 4);
-        assert_eq!(s.worker.stats.index_pages, 4);
-        assert_eq!(s.worker.stats.mapped_pages, 4);
+        assert_eq!(s.workers[0].stats.range_skips, 4);
+        assert_eq!(s.workers[0].stats.index_pages, 4);
+        assert_eq!(s.workers[0].stats.mapped_pages, 4);
     } else {
-        assert_eq!(s.worker.stats.index_pages, 4 + 4 * 3);
+        assert_eq!(s.workers[0].stats.index_pages, 4 + 4 * 3);
     }
-    assert_eq!(s.worker.stats.key_reads, 1);
-    let io = &s.worker.reads.counters;
+    assert_eq!(s.workers[0].stats.key_reads, 1);
+    let io = &s.workers[0].reads.counters;
     assert_eq!(io.file_sqes, io.file_cqes);
     #[cfg(feature = "ebpf")]
     {
-        assert_eq!(s.worker.stats.file_reads, 1);
+        assert_eq!(s.workers[0].stats.file_reads, 1);
         assert_eq!(io.file_sqes, 1);
         assert_eq!(io.file_bytes, 4096);
     }
     #[cfg(not(feature = "ebpf"))]
     {
-        assert_eq!(s.worker.stats.file_reads, 1);
-        assert_eq!(s.worker.stats.whole_values, 1);
-        assert_eq!(s.worker.stats.record_reads, 1);
+        assert_eq!(s.workers[0].stats.file_reads, 1);
+        assert_eq!(s.workers[0].stats.whole_values, 1);
+        assert_eq!(s.workers[0].stats.record_reads, 1);
         assert_eq!((io.advice_sqes, io.advice_cqes), (0, 0));
         let index_reads = if warm_default { 0 } else { 16 };
         assert_eq!(io.file_sqes, index_reads + 1);
         assert_eq!(io.file_bytes, index_reads * 4096 + 4112);
     }
-    s.worker.finish(s.front.plan.buffers)?;
+    s.workers[0].finish(s.front.plan.buffers)?;
     Ok(())
 }
 
@@ -483,14 +486,14 @@ fn invalid_record_after_startup_is_never_a_negative_reply() -> Result<()> {
     s.dispatch()?;
     reap_all(&mut s)?;
     s.step_writer()?;
-    assert_eq!(s.worker.stats.index_pages, 1);
-    assert_eq!(s.worker.stats.key_reads, 1);
-    assert_eq!(s.worker.stats.file_reads, 0);
-    assert_eq!(s.worker.io_errors, 1);
+    assert_eq!(s.workers[0].stats.index_pages, 1);
+    assert_eq!(s.workers[0].stats.key_reads, 1);
+    assert_eq!(s.workers[0].stats.file_reads, 0);
+    assert_eq!(s.workers[0].io_errors, 1);
     assert_eq!(s.front.stats.canceled, 1);
     assert_eq!(s.writers[0].stats.output_calls, 0);
     drained(&s);
-    s.worker.finish(s.front.plan.buffers)?;
+    s.workers[0].finish(s.front.plan.buffers)?;
     Ok(())
 }
 
@@ -542,11 +545,11 @@ fn corrupt_lane_does_not_cancel_the_neighboring_peer() -> Result<()> {
     let mut expected = [0; 32];
     fixture::pattern(2, &mut expected);
     assert_eq!(value, expected);
-    assert_eq!(s.worker.stats.max_searches, 2);
-    assert_eq!(s.worker.io_errors, 1);
+    assert_eq!(s.workers[0].stats.max_searches, 2);
+    assert_eq!(s.workers[0].io_errors, 1);
     assert_eq!((s.front.stats.completed, s.front.stats.canceled), (1, 1));
     drained(&s);
-    s.worker.finish(s.front.plan.buffers)?;
+    s.workers[0].finish(s.front.plan.buffers)?;
     Ok(())
 }
 
@@ -575,7 +578,7 @@ fn partial_group_is_flushed_in_the_same_dispatch_turn() -> Result<()> {
         s.admit(0, req(i, i % 8))?;
     }
     s.dispatch()?;
-    let stats = serde_json::to_value(&s.worker.stats)?;
+    let stats = serde_json::to_value(&s.workers[0].stats)?;
     assert_eq!(stats["searches"], 19);
     assert_eq!(stats["max_searches"], 16);
     assert_eq!(stats["bpf_enters"], 2);
@@ -593,6 +596,6 @@ fn partial_group_is_flushed_in_the_same_dispatch_turn() -> Result<()> {
     }
     assert_eq!(s.front.stats.completed, 19);
     drained(&s);
-    s.worker.finish(s.front.plan.buffers)?;
+    s.workers[0].finish(s.front.plan.buffers)?;
     Ok(())
 }

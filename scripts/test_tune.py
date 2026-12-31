@@ -1,3 +1,4 @@
+import argparse
 import sys
 import tempfile
 import unittest
@@ -7,7 +8,8 @@ from unittest.mock import patch
 
 from lsm_baseline import schedule
 from tune import (CASES, SMT_CASES, buffered_record_args, check_file_reads, check_history, check_limits, check_overrides,
-                  check_placement, check_samples, check_writer_plan, map_ids, mapped_placement,
+                  check_placement, check_samples, check_writer_plan, cpu_arguments,
+                  manual_map, map_ids, mapped_options, mapped_placement,
                   placement, reached, run, scheduling, send_paths, server_map, service_threads,
                   stream_counts, transitions)
 from tune_report import compare, medians, report
@@ -80,6 +82,48 @@ class Comparison(unittest.TestCase):
             check_writer_plan([], plan, "4,6,0,2,8")
         with self.assertRaisesRegex(ValueError, "writer count"):
             check_writer_plan([], dict(plan, writers=3), "auto:4,6,0,2,8")
+
+    def test_role_flags_keep_flat_trial_identity_and_support_legacy_servers(self):
+        parser = argparse.ArgumentParser()
+        cpu_arguments(parser)
+        flags = ["--receiver-cpu", "0", "--query-cpus", "2,10", "--writer-cpus", "auto:4,6,8"]
+        spec, queries = manual_map(parser, parser.parse_args(flags))
+        self.assertEqual((spec, queries), ("auto:0,2,10,4,6,8", 2))
+        options = ["--queries", "2", "--writers", "2"]
+        self.assertEqual(server_map([0, 2, 10, 4, 6, 8], options), spec)
+        self.assertIsNone(server_map([0, 2, 10, 4], options))
+        with patch("tune.serve_help", return_value="--receiver-cpu --query-cpus --writer-cpus --cpu-map"):
+            self.assertEqual(mapped_options("current", spec, options), ["--writers", "2", *flags])
+            self.assertEqual(mapped_options("current", "0,2,4", []),
+                             ["--receiver-cpu", "0", "--query-cpus", "2", "--writer-cpus", "4"])
+        with patch("tune.serve_help", return_value="--queries --cpu-map"):
+            self.assertEqual(mapped_options("legacy", spec, options),
+                             ["--queries", "2", "--writers", "2", "--cpu-map", spec])
+        old = parser.parse_args(["--cpu-map", "0,2,4"])
+        self.assertEqual(manual_map(parser, old), ("0,2,4", 1))
+        self.assertEqual(manual_map(parser, parser.parse_args([])), (None, 1))
+        with patch.object(parser, "error", side_effect=ValueError):
+            for bad in (flags[:-2], flags + ["--cpu-map", "0,2,4"], flags[:-1]+["auto:"],
+                        flags[:3]+["auto:2"]+flags[4:], flags[:3]+["1,2,3,4,5,6,7,8,9"]+flags[4:]):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    manual_map(parser, parser.parse_args(bad))
+
+    def test_multiple_queries_change_role_boundaries_and_writer_estimate(self):
+        cpus = [0, 2, 10, 4, 6, 8]
+        cfg = dict(cpu_map="auto:0,2,10,4,6,8", cpus=[cpus, [12]], options=["--queries", "2"])
+        cost = dict(send_ns=1250, receive_ns=500, query_ns=1500, allowed_cores=6, parallelism=6)
+        plan = dict(calibration=cost, writer_hint=2, writers=2, queries=2,
+                    cpu_map=dict(receiver=0, query=2, queries=[2, 10],
+                                 writers=[4, 6], automatic_writers=True))
+        check_writer_plan(cfg["options"], plan, cfg["cpu_map"])
+        masks = [[cpu] for cpu in cpus[:5]]
+        check_placement(cfg, plan, 5, masks)
+        with self.assertRaisesRegex(ValueError, "reported CPU map"):
+            check_placement(cfg, dict(plan, cpu_map=dict(plan["cpu_map"], queries=[10, 2])), 5, masks)
+        with self.assertRaisesRegex(ValueError, "affinity"):
+            check_placement(cfg, plan, 5, [[0], [2], [4], [10], [6]])
+        with self.assertRaisesRegex(ValueError, "writer count"):
+            check_writer_plan(cfg["options"], dict(plan, writers=2, calibration=dict(cost, parallelism=4)))
 
     def test_recorded_masks_must_match_requested_and_reported_roles(self):
         cpus = [[2, 0, 4, 6], [10]]
@@ -250,6 +294,9 @@ class Comparison(unittest.TestCase):
         self.assertEqual(result["tx_slices_s"], 100)
         self.assertEqual(result["tx_runq_us_slice"], 40)
         self.assertEqual(result["client_runq_us_slice"], 50)
+        result = scheduling(start, finish, queries=2)
+        self.assertEqual(result["query_slices_s"], 40)
+        self.assertEqual(result["tx_slices_s"], 60)
 
     def test_reject_out_of_bounds_service_decisions(self):
         plan = dict(writers=1, write_batch=8, gather=dict(frames=2), receive_polls=0)
@@ -277,12 +324,14 @@ class Comparison(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             paths = []
             for tid, name in enumerate(["uring-kv", "iou-wrk-0", "kv-write2", "kv-query",
-                                        "kv-write", "kv-write3", "kv-probe"], start=1):
+                                        "kv-write", "kv-write3", "kv-probe", "kv-query3",
+                                        "kv-query2"], start=1):
                 t = Path(tmp) / str(tid)
                 t.mkdir()
                 (t / "comm").write_text(name + "\n")
                 paths.append(t)
-            self.assertEqual([x.name for x in service_threads(1, paths)], ["1", "4", "5", "3", "6"])
+            self.assertEqual([x.name for x in service_threads(1, paths)],
+                             ["1", "4", "9", "8", "5", "3", "6"])
 
     def test_startup_and_recovery_need_two_consecutive_bins(self):
         def bins(phase, *values):

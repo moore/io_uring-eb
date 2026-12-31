@@ -1,8 +1,9 @@
-//! Read-only index and record mappings. Only the query thread borrows them.
+//! Immutable mappings are shared. Each advisory index has a private view
+//! so its worker can discard pages without disturbing other workers.
 //! The operator must keep the published snapshot immutable until shutdown.
 use super::{
     Reads, Token,
-    cache::{Access, Bits, Cache},
+    cache::{Access, Cache, History},
 };
 use std::{fs::File, io, num::NonZeroUsize, os::fd::AsRawFd, path::Path, ptr::NonNull, sync::Arc};
 
@@ -10,7 +11,7 @@ use super::fences::Fences;
 use anyhow::{Context, Result, bail, ensure};
 use lsm_reader::{Header, PAGE, Record, Search};
 
-use crate::server::TablePolicy;
+use crate::server::{TablePolicy, tuning::share};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -46,9 +47,9 @@ pub(super) struct Pages {
     // serves both the index and records through the same locked VMA.
     regions: Vec<Arc<Region>>,
     index_bytes: usize,
-    pub records: Records,
+    pub records: Arc<Records>,
     pub cache: Option<Cache>,
-    pub fences: Vec<Fences>,
+    pub fences: Arc<[Fences]>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -73,7 +74,7 @@ pub(super) struct Records {
 struct RecordTable {
     ends: Vec<u64>,
     // Warm history only. Mlock never consults a bitmap.
-    seen: Option<Bits>,
+    seen: Option<History>,
 }
 
 pub(super) enum RecordAccess<'a> {
@@ -98,10 +99,10 @@ impl Records {
 
     // Mark only after a complete, validated read. This is history, not
     // a pin. Concurrent first probes may each have issued their own read.
-    pub(super) fn remember(&mut self, table: usize, row: usize) {
+    pub(super) fn remember(&self, table: usize, row: usize) {
         self.tables[table]
             .seen
-            .as_mut()
+            .as_ref()
             .expect("buffered read on a locked table")
             .set(row);
     }
@@ -118,11 +119,12 @@ struct Region {
     first_id: usize,
 }
 
-// SAFETY: private read-only mappings move with their owner. No page
+// SAFETY: read-only mappings move with their owner. No page
 // reference can outlive a borrow of that owner.
 unsafe impl Send for Region {}
-// SAFETY: all memory access is read-only. An Arc in the ring only keeps
-// the mapping alive. Discard is serialized with borrowers by Cache.
+// SAFETY: shared regions are immutable and never discarded. Each advisory
+// region belongs to one worker, whose Cache excludes borrowers on discard.
+// An Arc in the ring keeps that region alive until completion.
 unsafe impl Sync for Region {}
 
 impl Drop for Region {
@@ -251,7 +253,7 @@ impl Pages {
                 }
                 record_tables.push(RecordTable {
                     ends: Vec::with_capacity(lsm_reader::pages(table.rows) as usize),
-                    seen: (!lock_all).then(|| Bits::new(table.rows as usize)),
+                    seen: (!lock_all).then(|| History::new(table.rows as usize)),
                 });
             }
             record_tables.last_mut().unwrap().ends.push(end);
@@ -296,14 +298,63 @@ impl Pages {
                 mode,
                 regions,
                 index_bytes,
-                records: Records {
+                records: Arc::new(Records {
                     region,
                     tables: record_tables,
-                },
+                }),
                 cache,
-                fences: directory,
+                fences: directory.into(),
             },
         ))
+    }
+
+    /// Called at startup with the same file used by open(). Keep the first
+    /// mapping and divide the already capped eligibility budget exactly once.
+    pub(super) fn split(mut self, file: &File, count: usize) -> Result<Vec<Self>> {
+        ensure!(count > 0, "a snapshot needs at least one reader");
+        if count == 1 {
+            return Ok(vec![self]);
+        }
+        let budget = self.cache.take().map(|cache| cache.limit);
+        (0..count)
+            .map(|i| {
+                let slots = budget.map(|n| share(n, count, i));
+                let mode = if slots == Some(0) {
+                    IndexMode::Buffered
+                } else {
+                    self.mode
+                };
+                let regions = if mode == IndexMode::Buffered {
+                    Vec::new()
+                } else if mode.selective() && i != 0 {
+                    self.regions
+                        .iter()
+                        .map(|r| {
+                            // SAFETY: identical immutable file and validated extent.
+                            unsafe { Region::map(file, r.offset, r.len, r.first_id) }.map(Arc::new)
+                        })
+                        .collect::<Result<_>>()?
+                } else {
+                    self.regions.clone()
+                };
+                let cache = slots
+                    .filter(|&n| n != 0)
+                    .map(|n| Cache::new(self.index_bytes / PAGE, n, mode == IndexMode::Advisory));
+                Ok(Self {
+                    policy: self.policy,
+                    mode,
+                    regions,
+                    index_bytes: if mode == IndexMode::Buffered {
+                        0
+                    } else {
+                        self.index_bytes
+                    },
+                    records: Arc::clone(&self.records),
+                    cache,
+                    fences: Arc::clone(&self.fences),
+                })
+            })
+            .collect()
     }
 
     pub(super) fn info(&self) -> serde_json::Value {
@@ -318,14 +369,14 @@ impl Pages {
         } else {
             index_locked
         };
-        let directory = self.fences.capacity() * size_of::<Fences>()
-            + self.fences.iter().map(Fences::storage).sum::<usize>();
+        let directory =
+            size_of_val(&*self.fences) + self.fences.iter().map(Fences::storage).sum::<usize>();
         let bits: usize = self
             .records
             .tables
             .iter()
             .filter_map(|t| t.seen.as_ref())
-            .map(Bits::bytes)
+            .map(History::bytes)
             .sum();
         let end_bytes: usize = self
             .records
@@ -403,5 +454,116 @@ impl Pages {
         // SAFETY: the token holds this checked 4 KiB range until completion.
         // Cache withdraws a victim first and excludes all existing borrowers.
         unsafe { io.advise(token, r.base.as_ptr().add(rel).cast(), PAGE as u32, op) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lsm, server::worker::runs::Runs};
+
+    fn snapshot(policy: TablePolicy, mode: IndexMode, budget: usize) -> Result<(File, Runs)> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("db");
+        // Three one-page indexes. Each table needs two words of row history.
+        lsm::build(lsm::Build {
+            file: path.clone(),
+            records: 300,
+            tables: 3,
+            bytes: 8,
+            runs: vec![],
+        })?;
+        let (file, header, pages) =
+            Pages::open(&path, policy, mode, NonZeroUsize::new(budget), true)?;
+        Ok((file, Runs::new(header, pages)))
+    }
+
+    #[test]
+    fn concurrent_completions_share_warm_history_by_row_and_table() -> Result<()> {
+        let (file, reader) = snapshot(TablePolicy::Warm, IndexMode::Buffered, 0)?;
+        let readers = reader.split(&file, 4)?;
+        std::thread::scope(|scope| {
+            for (i, reader) in readers.iter().enumerate() {
+                let records = &reader.pages.records;
+                scope.spawn(move || {
+                    for row in (i..99).step_by(4) {
+                        records.remember(0, row);
+                    }
+                });
+            }
+        });
+        for reader in readers {
+            let tables = &reader.pages.records.tables;
+            let seen = tables[0].seen.as_ref().unwrap();
+            assert!((0..99).all(|row| seen.has(row)));
+            assert!(!seen.has(99));
+            assert!(!tables[1].seen.as_ref().unwrap().has(0));
+            assert_eq!(reader.pages.info()["record_bitmap_bytes"], 3 * 2 * 8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires mlock"]
+    fn share_locked_views_and_directory_until_the_last_reader_drops() -> Result<()> {
+        for policy in [TablePolicy::Warm, TablePolicy::Mlock] {
+            let (file, reader) = snapshot(policy, IndexMode::Locked, 0)?;
+            let info = reader.pages.info();
+            let mut readers = reader.split(&file, 2)?;
+            let mut first = readers.pop().unwrap().pages;
+            let mut last = readers.pop().unwrap().pages;
+            assert!(Arc::ptr_eq(&first.fences, &last.fences));
+            assert!(Arc::ptr_eq(&first.records, &last.records));
+            let Access::Direct(page) = first.access(0, PAGE as u64, 0)? else {
+                panic!("expected a locked page");
+            };
+            let address = first.page(page)?.as_ptr();
+            drop(first);
+            drop(file);
+            assert_eq!(last.access(0, PAGE as u64, 0)?, Access::Direct(page));
+            assert_eq!(last.page(page)?.as_ptr(), address);
+            assert_eq!(last.info(), info);
+            assert_eq!(
+                last.records.tables[0].seen.is_none(),
+                policy == TablePolicy::Mlock
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn advisory_views_are_private_and_divide_one_capped_budget() -> Result<()> {
+        for (budget, limits) in [(100, [2, 1]), (1, [1, 0])] {
+            let (file, reader) = snapshot(TablePolicy::Warm, IndexMode::Advisory, budget)?;
+            assert_eq!(
+                reader.pages.info()["eligible_limit"],
+                limits.iter().sum::<usize>()
+            );
+            let mut readers = reader.split(&file, 2)?;
+            for (reader, limit) in readers.iter().zip(limits) {
+                assert_eq!(reader.pages.cache.as_ref().map_or(0, |c| c.limit), limit);
+            }
+            let mut second = readers.pop().unwrap().pages;
+            let mut first = readers.pop().unwrap().pages;
+            assert!(Arc::ptr_eq(&first.records, &second.records));
+            assert!(Arc::ptr_eq(&first.fences, &second.fences));
+            let offset = PAGE as u64;
+            assert_eq!(first.access(0, offset, 0)?, Access::Read);
+            assert!(matches!(first.access(0, offset, 0)?, Access::Fill { .. }));
+            // Filling in worker 0 does not join an unrelated worker's slot.
+            assert_eq!(second.access(0, offset, 0)?, Access::Read);
+            if limits[1] == 0 {
+                assert_eq!(second.mode, IndexMode::Buffered);
+                assert!(second.regions.is_empty() && second.cache.is_none());
+                assert_eq!(second.access(0, offset, 0)?, Access::Read);
+            } else {
+                assert!(matches!(second.access(0, offset, 0)?, Access::Fill { .. }));
+                for (a, b) in first.regions.iter().zip(&second.regions) {
+                    assert_ne!(a.base, b.base);
+                    assert_eq!((a.offset, a.len, a.first_id), (b.offset, b.len, b.first_id));
+                }
+            }
+        }
+        Ok(())
     }
 }

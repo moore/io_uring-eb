@@ -22,7 +22,7 @@ case where the file read is still pending at the first socket write.
 | --- | --- | ---: |
 | Connect | Both endpoints open the stream. | 0 |
 | Send | The client packs two requests, each with its own ID and remaining budget. | 0 |
-| Enqueue | The server accepts ID 12 and starts timing. It accepts ID 20 into the same FIFO. | 2 |
+| Enqueue | The server accepts ID 12 and starts timing. It accepts ID 20 into the same FIFO in the default single-worker case. | 2 |
 | Dispatch | The index gives ID 12 a file offset. The miss for ID 20 is ready immediately. The FIFO is empty. | 2 |
 | First write | The writer sends the miss and returns a receipt. The receiver records depth 2 and retires ID 20. | 1 |
 | File completion | The kernel returns ID 12's buffer. Its reply still needs a socket write. | 1 |
@@ -225,25 +225,40 @@ limits growth. The absolute channel bounds always apply.
 
 ## Bounded resources
 
-[The server](src/server.rs) uses one receiver, one query worker and
-one to eight writers. It compares the estimated saving from each
-additional writer with the slower of receiving and looking up a GET.
-The [startup probes](docs/autotuning.md#choosing-writers) use
-disposable TCP sockets and an anonymous memory file. It reserves CPU for
-the first two roles, counts physical cores in the allowed set, respects
-the process parallelism estimate and starts at least one writer.
-One byte tracks writers needing notification, limiting the set to eight.
-An optional [CPU map](docs/autotuning.md#cpu-placement) sets the exact
-writer count or provides an ordered list for automatic selection. At
-startup the server checks the inherited CPU mask and calibrates within
-the requested set. Each service thread then pins itself and reads back
-its mask. The receiver publishes readiness after every thread confirms
-startup. Placement requires no work on the GET path.
+[The server](src/server.rs) uses one receiver, one to eight query workers
+(one by default) and one to eight writers. The [startup probes](docs/autotuning.md#choosing-writers)
+use disposable TCP sockets and an anonymous memory file. The automatic
+writer estimate divides the lookup cost by the number of query workers,
+then compares the slower of reception and lookup with the estimated
+saving from another writer. It reserves CPU for the receiver and query
+workers, counts physical cores in the allowed set, respects process
+parallelism and starts at least one writer. Separate eight-bit masks
+identify query workers and writers that need a wakeup.
+The [placement options](docs/autotuning.md#cpu-placement) assign each
+role independently. The query and writer lists determine worker counts.
+A writer list prefixed with `auto:` lets calibration choose a prefix.
+Unassigned roles inherit the original CPU mask. A complete assignment
+limits calibration to the union of all listed CPUs. Each pinned thread
+sets and verifies its mask at startup. The receiver publishes readiness
+after every thread confirms startup. Placement requires no work on the
+GET path.
 
-The receiver assigns each connection ID to a writer by taking the
-remainder modulo the number of writers. Each socket has one reader
-and one writer. Their level-triggered [epoll reactors](src/net.rs)
-can both watch the same file descriptor.
+[Routing](src/server/routing.rs) makes two independent decisions.
+
+* At accept the receiver compares the connection ID modulo the writer
+  count with a second writer. It prefers fewer outstanding GETs, then
+  fewer connections, then the original choice. Each socket keeps one
+  writer for life. The reader and writer have separate [epoll reactors](src/net.rs)
+  that can both watch the same descriptor. Even a continuously busy
+  socket can spread its searches across multiple workers.
+* For each GET with multiple query workers the receiver samples two
+  distinct choices and prefers the lower count of admitted GETs minus
+  published results. The count includes in-flight searches and excludes
+  replies already handed to the writer. Each worker publishes its
+  progress once per turn. A stale count only affects placement. A pool
+  entirely held by blocked sockets is skipped. If both choices are
+  blocked, scan the remaining workers before refusing. An admitted
+  job stays on its chosen worker, even if that pool blocks later.
 
 1. The [receiver](src/server/receive.rs) runs on the main thread.
    It processes receipts before taking the next group of ready events.
@@ -253,7 +268,7 @@ can both watch the same file descriptor.
    consumed and shrinks when other sockets are ready. Partial GETs
    stay on the connection without taking a slot. The receiver decides
    each complete GET immediately and enqueues only admitted GETs.
-2. The [query worker](src/server/worker.rs) owns the index and the
+2. Each [query worker](src/server/worker.rs) owns its search state and
    [file ring](src/transfer.rs). It reaps completions, processes up to
    64 jobs and submits independent positional reads together. A hit
    with a nonempty value uses one read buffer. Misses and empty
@@ -285,16 +300,22 @@ and each writer separately adjusts reply collection and output
 scheduling. A turn ends as soon as work runs out. A limit that shrinks
 leaves the remaining items queued for the next turn.
 
-All channels are bounded. The job channel, each writer's reply channel
-and the shared receipt channel each fit the global GET ceiling. Even if
-all requests go to one writer, each admitted GET already has room for
-its next handoff. The return channel fits the entire file buffer pool.
-No thread needs to wait for space in a full channel.
+Each destination has a bounded channel. The receiver feeds one FIFO
+per query worker. Each writer has one reply queue fed by all query
+workers. The receiver collects receipts from all writers on one queue.
+Each of these queues can hold the entire global GET ceiling, even if
+every GET goes to a single destination. This reserves `M + K + 1`
+queues of GET-sized capacity for M queries and K writers. A separate
+buffer return queue per worker fits that worker's entire pool. Every
+payload identifies its original pool, including parts of a vectored
+send assembled from several workers. No thread waits for space on a
+handoff. No refusal requires an extra slot.
 
-Each GET channel reserves the smaller of 4,096 slots and the sum of
-the hard per-stream limits at maximum connections. There are no extra
-slots for refusals. The admission limit can move within this allocation
-without resizing channels.
+The ceiling is the smaller of 4,096 and half the global buffer count
+times the maximum connection count. The live admission limit changes
+within that ceiling. A connection is also capped at half the smallest
+worker pool, so one blocked connection cannot pin an entire pool.
+Several blocked peers can still consume the global admission window.
 
 At startup the server estimates the costs of an empty epoll wait, an
 empty channel check and a thread wakeup. After admitting work, the
@@ -317,7 +338,7 @@ timer drives admission.
 | Query worker | Index lookup and `io_uring` file reads | Read ring completion, new jobs, returned buffers or cancellation |
 | Writer | Direct vectored write or a group of `io_uring` socket sends | New replies or a previously blocked socket becoming writable |
 
-The query worker watches the shared file ring descriptor in its
+Each query worker watches its own file ring descriptor in its
 [reactor](src/net.rs). The optional eBPF search ring drains within the
 query thread's system call. Writers reap a submitted send group directly
 from their send ring before returning to the idle path. Shutdown can
@@ -327,7 +348,7 @@ wake all three roles through their event descriptors.
 | --- | ---: | --- |
 | Accepted connections | 4,096 | The peer disconnects and all receipts return. |
 | Admitted GETs | Adaptive, at most 4,096 | The receiver processes each GET receipt. |
-| GETs per connection | Adaptive, at most half the buffer count | The same receipt returns the stream slot. |
+| GETs per connection | Adaptive, at most half the smallest worker pool | The same receipt returns the stream slot. |
 | File reads in flight | Adaptive within the pool | A complete read or error is reaped. |
 | Read buffers | Up to 2,048 | A finished or canceled value returns to the pool after the kernel releases it. |
 | Response buffer budget | 64 MiB | Allocated payloads stay in the pool until shutdown. |
@@ -341,18 +362,21 @@ Each process also needs enough file descriptors for sockets and its other
 open files. Input and reply storage grow on demand.
 
 Divide `--outbound` bytes by the largest value length plus the 13-byte
-header, round down and cap at 2,048 frames. Require at least two so
-one blocked stream can hold at most half. Initially allocate enough
+header, round down and cap at 2,048 frames. Divide the total among
+query workers, giving any remainder to the lowest worker IDs. Require
+at least two frames per worker. Initially allocate enough
 frames to cover the starting admission limit. Allocate an extra frame
 only when a nonempty hit needs one and none is free. A snapshot with
 only empty values needs no initial allocation. Empty hits and misses
 use inline headers. The budget covers the pooled frames alone.
 
-The file ring has space for the smaller of the buffer and channel
-capacities. An empty-only hash fixture uses a single entry. An LSM
+Split the smaller of the buffer and channel capacities over the file
+rings with a minimum of one slot per worker. An empty-only hash
+fixture uses one entry per worker. An LSM
 still needs index reads for misses and empty hits. Resolved LSM hits
 waiting for a response buffer retain their depth slots. Initially allow
-half of the starting GETs to be reading at once, rounded up. The worker
+half of the starting GETs to be reading at once, rounded up, with a
+minimum of one per worker. Each worker
 observes the pending reads plus deferred work with available buffers.
 The [read limit](src/server/width.rs) grows when there is excess demand
 and contracts after repeated underuse. When more outstanding GETs
@@ -362,11 +386,18 @@ next depth estimate at that limit. The ring never needs resizing.
 Contraction leaves in-flight reads and their memory alone.
 
 Short or interrupted file reads are resubmitted before the worker
-can sleep. On disconnect the receiver stops reading, the worker cancels
-queued GETs and the writer discards unsent frames. Each in-flight read
+can sleep. On disconnect the receiver stops reading and wakes every
+query worker to cancel queued GETs. The writer discards unsent frames. Each in-flight read
 keeps its buffer until its completion arrives. Only the final receipt
 allows the receiver to reuse the connection ID. A finite `--clients`
 run checks all credits and buffers after joining all helper threads.
+
+The final `queries[]` reports individual resource shares, admitted counts,
+query counters, index policy, read depth and idle and turn controllers.
+The legacy `read_depth`, `query_idle` and `query_turn` describe worker zero.
+Totals in `stats` sum work across workers. The `max_searches`, `max_reads`,
+`max_buffers` and `max_queued` fields show the largest individual peak.
+`peak_eligible` sums private cache peaks, which need not coincide.
 
 ## Refusing a GET
 

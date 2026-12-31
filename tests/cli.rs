@@ -92,13 +92,14 @@ fn table_policy_and_index_options_are_checked_before_listening() {
     }
 }
 
+fn serve() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_uring-kv"));
+    cmd.arg("serve");
+    cmd
+}
+
 #[test]
 fn serve_exposes_contracts_and_explains_obsolete_flags() {
-    let serve = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_uring-kv"));
-        cmd.arg("serve");
-        cmd
-    };
     let result = serve().arg("--help").output().unwrap();
     assert!(result.status.success());
     let help = String::from_utf8(result.stdout).unwrap();
@@ -112,7 +113,6 @@ fn serve_exposes_contracts_and_explains_obsolete_flags() {
         [
             "--addr",
             "--clients",
-            "--cpu-map",
             "--help",
             "--index-pages",
             "--lsm-fences",
@@ -120,9 +120,13 @@ fn serve_exposes_contracts_and_explains_obsolete_flags() {
             "--max-connections",
             "--no-lsm-fences",
             "--outbound",
+            "--queries",
+            "--query-cpus",
+            "--receiver-cpu",
             "--retire-every",
             "--table-policy",
-            "--target-us"
+            "--target-us",
+            "--writer-cpus"
         ]
     );
     for key in [
@@ -146,13 +150,71 @@ fn serve_exposes_contracts_and_explains_obsolete_flags() {
 }
 
 #[test]
+fn role_cpu_options_reject_invalid_lists_and_ambiguous_counts() {
+    for (flag, value) in [
+        ("--receiver-cpu", "2,3"),
+        ("--query-cpus", ""),
+        ("--query-cpus", "2,,4"),
+        ("--query-cpus", "auto:2"),
+        ("--query-cpus", "0,1,2,3,4,5,6,7,8"),
+        ("--writer-cpus", "auto:"),
+        ("--writer-cpus", "1,"),
+        ("--writer-cpus", "2,-3"),
+        ("--writer-cpus", "auto:0,1,2,3,4,5,6,7,8"),
+    ] {
+        let out = serve().args(["unused", flag, value]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{flag} {value}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(flag));
+    }
+    for args in [
+        ["--queries", "2", "--query-cpus", "3,4"],
+        ["--cpu-map", "0,1,2", "--receiver-cpu", "0"],
+        ["--cpu-map", "0,1,2", "--query-cpus", "1"],
+        ["--cpu-map", "0,1,2", "--writer-cpus", "2"],
+    ] {
+        let out = serve().arg("unused").args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+    for flag in ["--query-cpus", "--writer-cpus", "--receiver-cpu"] {
+        let out = serve()
+            .args(["unused", flag, &usize::MAX.to_string()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("inherited CPU affinity"));
+    }
+}
+
+#[test]
+fn query_count_and_cpu_map_must_leave_room_for_a_writer() {
+    for count in ["0", "9"] {
+        let out = serve()
+            .args(["unused", "--queries", count])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--queries"));
+    }
+    let out = serve()
+        .args(["unused", "--queries", "2", "--cpu-map", "0,1,2"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("2 query CPUs"));
+}
+
+#[test]
 fn cpu_map_is_checked_before_the_listener_is_advertised() {
     for map in [
         "1,2",
         "0,,1",
         "0,1,-2",
         "auto:2,4,",
-        "1,2,3,4,5,6,7,8,9,10,11",
+        "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18",
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_uring-kv"))
             .args(["serve", "unused", "--cpu-map", map])

@@ -77,16 +77,40 @@ fn warm_handles_overlapping_runs_and_prefix_collisions_with_each_index() -> Resu
 }
 
 #[test]
+#[ignore = "requires io_uring, loopback TCP and up to 20 KiB of lockable memory"]
+fn concurrent_searches_share_one_logical_table_and_its_page_budget() -> Result<()> {
+    for mode in ["buffered", "first", "locked"] {
+        check_binary("warm", &["--queries", "3", "--lsm-index", mode])?;
+    }
+    for budget in ["1", "4"] {
+        check_binary(
+            "warm",
+            &[
+                "--queries",
+                "3",
+                "--lsm-index",
+                "advisory",
+                "--index-pages",
+                budget,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires io_uring, loopback TCP and 64 KiB of lockable memory"]
 fn mlock_serves_overlapping_runs_directly() -> Result<()> {
-    check_binary("mlock", &[])
+    check_binary("mlock", &[])?;
+    check_binary("mlock", &["--queries", "2"])
 }
 
 #[cfg(feature = "ebpf")]
 #[test]
 #[ignore = "requires io_uring struct_ops and loopback TCP"]
 fn cold_serves_overlapping_runs_with_ebpf() -> Result<()> {
-    check_binary("cold", &[])
+    check_binary("cold", &[])?;
+    check_binary("cold", &["--queries", "2"])
 }
 
 #[test]
@@ -311,6 +335,8 @@ fn check_binary(policy: &str, options: &[&str]) -> Result<()> {
             .find(|pair| pair[0] == flag)
             .map(|pair| pair[1])
     };
+    let queries = option("--queries").unwrap_or("1").parse::<usize>()?;
+    assert_eq!(hello["tuning"]["queries"], queries);
     let mode = option("--lsm-index").unwrap_or(if cold { "buffered" } else { "locked" });
     assert_eq!(hello["index"]["mode"], mode);
     let size = fs::metadata(&file)?.len();
@@ -339,7 +365,12 @@ fn check_binary(policy: &str, options: &[&str]) -> Result<()> {
                 pinned += line.split_whitespace().nth(1).unwrap().parse::<u64>()? * 1024;
             }
         }
-        assert_eq!(mappings, if lock_all || mode == "buffered" { 1 } else { 4 });
+        let index_sets = match mode {
+            "buffered" => 0,
+            "advisory" => queries.min(option("--index-pages").unwrap().parse()?),
+            _ => usize::from(!lock_all),
+        };
+        assert_eq!(mappings, 1 + 3 * index_sets);
         assert_eq!(pinned, lock_bytes);
     }
     let addr = hello["listen"].as_str().unwrap();
@@ -401,6 +432,19 @@ fn check_binary(policy: &str, options: &[&str]) -> Result<()> {
     let done: Value = serde_json::from_str(&lines.next().context("final")??)?;
     assert!(server.0.wait()?.success());
     let stats = &done["stats"];
+    let workers = done["queries"].as_array().unwrap();
+    assert_eq!(workers.len(), queries);
+    for w in workers {
+        assert_eq!(w["admitted"], w["query"]["published"]);
+        assert_eq!(w["admitted"], w["query"]["searches"]);
+    }
+    for counter in ["searches", "file_reads", "file_sqes", "tombstones"] {
+        let sum = workers
+            .iter()
+            .map(|w| w["query"][counter].as_u64().unwrap())
+            .sum::<u64>();
+        assert_eq!(stats[counter], sum, "{counter}");
+    }
     let fences = !cold && !options.contains(&"--no-lsm-fences");
     if fences {
         assert!(hello["index"]["fence_bytes"].as_u64().unwrap() > 0);

@@ -3,10 +3,7 @@
 //! the hot path when the consumer is already running.
 use std::{
     os::fd::OwnedFd,
-    sync::atomic::{
-        AtomicBool,
-        Ordering::{AcqRel, Release},
-    },
+    sync::atomic::{AtomicBool, Ordering::AcqRel},
 };
 
 use rustix::{
@@ -60,7 +57,10 @@ impl Bell {
         } else {
             self.poll(reactor, events, None)
         };
-        self.armed.store(false, Release);
+        // Several workers can notify the same consumer. A second
+        // producer may publish after the first has cleared armed, so it
+        // sends no event. Acquire its publication even on this disarm.
+        self.armed.swap(false, AcqRel);
         result
     }
 

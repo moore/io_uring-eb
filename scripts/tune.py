@@ -113,20 +113,57 @@ def placement(cores, case, rep, *, share=False, smt=False, inherit=False):
     return [[g[0] for g in order], client[:threads]]
 
 
-def map_ids(spec):
+def cpu_arguments(parser):
+    parser.add_argument("--receiver-cpu", metavar="ID", help="receiver CPU for a fixed server layout")
+    parser.add_argument("--query-cpus", metavar="ID,...", help="one CPU per query worker in order")
+    parser.add_argument("--writer-cpus", metavar="[auto:]ID,...",
+                        help="one CPU per writer, or auto: to let the server choose a prefix")
+    parser.add_argument("--cpu-map", help=argparse.SUPPRESS)  # Older command lines.
+
+
+def manual_map(parser, args, *, required=False):
+    """Keep the flat map in saved trials. Record the split as a query count."""
+    roles = (args.receiver_cpu, args.query_cpus, args.writer_cpus)
+    spec, queries = args.cpu_map, 1
+    if any(v is not None for v in roles):
+        if spec is not None:
+            parser.error("--cpu-map conflicts with role CPU options")
+        if not all(roles):
+            parser.error("isolated placement requires --receiver-cpu, --query-cpus and --writer-cpus")
+        if not re.fullmatch("[0-9]+", args.receiver_cpu):
+            parser.error("--receiver-cpu expects one Linux CPU ID")
+        queries = len(args.query_cpus.split(","))
+        auto = "auto:" if args.writer_cpus.startswith("auto:") else ""
+        spec = auto + ",".join((*roles[:2], args.writer_cpus.removeprefix("auto:")))
+    if spec is None and required:
+        parser.error("specify --receiver-cpu, --query-cpus and --writer-cpus")
+    if spec is not None:
+        try:
+            map_ids(spec, queries)
+        except ValueError as error:
+            parser.error(str(error))
+    return spec, queries
+
+
+def query_count(options):
+    return int(options[options.index("--queries") + 1]) if "--queries" in options else 1
+
+
+def map_ids(spec, queries=1):
     """Ordered role assignments. Repetitions explicitly share a logical CPU."""
     ids = spec.removeprefix("auto:").split(",")
-    check(3 <= len(ids) <= 10 and all(re.fullmatch("[0-9]+", cpu) for cpu in ids),
-          "--cpu-map expects [auto:]RX,QUERY,WRITER[,...] with 1 to 8 writers")
+    check(1 <= queries <= 8 and queries + 2 <= len(ids) <= queries + 9
+          and all(re.fullmatch("[0-9]+", cpu) for cpu in ids),
+          "expected one receiver CPU, 1 to 8 query CPUs and 1 to 8 writer CPUs")
     return list(map(int, ids))
 
 
-def mapped_placement(cores, case, spec, *, share=False, smt=False):
+def mapped_placement(cores, case, spec, *, queries=1, share=False, smt=False):
     """Keep all siblings of mapped CPUs off the generator by default."""
-    cpus = list(dict.fromkeys(map_ids(spec)))
+    cpus = list(dict.fromkeys(map_ids(spec, queries)))
     wanted = set(cpus)
     outside = wanted.difference(cpu for group in cores for cpu in group)
-    check(not outside, f"--cpu-map IDs outside the inherited affinity: {sorted(outside)}")
+    check(not outside, f"CPU IDs outside the inherited affinity: {sorted(outside)}")
     used, unused = [], []
     # Prefer a genuinely free sibling even when the server uses the
     # second hardware thread or a noncontiguous set of physical cores.
@@ -146,9 +183,27 @@ def mapped_placement(cores, case, spec, *, share=False, smt=False):
 def server_map(cpus, options):
     """Preserve automatic writer selection and the per-seed CPU rotation."""
     writers = int(options[options.index("--writers") + 1]) if "--writers" in options else 1
-    if len(cpus) < 2 + writers:
+    first_writer = 1 + query_count(options)
+    if len(cpus) < first_writer + writers:
         return None  # Do not invent a sharing policy for undersized CPU sets.
-    return "auto:" + ",".join(map(str, cpus[:10]))
+    return "auto:" + ",".join(map(str, cpus[:first_writer + 8]))
+
+
+def mapped_options(binary, spec, options):
+    """Use the server's current role flags or an older binary's flat map."""
+    flags = serve_help(binary).split()
+    if "--query-cpus" not in flags:
+        check("--cpu-map" in flags, f"{binary} does not support CPU placement")
+        return [*options, "--cpu-map", spec]
+    queries = query_count(options)
+    ids = list(map(str, map_ids(spec, queries)))
+    if "--queries" in options:
+        # The list implies the count. Leave the saved options intact for replay.
+        i = options.index("--queries")
+        options = options[:i] + options[i+2:]
+    auto = "auto:" if spec.startswith("auto:") else ""
+    return [*options, "--receiver-cpu", ids[0], "--query-cpus", ",".join(ids[1:1+queries]),
+            "--writer-cpus", auto + ",".join(ids[1+queries:])]
 
 
 def check_placement(config, plan, count, observed):
@@ -157,12 +212,16 @@ def check_placement(config, plan, count, observed):
     cpus = config["cpus"][0]
     mapped = plan.get("cpu_map")
     if spec is not None:
-        ids = map_ids(spec)
+        queries = query_count(config.get("options", []))
+        ids = map_ids(spec, queries)
+        check(plan.get("queries", 1) == queries, "query count differs from requested placement")
         auto = spec.startswith("auto:")
         check(config.get("pin_server", True) and set(ids).issubset(cpus), "invalid CPU map")
-        check(count <= len(ids) and (auto or count == len(ids)), "mapped thread count")
-        check(mapped == dict(receiver=ids[0], query=ids[1], writers=ids[2:count],
-                             automatic_writers=auto), "reported CPU map")
+        check(queries+2 <= count <= len(ids) and (auto or count == len(ids)), "mapped thread count")
+        roles = dict(receiver=ids[0], query=ids[1], writers=ids[1+queries:count], automatic_writers=auto)
+        if queries > 1:
+            roles["queries"] = ids[1:1+queries]
+        check(mapped == roles, "reported CPU map")
         expected = [[cpu] for cpu in ids[:count]]
     else:
         check(mapped is None, "unexpected CPU map")
@@ -200,11 +259,9 @@ def service_threads(pid, ts):
         except FileNotFoundError:
             continue
         if t.name == str(pid):
-            roles[0] = t
-        elif comm == "kv-query":
-            roles[1] = t
-        elif m := re.fullmatch(r"kv-write([2-8]?)", comm):
-            roles[1 + int(m[1] or 1)] = t
+            roles[0, 0] = t
+        elif m := re.fullmatch(r"kv-(query|write)([2-8]?)", comm):
+            roles[1 if m[1] == "query" else 2, int(m[2] or 1)] = t
     return [roles[i] for i in sorted(roles)]
 
 
@@ -240,7 +297,7 @@ def sample(ts, at, generators):
     return [stamp, app_ns, process_ns, dict(server=server, client=client)]
 
 
-def scheduling(start, end):
+def scheduling(start, end, queries=1):
     """Time runnable but awaiting a CPU, excluding time blocked asleep in epoll."""
     keys = ("rx", "query", "tx", "client")
     out = {f"{role}_{metric}": None for role in keys
@@ -248,9 +305,10 @@ def scheduling(start, end):
     if min(len(start), len(end)) < 4:
         return out
     dt = end[0] - start[0]
+    first_writer = 1 + queries
     for role, group, slots in (("rx", "server", slice(0, 1)),
-                               ("query", "server", slice(1, 2)),
-                               ("tx", "server", slice(2, None)),
+                               ("query", "server", slice(1, first_writer)),
+                               ("tx", "server", slice(first_writer, None)),
                                ("client", "client", slice(None))):
         a, b = start[3][group][slots], end[3][group][slots]
         check(len(a) == len(b) > 0 and dt > 0, "scheduler sample")
@@ -299,7 +357,8 @@ def check_limits(plan, srv):
     if "receiver_idle" in srv:
         check_idle(srv["receiver_idle"], plan["receive_polls"])
     if "query_idle" in srv:
-        check_idle(srv["query_idle"], plan["query_spins"])
+        for worker in srv.get("queries", [srv]):
+            check_idle(worker["query_idle"], plan["query_spins"])
         check(len(srv["writer_idle"]) == len(writers), "writer idle records")
         for row in srv["writer_idle"]:
             check_idle(row, plan["writer_spins"])
@@ -350,10 +409,12 @@ def check_writer_plan(options, plan, cpu_map=None):
     if "writer_hint" not in plan:
         return  # Older revisions did not publish this estimate.
     cost = plan["calibration"]
+    queries = plan.get("queries", 1)
     send, receive = cost["send_ns"], cost["receive_ns"]
     hint = None
     if send is not None and receive is not None:
-        upstream = max(receive, cost["query_ns"] or 0)
+        send *= queries
+        upstream = max(receive * queries, cost["query_ns"] or 0)
         hint = 1 if send <= upstream else 2
         while 1 < hint < 8 and send > upstream * hint * (hint - 1):
             hint += 1
@@ -362,9 +423,9 @@ def check_writer_plan(options, plan, cpu_map=None):
         flags = dict(zip(options[::2], options[1::2]))
         connections = int(flags.get("--max-connections", 4096))
         cores = min(cost["allowed_cores"] or 1, cost["parallelism"])
-        expected = min(hint or 1, max(1, cores - 2), connections)
+        expected = min(hint or 1, max(1, cores - 1 - queries), connections)
         if cpu_map:
-            slots = len(map_ids(cpu_map)) - 2
+            slots = len(map_ids(cpu_map, queries)) - 1 - queries
             expected = min(expected, slots) if cpu_map.startswith("auto:") else slots
             check(expected <= connections, "mapped writer count exceeds connection limit")
         check(plan["writers"] == expected, "automatic writer count or CPU map")
@@ -396,6 +457,11 @@ def check_overrides(options, plan, srv):
         # Early builds did not export all starting settings.
         if reported is not None:
             check(reported == exact, f"startup override {flag}")
+        if key == "depth" and "queries" in srv:
+            depths = [q["read_depth"] for q in srv["queries"]]
+            check(sum(w["limit"] for w in depths) == exact and
+                  all(not w["increases"] and not w["decreases"] for w in depths), flag)
+            continue
         if key in widths and widths[key] in srv:
             result = srv[widths[key]]
             for width in result if isinstance(result, list) else [result]:
@@ -520,7 +586,8 @@ def validate(d):
     plan = d["hello"].get("tuning", {})
     flags = d["config"].get("common", []) + d["config"]["options"]
     check_limits(plan, srv)
-    check_placement(d["config"], plan, 2 + len(srv["writers"]), d.get("server_affinity"))
+    check_placement(d["config"], plan, 1 + plan.get("queries", 1) + len(srv["writers"]),
+                    d.get("server_affinity"))
     check_writer_plan(flags, plan, d["config"].get("cpu_map"))
     check_history(a)
     check_overrides(d["config"]["options"], plan, srv)
@@ -564,10 +631,12 @@ def validate(d):
         check(s["socket_reads"] <= 26 * s["received"] <= s["socket_reads"] * s["max_read_bytes"],
               "receive byte accounting")
     if "read_depth" in srv:
-        depth = srv["read_depth"]
-        plan = d["hello"]["tuning"]
-        check(1 <= depth["limit"] <= depth["bound"] <= plan["buffers"] and
-              s["max_reads"] <= depth["bound"], "read depth")
+        workers = srv.get("queries", [srv])
+        check(len(workers) == plan.get("queries", 1), "query worker count")
+        for worker in workers:
+            depth = worker["read_depth"]
+            check(1 <= depth["limit"] <= depth["bound"] <= plan["buffers"] and
+                  worker.get("query", s)["max_reads"] <= depth["bound"], "read depth")
     if "max_active_streams" in s:
         check(s["max_active_streams"] <= n, "active stream count")
         check(s["max_stream_outstanding"] <= d["hello"]["tuning"]["per_connection"],
@@ -591,12 +660,12 @@ def trial(config, client, binary, fixture):
         check(not config["pin_server"] and server_cpus == clients == sorted(os.sched_getaffinity(0)),
               "changed inherited affinity")
     opts = config["options"]
+    if "cpu_map" in config:
+        opts = mapped_options(binary, config["cpu_map"], opts)
     cmd = [binary, "serve", fixture, "--addr", "127.0.0.1:0", "--clients", str(n),
            "--target-us", str(target), *config.get("common", []), *opts]
     if "table_policy" in config:
         cmd.extend(["--table-policy", config["table_policy"]])
-    if "cpu_map" in config:
-        cmd.extend(["--cpu-map", config["cpu_map"]])
     if config["name"] in EVICT_MIB:
         # Request eviction of just this generated data file, never drop system caches.
         with (fixture / "records.bin").open("rb") as f:
@@ -610,7 +679,8 @@ def trial(config, client, binary, fixture):
         writers = hello.get("tuning", {}).get("writers", 2)
         if "--writers" in opts:
             writers = int(opts[opts.index("--writers") + 1])
-        server_threads = ready(srv, 2 + writers, server=True)
+        queries = hello.get("tuning", {}).get("queries", 1)
+        server_threads = ready(srv, 1 + queries + writers, server=True)
         if "placement_test" in config and config["pin_server"] and "cpu_map" not in config:
             check(len(server_threads) <= len(server_cpus),
                   "a placement comparison needs one available core per server thread")
@@ -708,6 +778,8 @@ def summarize(d):
     completion_rate = (p["sent"] - p["unanswered"]) * 1000 / p["ms"]
     convergence, recovery = transitions(d)
     start = d["hello"].get("tuning", {})
+    queries = start.get("queries", 1)
+    first_writer = 1 + queries
     pool = start.get("buffers")
     trace = a.get("recent", [])
     file_ops = ("tables_visited", "index_pages", "key_reads", "file_reads",
@@ -720,7 +792,8 @@ def summarize(d):
                 timeouts=p["timeouts"], lsm_tables=start.get("lsm_tables", 0),
                 peak_searches=s.get("max_searches"), **per_get,
                 runtime_read_bytes=d.get("runtime_read_bytes"),
-                **{f"cpu_writer_{i+1}": cpu[i+2] if i+2 < len(cpu) else None for i in range(8)},
+                **{f"cpu_writer_{i+1}": cpu[i+first_writer] if i+first_writer < len(cpu) else None
+                   for i in range(8)},
                 timely=p["goodput"], p99_us=p["answer_p99_us"], sent=p["send_rate"],
                 wire_p99_us=p.get("wire_answer_p99_us"),
                 timeout_pct=100 * p["timeouts"] / max(1, p["sent"]),
@@ -743,9 +816,10 @@ def summarize(d):
                 **stream_counts(d["client"]["sent_per_stream"]),
                 clocks=a["clock_reads"], completed=s["completed"], disk_bytes=d.get("disk_bytes"),
                 sample_read_bytes=d.get("sample_read_bytes"),
-                rss_kib=d.get("rss_kib"), cpu_rx=cpu[0], cpu_query=cpu[1], cpu_tx=sum(cpu[2:]),
+                rss_kib=d.get("rss_kib"), cpu_rx=cpu[0], cpu_query=sum(cpu[1:first_writer]),
+                cpu_tx=sum(cpu[first_writer:]),
                 process_cores=process_cores,
-                **scheduling(*d["cpu"]),
+                **scheduling(*d["cpu"], queries=queries),
                 process_us_per_completion=(process_cores * 1e6 / max(1, completion_rate)
                                            if process_cores is not None else None),
                 cpu_us_per_completion=cores * 1e6 / max(1, completion_rate),
@@ -818,8 +892,7 @@ def main():
     p.add_argument("--batch-size", type=int, choices=range(1, 65), metavar="N",
                    help="per-stream GETs per client write for all variants")
     p.add_argument("--server-cores", type=int, help="override the cases' physical server CPU count")
-    p.add_argument("--cpu-map", metavar="RX,QUERY,WRITER[,...]",
-                   help="pass a fixed server layout across seeds (optional auto: prefix)")
+    cpu_arguments(p)
     p.add_argument("--share-cpus", action="store_true",
                    help="place generators on server cores, preferring SMT siblings")
     pinning = p.add_mutually_exclusive_group()
@@ -831,13 +904,10 @@ def main():
                          help="start both processes directly with the caller's full CPU set")
     p.add_argument("--variant", action="append", required=True, help="name=binary[,flag=number]")
     args = p.parse_args()
+    args.cpu_map, queries = manual_map(p, args)
     if args.cpu_map is not None:
         if args.server_cores is not None or args.no_server_pinning or args.inherit_affinity:
-            p.error("--cpu-map conflicts with --server-cores, --no-server-pinning and --inherit-affinity")
-        try:
-            map_ids(args.cpu_map)
-        except ValueError as error:
-            p.error(str(error))
+            p.error("CPU assignments conflict with --server-cores, --no-server-pinning and --inherit-affinity")
     if args.inherit_affinity and (args.server_cores is not None or args.share_cpus):
         p.error("--inherit-affinity cannot change the CPU set with --server-cores or --share-cpus")
     check(args.ms >= 400 and args.ms % 100 == 0 and args.pairs > 0, "duration or pair count")
@@ -855,14 +925,20 @@ def main():
     else:
         host.write_text(json.dumps(info, indent=2) + "\n")
     servers = variants(args.variant)
+    if args.cpu_map is not None:
+        for _, _, opts in servers.values():
+            if "--queries" in opts and query_count(opts) != queries:
+                p.error("variant query count differs from the specified query CPUs")
+            if queries > 1 and "--queries" not in opts:
+                opts.extend(["--queries", str(queries)])
     native = set()
     if not (args.no_server_pinning or args.inherit_affinity):
         for binary in {entry[0] for entry in servers.values()}:
-            help_text = subprocess.check_output([binary, "serve", "--help"], text=True)
-            if "--cpu-map" in help_text.split():
+            flags = serve_help(binary).split()
+            if "--query-cpus" in flags or "--cpu-map" in flags:
                 native.add(binary)
             elif args.cpu_map is not None:
-                p.error(f"{binary} does not support --cpu-map")
+                p.error(f"{binary} does not support CPU placement")
     if args.unpin_variant:
         check(len(servers) == 2 and args.unpin_variant in servers,
               "--unpin-variant requires two labels including the unpinned label")
@@ -887,7 +963,7 @@ def main():
                 case[1] = args.server_cores
             if args.cpu_map is not None:
                 try:
-                    cpus = mapped_placement(cores, case, args.cpu_map, share=args.share_cpus,
+                    cpus = mapped_placement(cores, case, args.cpu_map, queries=queries, share=args.share_cpus,
                                             smt=name in SMT_CASES)
                 except ValueError as error:
                     p.error(str(error))

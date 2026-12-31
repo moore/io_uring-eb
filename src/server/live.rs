@@ -1,5 +1,6 @@
 //! Real loopback and io_uring checks. Run with cargo test -- --include-ignored.
 mod lsm_lookup;
+mod multi;
 use super::*;
 use crate::{Cli, Command, fixture};
 use crate::{
@@ -29,7 +30,7 @@ pub(super) fn readable(socket: impl AsFd) -> Result<()> {
     Ok(())
 }
 
-fn config(args: &[&str]) -> Config {
+pub(super) fn config(args: &[&str]) -> Config {
     let cli = Cli::parse_from(
         ["test", "serve", "snapshot", "--addr", "127.0.0.1:0"]
             .into_iter()
@@ -80,7 +81,9 @@ impl Server {
     }
 
     fn dispatch(&mut self) -> Result<()> {
-        self.worker.turn(&self.shared)?;
+        for worker in &mut self.workers {
+            worker.turn(&self.shared)?;
+        }
         for w in &mut self.writers {
             w.collect(&self.shared)?;
         }
@@ -89,7 +92,9 @@ impl Server {
 
     fn settle(&mut self) -> Result<()> {
         self.front.retire(&self.shared)?;
-        self.worker.recycle();
+        for worker in &mut self.workers {
+            worker.recycle();
+        }
         Ok(())
     }
 
@@ -125,8 +130,8 @@ impl Server {
 }
 
 fn reap_all(s: &mut Server) -> Result<()> {
-    while s.worker.reads.pending() > 0 {
-        readable(s.worker.reads.fd())?;
+    while let Some(w) = s.workers.iter().find(|w| w.reads.pending() > 0) {
+        readable(w.reads.fd())?;
         s.dispatch()?;
     }
     Ok(())
@@ -142,9 +147,14 @@ fn timing(s: &Server) -> (u64, u64, u64) {
 }
 
 fn drained(s: &Server) {
-    assert_eq!(s.worker.reads.pending(), 0);
-    assert_eq!(s.worker.reads.available(), s.front.plan.buffers);
-    assert!(s.worker.jobs.is_empty() && s.worker.held.is_empty());
+    for w in &s.workers {
+        assert_eq!(w.reads.pending(), 0);
+        assert_eq!(w.reads.available(), w.resources.buffers);
+        assert!(w.jobs.is_empty() && w.held.is_empty());
+    }
+    for q in &s.shared.queries {
+        assert_eq!(q.blocked_buffers.load(Acquire), 0);
+    }
     assert_eq!(s.front.admission.outstanding(), 0);
     let stats = &s.front.stats;
     assert_eq!(stats.admitted, stats.completed + stats.canceled);
@@ -262,8 +272,8 @@ fn admission_is_final_and_a_rejection_is_never_a_retirement() -> Result<()> {
         (1, 1, 2, 1)
     );
     s.dispatch()?;
-    assert!(s.worker.jobs.is_empty() && s.worker.held.is_empty());
-    assert_eq!(s.worker.reads.pending(), 1);
+    assert!(s.workers[0].jobs.is_empty() && s.workers[0].held.is_empty());
+    assert_eq!(s.workers[0].reads.pending(), 1);
     assert!(s.writers[0].active.is_empty());
     let mut header = [0; HEADER];
     assert_eq!(timing(&s), (1, 0, 0));
@@ -278,7 +288,10 @@ fn admission_is_final_and_a_rejection_is_never_a_retirement() -> Result<()> {
     client.read_exact(&mut body)?;
     fixture::pattern(1, &mut expected);
     assert_eq!(body, expected);
-    assert_eq!((s.front.stats.completed, s.worker.stats.file_reads), (1, 1));
+    assert_eq!(
+        (s.front.stats.completed, s.workers[0].stats.file_reads),
+        (1, 1)
+    );
     assert_eq!(timing(&s), (2, 1, 0));
     drained(&s);
     Ok(())
@@ -299,7 +312,7 @@ fn busy_window_spans_many_empty_fifos_until_the_final_socket_write() -> Result<(
             s.admit(1, req(group * 10 + i, 100))?;
         }
         s.dispatch()?;
-        assert!(s.worker.jobs.is_empty() && s.worker.held.is_empty());
+        assert!(s.workers[0].jobs.is_empty() && s.workers[0].held.is_empty());
         s.write_ready(1)?;
         let mut replies = [0; 10 * HEADER];
         fast.read_exact(&mut replies)?;
@@ -318,7 +331,7 @@ fn busy_window_spans_many_empty_fifos_until_the_final_socket_write() -> Result<(
     assert_eq!(header, wire::header(0, Status::Hit, 0));
     assert_eq!(timing(&s), (3, 1, 1));
     assert_eq!(
-        (s.front.stats.completed, s.worker.stats.file_reads),
+        (s.front.stats.completed, s.workers[0].stats.file_reads),
         (10_001, 0)
     );
     drained(&s);
@@ -341,8 +354,8 @@ fn disconnect_releases_queued_ready_and_in_flight_gets_once() -> Result<()> {
     assert_eq!(
         (
             s.writers[0].outputs[0].ready.len(),
-            s.worker.reads.pending(),
-            s.worker.held.len()
+            s.workers[0].reads.pending(),
+            s.workers[0].held.len()
         ),
         (1, 1, 2)
     );
@@ -401,7 +414,7 @@ fn short_vectored_write_retires_only_complete_frames() -> Result<()> {
         (1, 3)
     );
     assert_eq!(timing(&s), (1, 0, 0));
-    assert_eq!(s.worker.reads.available(), s.front.plan.buffers - 1);
+    assert_eq!(s.workers[0].reads.available(), s.front.plan.buffers - 1);
     s.write_ready(0)?;
     let mut bytes = [0; HEADER + 64 - 3];
     client.read_exact(&mut bytes)?;
@@ -488,7 +501,7 @@ fn single_busy_stream_is_bounded_and_does_not_starve_its_neighbor() -> Result<()
     reap_all(&mut s)?;
     s.block_writer(0)?;
     s.step_writer()?;
-    assert_eq!(s.worker.reads.available(), 2);
+    assert_eq!(s.workers[0].reads.available(), 2);
     s.admit(1, req(42, 3))?;
     s.dispatch()?;
     reap_all(&mut s)?;
@@ -546,7 +559,7 @@ fn a_fragmented_get_follows_a_long_burst_of_silent_drops() -> Result<()> {
         readable(&s.front.conns[0].peer.stream)?;
         s.front.receive(0, &s.shared)?;
     }
-    assert!(s.worker.jobs.is_empty());
+    assert!(s.workers[0].jobs.is_empty());
     assert_eq!(s.front.stats.expired_on_arrival, 500);
     assert_eq!(timing(&s), (0, 0, 0));
     peer.write_all(&valid[7..])?;
@@ -583,11 +596,11 @@ fn a_hit_and_a_miss_share_one_write_across_a_silent_drop() -> Result<()> {
         readable(&s.front.conns[0].peer.stream)?;
         s.front.receive(0, &s.shared)?;
     }
-    assert_eq!(s.worker.jobs.len(), 2);
+    assert_eq!(s.workers[0].jobs.len(), 2);
     assert_eq!(s.front.stats.expired_on_arrival, 1);
     s.dispatch()?;
     // Make the hit available deterministically. Only the test waits.
-    readable(s.worker.reads.fd())?;
+    readable(s.workers[0].reads.fd())?;
     assert_eq!(s.writers[0].outputs[0].ready.len(), 1);
     s.dispatch()?;
     s.step_writer()?;
@@ -626,20 +639,20 @@ fn short_read_seen_before_output_resubmits_without_another_arrival() -> Result<(
     let _peer = connect(&s)?;
     s.front.accept()?;
     // Simulate a truncated snapshot. Only 63 of 64 bytes remain.
-    let Index::Hash(index) = &mut s.worker.index else {
+    let Index::Hash(index) = &mut s.workers[0].index else {
         unreachable!()
     };
-    index.get_mut(&3).unwrap().offset += 1;
+    Arc::get_mut(index).unwrap().get_mut(&3).unwrap().offset += 1;
     s.admit(0, req(1, 3))?;
     s.dispatch()?;
     for _ in 0..2 {
-        readable(s.worker.reads.fd())?;
+        readable(s.workers[0].reads.fd())?;
         s.dispatch()?;
         s.step_writer()?;
     }
     assert!(s.front.conns.is_empty());
     assert_eq!(s.writers[0].stats.output_calls, 0);
-    assert_eq!((s.worker.io_errors, s.front.stats.canceled), (1, 1));
+    assert_eq!((s.workers[0].io_errors, s.front.stats.canceled), (1, 1));
     drained(&s);
     Ok(())
 }
@@ -907,10 +920,10 @@ fn refused_frames_use_no_job_receipt_or_writer_send() -> Result<()> {
         s.front.receive(0, &s.shared)?;
     }
 
-    assert_eq!(s.worker.jobs.len(), 1);
+    assert_eq!(s.workers[0].jobs.len(), 1);
     s.dispatch()?;
-    assert_eq!(s.worker.reads.pending(), 1);
-    assert_eq!(s.worker.stats.file_reads, 1);
+    assert_eq!(s.workers[0].reads.pending(), 1);
+    assert_eq!(s.workers[0].stats.file_reads, 1);
     s.step_writer()?;
     assert_eq!(s.writers[0].stats.output_calls, 0);
     assert_eq!(s.front.stats.rejected_full, 1);
@@ -948,7 +961,7 @@ fn a_blocked_writer_refuses_new_gets_and_preserves_the_partial_frame() -> Result
         readable(&s.front.conns[0].peer.stream)?;
         s.front.receive(0, &s.shared)?;
     }
-    assert!(s.worker.jobs.is_empty());
+    assert!(s.workers[0].jobs.is_empty());
     assert_eq!(s.front.stats.admitted, 1);
     assert_eq!(s.front.stats.rejected_blocked, 1);
     assert_eq!(s.writers[0].outputs[0].ready.len(), 1);
@@ -997,7 +1010,7 @@ fn a_blocked_pool_discards_new_gets_and_returns_canceled_credits() -> Result<()>
     assert_eq!(s.shared.blocked_buffers.load(Acquire), 1);
     s.block_writer(1)?;
     assert_eq!(s.shared.blocked_buffers.load(Acquire), 2);
-    assert_eq!(s.worker.reads.available(), 0);
+    assert_eq!(s.workers[0].reads.available(), 0);
     assert_eq!(s.front.admission.outstanding(), 3);
 
     other.write_all(&wire::query(3, 100, 2))?;
@@ -1011,20 +1024,20 @@ fn a_blocked_pool_discards_new_gets_and_returns_canceled_credits() -> Result<()>
     assert_eq!(s.front.conns[2].outstanding, 0);
     assert_eq!(s.writers[0].stats.output_calls, 0);
     assert_eq!(s.front.admission.outstanding(), 3);
-    assert_eq!(s.worker.held.len(), 1);
+    assert_eq!(s.workers[0].held.len(), 1);
     s.front.disconnect(3, &s.shared)?;
     s.dispatch()?;
     s.settle()?;
-    assert!(s.worker.held.is_empty());
+    assert!(s.workers[0].held.is_empty());
     assert!(!s.front.conns.contains(3));
 
     s.front.disconnect(0, &s.shared)?;
     s.writers[0].unblock(0, &s.shared)?;
     s.step_writer()?;
     assert_eq!(s.shared.blocked_buffers.load(Acquire), 1);
-    assert_eq!(s.worker.reads.available(), 1);
+    assert_eq!(s.workers[0].reads.available(), 1);
     s.admit(2, req(4, 2))?;
-    assert_eq!(s.worker.jobs.len(), 1);
+    assert_eq!(s.workers[0].jobs.len(), 1);
     s.dispatch()?;
     reap_all(&mut s)?;
     s.step_writer()?;
@@ -1052,8 +1065,8 @@ fn a_full_get_queue_does_not_block_reads_or_reserve_extra_credit() -> Result<()>
     for id in 2..=1001 {
         s.admit(1, req(id, 99))?;
     }
-    assert_eq!(s.worker.jobs.capacity(), Some(1));
-    assert_eq!(s.worker.jobs.len(), 1);
+    assert_eq!(s.workers[0].jobs.capacity(), Some(1));
+    assert_eq!(s.workers[0].jobs.len(), 1);
     assert_eq!(s.front.stats.rejected_full, 1000);
     assert_eq!(s.front.stats.rejected_global, 1000);
     assert_eq!(s.front.conns[1].outstanding, 0);
@@ -1140,8 +1153,8 @@ fn minimal_outbound_runs_and_all_credits_return() -> Result<()> {
         assert_eq!(wire::reply(&response)?.unwrap().id, id);
         drained(&s);
     }
-    assert_eq!(s.worker.stats.max_buffers, 1);
-    assert!(s.worker.reads.allocated() <= 2);
+    assert_eq!(s.workers[0].stats.max_buffers, 1);
+    assert!(s.workers[0].reads.allocated() <= 2);
     Ok(())
 }
 
@@ -1149,17 +1162,17 @@ fn minimal_outbound_runs_and_all_credits_return() -> Result<()> {
 #[ignore = "requires io_uring and loopback TCP"]
 fn depth_can_grow_after_a_burst_without_losing_held_jobs() -> Result<()> {
     let (_tmp, mut s) = server(4096, &["--initial-limit", "8"])?;
-    assert_eq!(s.worker.depth.limit, 4);
+    assert_eq!(s.workers[0].depth.limit, 4);
     let _peer = connect(&s)?;
     s.front.accept()?;
     for id in 0..8 {
         s.admit(0, req(id, 0))?;
     }
     s.dispatch()?;
-    assert_eq!(s.worker.reads.pending(), 4);
-    assert_eq!(s.worker.held.len(), 4);
-    assert_eq!(s.worker.stats.depth_stalls, 4);
-    assert_eq!(s.worker.depth.limit, 8);
+    assert_eq!(s.workers[0].reads.pending(), 4);
+    assert_eq!(s.workers[0].held.len(), 4);
+    assert_eq!(s.workers[0].stats.depth_stalls, 4);
+    assert_eq!(s.workers[0].depth.limit, 8);
     reap_all(&mut s)?;
     s.step_writer()?;
     assert_eq!(s.front.stats.completed, 8);
@@ -1228,9 +1241,23 @@ fn borrowers_can_use_spare_credits_but_the_last_one_favors_a_smaller_peer() -> R
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
 fn every_bit_in_the_writer_wakeup_mask_can_deliver_replies() -> Result<()> {
+    check_wakeup_masks(1)?;
+    check_wakeup_masks(8)
+}
+
+fn check_wakeup_masks(queries: usize) -> Result<()> {
     let (_tmp, s) = server(
         0,
-        &["--writers", "8", "--initial-limit", "16", "--clients", "16"],
+        &[
+            "--queries",
+            &queries.to_string(),
+            "--writers",
+            "8",
+            "--initial-limit",
+            "16",
+            "--clients",
+            "16",
+        ],
     )?;
     let handle_addr = s.front.listener.local_addr()?;
     let thread = thread::spawn(move || s.run());
@@ -1323,31 +1350,46 @@ fn direct_and_ring_sends_leave_excess_replies_for_the_next_round() -> Result<()>
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
 fn recycled_slots_deliver_only_the_new_streams_frames_after_churn() -> Result<()> {
-    let (_tmp, s) = server(
-        64,
-        &[
-            "--clients",
-            "256",
-            "--max-connections",
-            "4",
-            "--target-us",
-            "1000000",
-            "--event-burst",
-            "3",
-            "--read-bytes",
-            "7",
-            "--accept-burst",
-            "2",
-            "--receipt-burst",
-            "1",
-            "--query-burst",
-            "1",
-            "--collect-burst",
-            "1",
-            "--output-burst",
-            "1",
-        ],
-    )?;
+    check_slot_reuse(&[])?;
+    check_slot_reuse(&[
+        "--queries",
+        "3",
+        "--writers",
+        "2",
+        "--receive-polls",
+        "0",
+        "--query-spins",
+        "0",
+        "--writer-spins",
+        "0",
+    ])
+}
+
+fn check_slot_reuse(extra: &[&str]) -> Result<()> {
+    let mut args = vec![
+        "--clients",
+        "256",
+        "--max-connections",
+        "4",
+        "--target-us",
+        "1000000",
+        "--event-burst",
+        "3",
+        "--read-bytes",
+        "7",
+        "--accept-burst",
+        "2",
+        "--receipt-burst",
+        "1",
+        "--query-burst",
+        "1",
+        "--collect-burst",
+        "1",
+        "--output-burst",
+        "1",
+    ];
+    args.extend_from_slice(extra);
+    let (_tmp, s) = server(64, &args)?;
     let addr = s.front.listener.local_addr()?;
     let worker = thread::spawn(move || s.run());
     for round in 0..64 {

@@ -1,0 +1,12 @@
+{
+  "trials": 228,
+  "verified_across_both_phases": 55778433,
+  "measured_offered": 49689346,
+  "measured_generator_late": 18872833,
+  "measured_sent": 29562083,
+  "measured_unanswered": 32975,
+  "measured_late": 10856,
+  "measured_hits": 28045491,
+  "measured_misses": 1472761,
+  "unique_schedules": 18
+}

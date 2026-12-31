@@ -123,7 +123,7 @@ class Connection:
 
 
 @contextmanager
-def server(binary, snapshot, clients, target_us=None, retire_every=None, cpu_map=None):
+def server(binary, snapshot, clients, target_us=None, retire_every=None, cpu_args=()):
     """Start a disposable server and collect its counters after the clients close."""
     args = [binary, "serve", snapshot,
             "--addr", "127.0.0.1:0", "--clients", str(clients)]
@@ -131,8 +131,7 @@ def server(binary, snapshot, clients, target_us=None, retire_every=None, cpu_map
         args.extend(["--target-us", str(target_us)])
     if retire_every is not None:
         args.extend(["--retire-every", str(retire_every)])
-    if cpu_map is not None:
-        args.extend(["--cpu-map", cpu_map])
+    args.extend(cpu_args)
     with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as child:
         try:
             ready = child.stdout.readline()
@@ -143,9 +142,10 @@ def server(binary, snapshot, clients, target_us=None, retire_every=None, cpu_map
                 )
             final = {}
             hello = json.loads(ready)
-            if cpu_map is not None:
+            if cpu_args:
                 layout = hello["tuning"]["cpu_map"]
-                print(f"Server CPUs  receiver {layout['receiver']}  query {layout['query']}  "
+                queries = layout.get("queries", [layout["query"]])
+                print(f"Server CPUs  receiver {layout['receiver']}  queries {queries}  "
                       f"writers {layout['writers']}")
             yield hello["listen"], final
             output, _ = child.communicate(timeout=10)
@@ -157,10 +157,10 @@ def server(binary, snapshot, clients, target_us=None, retire_every=None, cpu_map
                 child.kill()
 
 
-def demo(binary, path, target_us=None, retire_every=None, cpu_map=None):
+def demo(binary, path, target_us=None, retire_every=None, cpu_args=()):
     data = path / "data"
     write_snapshot(data, {7: b"coffee", 42: b"tea", 53: b""})
-    with server(binary, data, 1, cpu_map=cpu_map) as (addr, final):
+    with server(binary, data, 1, cpu_args=cpu_args) as (addr, final):
         host, port = addr.split(":")
         with Connection(host, int(port)) as db:
             # Give the correctness check extra scheduling room on a cold start.
@@ -177,7 +177,7 @@ def demo(binary, path, target_us=None, retire_every=None, cpu_map=None):
     # The Rust benchmark verifies a deterministic pattern, so use its own fixture.
     fixture = path / "fixture"
     subprocess.run([binary, "build", fixture], check=True)
-    with server(binary, fixture, 8, target_us, retire_every, cpu_map) as (addr, final):
+    with server(binary, fixture, 8, target_us, retire_every, cpu_args) as (addr, final):
         raw = subprocess.check_output([binary, "bench", "--addr", addr,
                                        "--rates", "20000,450000,20000"], text=True, timeout=30)
     rows = list(map(json.loads, raw.splitlines()))
@@ -245,9 +245,20 @@ def main():
                         help="server mean target for the spike test (default 700 µs)")
     parser.add_argument("--retire-every", type=int,
                         help="retirements per busy measurement in the spike test (default 10000)")
-    parser.add_argument("--cpu-map", metavar="RX,QUERY,WRITER[,...]",
-                        help="pass a CPU map to both servers, leaving client affinity unchanged")
+    parser.add_argument("--receiver-cpu", metavar="ID", help="pin the receiver on both servers")
+    parser.add_argument("--query-cpus", metavar="IDS", help="one query worker per CPU, e.g. 2,10")
+    parser.add_argument("--writer-cpus", metavar="IDS", help="one writer per CPU or auto: followed by CPU IDs")
+    parser.add_argument("--cpu-map", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    cpu_args = []
+    for flag in ("receiver-cpu", "query-cpus", "writer-cpus"):
+        value = getattr(args, flag.replace("-", "_"))
+        if value is not None:
+            cpu_args.extend(["--" + flag, value])
+    if args.cpu_map is not None:
+        if cpu_args:
+            parser.error("--cpu-map conflicts with role CPU options")
+        cpu_args = ["--cpu-map", args.cpu_map]
     if args.target_us is not None and not 1 <= args.target_us <= 60_000_000:
         parser.error("--target-us must be in 1..60000000")
     if args.retire_every is not None and not 1 <= args.retire_every < 2**32:
@@ -256,7 +267,7 @@ def main():
     target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
     with tempfile.TemporaryDirectory(dir=target) as scratch:
         demo(target / "release/uring-kv", Path(scratch), args.target_us, args.retire_every,
-             args.cpu_map)
+             cpu_args)
 
 
 if __name__ == "__main__":

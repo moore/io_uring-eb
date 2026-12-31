@@ -1,9 +1,10 @@
-//! One receiver, one query worker and a calibrated set of socket writers.
+//! One receiver, independent query workers and one fixed writer per socket.
 //! Only admitted GETs occupy queue slots. Each stays live until a writer
 //! reports completion or cancellation to the receiver.
 mod idle;
 mod placement;
 mod receive;
+mod routing;
 mod send;
 mod tuning;
 mod wake;
@@ -17,7 +18,7 @@ use std::{
     sync::{
         Arc,
         atomic::{
-            AtomicBool, AtomicUsize,
+            AtomicBool, AtomicU64, AtomicUsize,
             Ordering::{AcqRel, Acquire},
         },
     },
@@ -84,10 +85,8 @@ pub struct Config {
     /// Maximum simultaneous streams, including those draining a file read.
     #[arg(long, default_value_t = 4096)]
     max_connections: usize,
-    /// Pin threads to Linux CPU IDs in order. List 1-8 writers, or prefix
-    /// the map with auto: to let calibration use a prefix of the writer list.
-    #[arg(long, value_name = "RX,QUERY,WRITER[,...]")]
-    cpu_map: Option<placement::CpuMap>,
+    #[command(flatten)]
+    placement: placement::CpuOptions,
     #[command(flatten)]
     admission: admission::Options,
     #[cfg_attr(any(test, feature = "tuning-lab"), command(flatten))]
@@ -150,7 +149,8 @@ struct Reply {
 }
 
 enum Frame {
-    Value(Vec<u8>),
+    // Return each payload to the pool that issued it, even on cancellation.
+    Value(Vec<u8>, usize),
     Empty([u8; HEADER]),
     Canceled,
 }
@@ -171,13 +171,22 @@ fn deliver<T>(tx: &Sender<T>, item: T) -> Result<()> {
     Ok(())
 }
 
+// One producer for the completion estimate. No shared per-GET read-modify-write.
+#[repr(align(64))]
+struct QuerySignal {
+    bell: Bell,
+    published: AtomicU64,
+    cancel_pending: AtomicBool,
+    blocked_buffers: AtomicUsize,
+    buffers: usize,
+}
+
 struct Shared {
     useful: AtomicUsize,
     receive: Bell,
-    query: Bell,
+    queries: Vec<QuerySignal>,
     write: Vec<Bell>,
     stopping: AtomicBool,
-    cancel_pending: AtomicBool,
     blocked_buffers: AtomicUsize,
     blocked_streams: AtomicUsize,
 }
@@ -189,7 +198,9 @@ impl Drop for StopOnExit<'_> {
     fn drop(&mut self) {
         if !self.0.stopping.swap(true, AcqRel) {
             self.0.receive.notify();
-            self.0.query.notify();
+            for q in &self.0.queries {
+                q.bell.notify();
+            }
             for bell in &self.0.write {
                 bell.notify();
             }
@@ -199,7 +210,8 @@ impl Drop for StopOnExit<'_> {
 
 struct Server {
     front: Front,
-    worker: Worker,
+    workers: Vec<Worker>,
+    index_info: serde_json::Value,
     writers: Vec<Writer>,
     shared: Shared,
 }
@@ -232,9 +244,7 @@ fn started(ready: Sender<()>, cpu: Option<usize>) -> Result<()> {
 
 impl Server {
     fn new(cfg: Config) -> Result<Self> {
-        if let Some(map) = &cfg.cpu_map {
-            map.prepare()?;
-        }
+        cfg.placement.prepare()?;
         let (data, index, largest, tables) = if cfg.dir.is_file() {
             let policy = cfg
                 .table_policy
@@ -252,7 +262,7 @@ impl Server {
             );
             let Snapshot { data, index } = Snapshot::open(&cfg.dir)?;
             let largest = index.values().map(|r| r.len as usize).max().unwrap_or(0);
-            (data, Index::Hash(index), largest, 0)
+            (data, Index::Hash(Arc::new(index)), largest, 0)
         };
         let size = HEADER + largest;
         let mut plan =
@@ -261,52 +271,81 @@ impl Server {
         let admission = Admission::new(&cfg.admission, plan.initial_limit, gets)?;
         #[cfg(any(test, feature = "tuning-lab"))]
         let admission = admission.fixed(cfg.fixed.fixed_limit.is_some());
-        let (file_ring, sockets) = plan.rings(&cfg.fixed)?;
-        let reads = Reads::new(
-            data,
-            file_ring,
-            plan.ring_depth,
-            plan.buffers,
-            plan.preallocate,
-            size,
-        )?;
-        let (jobs, work) = bounded(gets);
+        let index_info = index.info();
+        let indexes = index.split(&data, plan.queries)?;
+        let (file_rings, sockets) = plan.rings(&cfg.fixed)?;
         let (receipts, done) = bounded(gets);
-        let (recycle, free) = bounded(plan.buffers);
-
-        let mut writers = Vec::with_capacity(plan.writers);
-        let mut replies = Vec::with_capacity(plan.writers);
-        for ring in sockets {
-            // All outstanding GETs could belong to one writer.
-            let (tx, ready) = bounded(gets);
+        // A single socket can have replies from every query worker. Reserve
+        // the whole admission window at each destination, not per edge.
+        let mut ready = Vec::new();
+        let mut replies = Vec::new();
+        for _ in &sockets {
+            let (tx, rx) = bounded(gets);
             replies.push(tx);
+            ready.push(rx);
+        }
+        let mut jobs = Vec::new();
+        let mut recycle = Vec::new();
+        let mut workers = Vec::new();
+        for (id, (index, ring)) in indexes.into_iter().zip(file_rings).enumerate() {
+            let resources = plan.resources(id);
+            let reads = Reads::new(
+                data.try_clone()?,
+                ring,
+                resources.ring_depth,
+                resources.buffers,
+                resources.preallocate,
+                size,
+            )?;
+            let (submit, work) = bounded(gets);
+            jobs.push(submit);
+            let (tx, free) = bounded(resources.buffers);
+            recycle.push(tx);
+            let channels = worker::Channels {
+                jobs: work,
+                replies: replies.clone(),
+                free,
+            };
+            workers.push(Worker::new(index, reads, channels, resources, &cfg, &plan)?);
+        }
+        let mut writers = Vec::new();
+        for (ring, rx) in sockets.into_iter().zip(ready) {
             writers.push(Writer::new(
                 &plan,
                 ring,
-                ready,
+                rx,
                 receipts.clone(),
                 recycle.clone(),
             )?);
         }
-
-        let worker = Worker::new(index, reads, work, replies, free, &cfg, &plan)?;
         let front = Front::new(cfg, plan, admission, jobs, done)?;
         let shared = Shared {
             useful: AtomicUsize::new(front.admission.limit()),
             receive: Bell::new(&front.reactor)?,
-            query: Bell::new(&worker.reactor)?,
+            queries: workers
+                .iter()
+                .map(|w| {
+                    Ok(QuerySignal {
+                        bell: Bell::new(&w.reactor)?,
+                        published: AtomicU64::new(0),
+                        cancel_pending: AtomicBool::new(false),
+                        blocked_buffers: AtomicUsize::new(0),
+                        buffers: w.resources.buffers,
+                    })
+                })
+                .collect::<Result<_>>()?,
             write: writers
                 .iter()
                 .map(|w| Bell::new(&w.reactor))
                 .collect::<Result<_, _>>()?,
             stopping: AtomicBool::new(false),
-            cancel_pending: AtomicBool::new(false),
             blocked_buffers: AtomicUsize::new(0),
             blocked_streams: AtomicUsize::new(0),
         };
         Ok(Self {
             front,
-            worker,
+            workers,
+            index_info,
             writers,
             shared,
         })
@@ -314,38 +353,46 @@ impl Server {
 
     fn run(mut self) -> Result<Stats> {
         let shared = &self.shared;
-        let index_info = self.worker.index.info();
-        let lookup = self.worker.index.engine();
-        let policy = self.worker.index.policy();
+        let index_info = self.index_info;
+        let lookup = self.workers[0].index.engine();
+        let policy = self.workers[0].index.policy();
         thread::scope(|scope| -> Result<()> {
             let stop = StopOnExit(shared);
-            let count = self.writers.len() + 1;
+            let count = self.writers.len() + self.workers.len();
             let (ready, reports) = bounded(count);
             let map = self.front.plan.cpu_map.as_ref();
-            let query_cpu = map.map(|m| m.query);
-            let query_ready = ready.clone();
-            let worker = &mut self.worker;
-            let query = thread::Builder::new()
-                .name("kv-query".into())
-                .spawn_scoped(scope, move || {
-                    let _stop = StopOnExit(shared);
-                    if let Some(cpu) = query_cpu {
-                        placement::pin(cpu).context("pin query worker")?;
-                    }
-                    #[cfg(feature = "ebpf")]
-                    worker.attach().context("attach eBPF LSM reader")?;
-                    query_ready.send(())?;
-                    drop(query_ready);
-                    worker.run(shared)
-                })?;
-            let mut handles = Vec::with_capacity(self.writers.len());
+            let mut handles = Vec::with_capacity(count);
+            for (i, worker) in self.workers.iter_mut().enumerate() {
+                let cpu = map.and_then(|m| m.queries.get(i).copied());
+                let query_ready = ready.clone();
+                let name = if i == 0 {
+                    "kv-query".to_owned()
+                } else {
+                    format!("kv-query{}", i + 1)
+                };
+                handles.push(
+                    thread::Builder::new()
+                        .name(name)
+                        .spawn_scoped(scope, move || {
+                            let _stop = StopOnExit(shared);
+                            if let Some(cpu) = cpu {
+                                placement::pin(cpu).context("pin query worker")?;
+                            }
+                            #[cfg(feature = "ebpf")]
+                            worker.attach().context("attach eBPF LSM reader")?;
+                            query_ready.send(())?;
+                            drop(query_ready);
+                            worker.run(shared)
+                        })?,
+                );
+            }
             for (i, writer) in self.writers.iter_mut().enumerate() {
                 let name = if i == 0 {
                     "kv-write".to_owned()
                 } else {
                     format!("kv-write{}", i + 1)
                 };
-                let writer_cpu = map.map(|m| m.writers[i]);
+                let writer_cpu = map.and_then(|m| m.writers.get(i).copied());
                 let writer_ready = ready.clone();
                 handles.push(
                     thread::Builder::new()
@@ -361,8 +408,8 @@ impl Server {
             drop(ready);
             // Spawn all siblings before narrowing the receiver's inherited
             // mask. Publish readiness only after every role has confirmed.
-            if let Some(map) = map {
-                placement::pin(map.receiver).context("start receiver")?;
+            if let Some(cpu) = map.and_then(|m| m.receiver) {
+                placement::pin(cpu).context("start receiver")?;
             }
             let result = if reports.iter().count() == count {
                 let hello = serde_json::json!({
@@ -380,16 +427,32 @@ impl Server {
                 Err(anyhow::anyhow!("service thread failed to start"))
             };
             drop(stop);
-            query.join().expect("query thread panicked")?;
             for handle in handles {
-                handle.join().expect("writer thread panicked")?;
+                handle.join().expect("service thread panicked")?;
             }
             result
         })?;
 
-        self.worker.finish(self.front.plan.buffers)?;
+        let mut io_errors = 0;
+        let mut queries = Vec::new();
+        let mut query = worker::Stats::default();
+        for (i, worker) in self.workers.iter_mut().enumerate() {
+            worker.finish(worker.resources.buffers)?;
+            let admitted = self.front.route.admitted[i];
+            ensure!(
+                worker.stats.published == admitted
+                    && shared.queries[i].blocked_buffers.load(Acquire) == 0,
+                "unreconciled credits for query worker {i}"
+            );
+            io_errors += worker.io_errors;
+            queries.push(serde_json::json!({
+                "resources":worker.resources, "admitted":admitted, "query":worker.stats,
+                "read_depth":worker.depth, "query_idle":worker.idle,
+                "query_turn":worker.turn_size, "index":worker.index.info(),
+            }));
+            query.merge(&worker.stats);
+        }
         let mut tx = send::Stats::default();
-        let mut io_errors = self.worker.io_errors;
         for writer in &self.writers {
             writer.finish()?;
             tx.merge(&writer.stats);
@@ -400,9 +463,15 @@ impl Server {
             "blocked socket credits left at shutdown"
         );
         self.front.finish()?;
+        ensure!(
+            tx.sent_frames == self.front.stats.completed
+                && tx.canceled_frames == self.front.stats.canceled
+                && query.published == self.front.stats.admitted,
+            "unreconciled reply totals"
+        );
         let stats = Stats {
             rx: self.front.stats,
-            query: self.worker.stats,
+            query,
             tx,
             io_errors,
         };
@@ -410,18 +479,18 @@ impl Server {
             "{}",
             serde_json::json!({
                 "calibration": self.front.plan.calibration,
-                "read_depth": self.worker.depth,
+                "read_depth": self.workers[0].depth,
                 "receiver_idle": self.front.idle,
                 "event_turn": self.front.event_turn,
                 "accept_turn": self.front.accept_turn,
                 "receipt_turn": self.front.receipt_turn,
-                "query_turn": self.worker.turn_size,
+                "query_turn": self.workers[0].turn_size,
                 "collect_turns": self.writers.iter().map(|w| &w.collect_turn).collect::<Vec<_>>(),
                 "output_turns": self.writers.iter().map(|w| &w.output_turn).collect::<Vec<_>>(),
                 "read_bytes": self.front.read_bytes,
-                "query_idle": self.worker.idle,
+                "query_idle": self.workers[0].idle,
                 "writer_idle": self.writers.iter().map(|w| &w.idle).collect::<Vec<_>>(),
-                "kind": "final", "threads": 2 + self.writers.len(),
+                "kind": "final", "threads": 1 + self.workers.len() + self.writers.len(), "queries": queries,
                 "writers": self.writers.iter().map(|w| &w.stats).collect::<Vec<_>>(),
                 "write_batch": self.front.plan.write_batch,
                 "send_widths": self.writers.iter().map(|w| &w.sockets).collect::<Vec<_>>(),

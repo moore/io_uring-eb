@@ -75,7 +75,7 @@ impl Gather {
 impl Frame {
     fn bytes(&self) -> &[u8] {
         match self {
-            Self::Value(data) => data,
+            Self::Value(data, _) => data,
             Self::Empty(header) => header,
             Self::Canceled => unreachable!("canceled GET cannot be queued for writing"),
         }
@@ -91,16 +91,29 @@ pub(super) struct Output {
 }
 
 impl Output {
-    fn held_buffers(&self) -> usize {
-        self.ready
-            .iter()
-            .filter(|r| matches!(r.frame, Frame::Value(_)))
-            .count()
+    // A blocked stream can hold frames from several different pools.
+    fn mark_blocked(&self, shared: &Shared, blocked: bool) -> usize {
+        let mut held = 0;
+        for reply in &self.ready {
+            if let Frame::Value(_, origin) = reply.frame {
+                let count = &shared.queries[origin].blocked_buffers;
+                if blocked {
+                    count.fetch_add(1, AcqRel);
+                } else {
+                    count.fetch_sub(1, AcqRel);
+                }
+                held += 1;
+            }
+        }
+        held
     }
 }
 
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Stats {
+    pub sent_frames: u64,
+    pub canceled_frames: u64,
+    pub sent_bytes: u64,
     pub output_calls: u64,
     pub grouped_calls: u64,
     pub ring_sends: u64,
@@ -117,6 +130,9 @@ pub(super) struct Stats {
 
 impl Stats {
     pub(super) fn merge(&mut self, other: &Self) {
+        self.sent_frames += other.sent_frames;
+        self.canceled_frames += other.canceled_frames;
+        self.sent_bytes += other.sent_bytes;
         self.output_calls += other.output_calls;
         self.max_queued_replies = self.max_queued_replies.max(other.max_queued_replies);
         self.max_ready_streams = self.max_ready_streams.max(other.max_ready_streams);
@@ -148,9 +164,9 @@ pub(super) struct Writer {
     ring: Option<IoUring>,
     ready: Receiver<Reply>,
     receipts: Sender<Receipt>,
-    recycle: Sender<Vec<u8>>,
+    recycle: Vec<Sender<Vec<u8>>>,
     retired: bool,
-    recycled: bool,
+    recycled: u8,
     pub stats: Stats,
     pub io_errors: u64,
 }
@@ -161,7 +177,7 @@ impl Writer {
         ring: Option<IoUring>,
         ready: Receiver<Reply>,
         receipts: Sender<Receipt>,
-        recycle: Sender<Vec<u8>>,
+        recycle: Vec<Sender<Vec<u8>>>,
     ) -> Result<Self> {
         Ok(Self {
             reactor: Reactor::new()?,
@@ -180,7 +196,7 @@ impl Writer {
             receipts,
             recycle,
             retired: false,
-            recycled: false,
+            recycled: 0,
             stats: Stats::default(),
             io_errors: 0,
         })
@@ -204,7 +220,7 @@ impl Writer {
         self.stats.blocked_writes += 1;
         let total = shared.blocked_streams.fetch_add(1, AcqRel) + 1;
         self.stats.max_blocked_streams = self.stats.max_blocked_streams.max(total);
-        let held = output.held_buffers();
+        let held = output.mark_blocked(shared, true);
         self.hold_buffers(held, shared);
         Ok(())
     }
@@ -218,7 +234,7 @@ impl Writer {
         output.blocked = false;
         self.blocked_streams -= 1;
         shared.blocked_streams.fetch_sub(1, AcqRel);
-        let held = output.held_buffers();
+        let held = output.mark_blocked(shared, false);
         self.blocked_buffers -= held;
         shared.blocked_buffers.fetch_sub(held, AcqRel);
         self.active.push_back(id);
@@ -245,7 +261,10 @@ impl Writer {
             // A nonempty queue is either scheduled exactly once or blocked.
             if self.outputs[id].ready.is_empty() {
                 self.active.push_back(id);
-            } else if self.outputs[id].blocked && matches!(reply.frame, Frame::Value(_)) {
+            } else if self.outputs[id].blocked
+                && let Frame::Value(_, origin) = reply.frame
+            {
+                shared.queries[origin].blocked_buffers.fetch_add(1, AcqRel);
                 self.hold_buffers(1, shared);
             }
             self.outputs[id].ready.push_back(reply);
@@ -256,9 +275,11 @@ impl Writer {
     fn release(&mut self, reply: Reply, sent: bool) -> Result<()> {
         let conn = reply.peer.id;
         drop(reply.peer);
-        if let Frame::Value(data) = reply.frame {
-            deliver(&self.recycle, data)?;
-            self.recycled = true;
+        self.stats.sent_frames += u64::from(sent);
+        self.stats.canceled_frames += u64::from(!sent);
+        if let Frame::Value(data, origin) = reply.frame {
+            deliver(&self.recycle[origin], data)?;
+            self.recycled |= 1 << origin;
         }
         deliver(&self.receipts, Receipt { conn, sent })?;
         self.retired = true;
@@ -266,6 +287,7 @@ impl Writer {
     }
 
     pub(super) fn written(&mut self, id: usize, mut bytes: usize) -> Result<()> {
+        self.stats.sent_bytes += bytes as u64;
         while bytes != 0 {
             let output = &mut self.outputs[id];
             let left = output.ready[0].frame.bytes().len() - output.sent;
@@ -387,9 +409,10 @@ impl Writer {
                 self.finish_write(id, shared, result)?;
             }
         }
-        if self.recycled {
-            shared.query.notify();
-            self.recycled = false;
+        while self.recycled != 0 {
+            let i = self.recycled.trailing_zeros() as usize;
+            self.recycled &= self.recycled - 1;
+            shared.queries[i].bell.notify();
         }
         if self.retired {
             shared.receive.notify();

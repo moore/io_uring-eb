@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Query workers and the 2 ms deadline · uring-kv</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f6f5;--paper:#fff;--ink:#173137;--muted:#52656a;
+  --rule:#d8e2e1;--track:#e4eae9;--good:#00756b;--tail:#a34412;--cpu:#6252ab}
+@media(prefers-color-scheme:dark){
+  :root{--bg:#10191c;--paper:#182428;--ink:#eff8f8;--muted:#bdced1;--rule:#354b50;
+    --track:#3b4d52;--good:#55d5c3;--tail:#ffae80;--cpu:#bdabff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.48 system-ui,sans-serif;
+  font-variant-numeric:tabular-nums}
+main{max-width:1160px;margin:auto;padding:32px 24px}
+h1,h2,h3,p{margin:0}
+h1{font:500 clamp(32px,4.3vw,48px)/1.12 Georgia,serif;letter-spacing:-.035em;margin:6px 0 12px}
+h2{font-size:22px;margin-top:26px}
+h3{font-size:18px}
+p,footer{font-size:14px;color:var(--muted);max-width:100ch;margin-top:6px}
+.kicker{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--good);font-weight:700}
+.highlights{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:20px 0}
+.highlights div{border-left:3px solid var(--tail);padding:4px 14px;font-size:13px;color:var(--muted)}
+.highlights div:last-child{border-color:var(--cpu)}
+.highlights strong{display:block;font:600 26px/1.55 system-ui;color:var(--ink)}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:14px}
+article{padding:16px 18px;background:var(--paper);border:1px solid var(--rule);border-radius:14px}
+table{width:100%;border-collapse:collapse;font-size:14px;text-align:right}
+caption{text-align:left;font-weight:650;margin:15px 0 3px}
+caption span{font-weight:400;color:var(--muted)}
+td,th{padding:5px 3px;vertical-align:top}
+th:first-child,td:first-child{text-align:left}
+thead,tbody{border-bottom:1px solid var(--rule)}
+thead{font-size:13px;color:var(--muted)}
+tbody:last-child{border:0}
+small{font-weight:500;display:block;color:var(--muted)}
+.bar{display:block}
+.bar:after{content:"";display:block;height:4px;background:linear-gradient(to right,currentColor var(--value),
+  var(--track) var(--value));margin-top:3px;border-radius:1px;print-color-adjust:exact}
+.good{color:var(--good)}.tail{color:var(--tail)}
+.usage{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:-2px 0 5px;
+  color:var(--cpu);font-size:12px;text-align:left}
+details{border-top:1px solid var(--rule);margin-top:16px}
+summary{padding:12px 0 2px;font-weight:650;cursor:pointer}
+details table{margin-top:8px}
+footer{margin-top:22px}
+@media(max-width:930px){.highlights,.grid{grid-template-columns:minmax(0,1fr)}
+  main{max-width:630px;padding:18px 10px}article{padding:14px 10px}}
+@media(max-width:520px){td,th{padding:5px 1px}
+  table,thead{font-size:clamp(11px,3.35vw,14px)}.usage{font-size:clamp(11px,3.1vw,13px);gap:6px}}
+@media print{article,table{break-inside:avoid}main{padding:0}}
+</style>
+<main>
+<header>
+<div class="kicker">uring-kv · native Linux · TCP loopback</div>
+<h1>Query workers and the 2 ms deadline</h1>
+<p>Each layout lists receivers × query workers × writers. Each server thread gets a physical core.
+Moving from 1×1×3 to 1×2×2 trades a writer for a query worker. Moving to 1×2×3 adds a sixth core.</p>
+<div class="highlights"><div>Locked · reply p99
+<strong>131 → 136 µs</strong>
+1×1×3 → 1×2×2 · 400k nominal</div><div>Buffered · reply p99
+<strong>1,119 → 154 µs</strong>
+1×1×3 → 1×2×2 · 400k nominal</div><div>Receiver CPU · 1×1×3
+<strong>99% → 75%</strong>
+Adaptive → park · 700k nominal</div></div>
+<p><b class="good">Timely/s</b> counts verified hits and misses within 2 ms of scheduled arrival.
+<b class="tail">Answer p99</b> measures scheduled arrival to complete reply, including late replies and excluding unanswered GETs.
+<b>Met</b> is the share of scheduled GETs answered on time.
+<b>Lag</b> is the share skipped because the generator fell over 50 µs behind.</p>
+<p>Bursty Poisson demand makes the realized schedule vary around the nominal rate.
+Generator lag, client windows and backoff can reduce actual sends. High lag can mask spare server capacity.</p>
+<p>Bars share a scale across both columns of each experiment. Purple bars show CPU time for the receiver
+(RX), busiest query worker and busiest writer. A full bar means one logical CPU, including polling time.</p>
+</header>
+<section>
+<h2>How does the index read path affect scaling?</h2>
+<p>Four generators shared two cores. The locked reader accessed index pages through a mapping.
+The buffered reader fetched them through io_uring. Both used page fences and reused mapped records.
+Each number is a median across six matched schedules.</p>
+<div class="grid"><article><h3>Locked index</h3><table>
+<caption>100k nominal <span>· 101,033 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>92.0k</td>
+<td><span class="bar good" style="--value:44.51%">91.8k</span></td>
+<td><span class="bar tail" style="--value:26.44%">295.8</span></td>
+<td>93.3%</td><td>5.5%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:54.82%">RX 55%</span><span class="bar cpu" style="--value:45.57%">Query 46%</span><span class="bar cpu" style="--value:31.66%">Writer 32%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×2</th><td>94.6k</td>
+<td><span class="bar good" style="--value:45.79%">94.5k</span></td>
+<td><span class="bar tail" style="--value:15.73%">176.0</span></td>
+<td>93.8%</td><td>5.9%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:56.95%">RX 57%</span><span class="bar cpu" style="--value:35.42%">Query 35%</span><span class="bar cpu" style="--value:43.82%">Writer 44%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>94.9k</td>
+<td><span class="bar good" style="--value:45.93%">94.8k</span></td>
+<td><span class="bar tail" style="--value:22.70%">254.0</span></td>
+<td>93.7%</td><td>5.9%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:56.98%">RX 57%</span><span class="bar cpu" style="--value:36.73%">Query 37%</span><span class="bar cpu" style="--value:32.02%">Writer 32%</span></div></td></tr>
+</tbody></table><table>
+<caption>200k nominal <span>· 202,140 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>140.1k</td>
+<td><span class="bar good" style="--value:67.92%">140.1k</span></td>
+<td><span class="bar tail" style="--value:13.01%">145.6</span></td>
+<td>69.3%</td><td>30.7%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:82.00%">RX 82%</span><span class="bar cpu" style="--value:77.53%">Query 78%</span><span class="bar cpu" style="--value:43.53%">Writer 44%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×2</th><td>139.7k</td>
+<td><span class="bar good" style="--value:67.68%">139.6k</span></td>
+<td><span class="bar tail" style="--value:15.83%">177.1</span></td>
+<td>69.1%</td><td>30.4%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:82.38%">RX 82%</span><span class="bar cpu" style="--value:50.77%">Query 51%</span><span class="bar cpu" style="--value:61.20%">Writer 61%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>140.5k</td>
+<td><span class="bar good" style="--value:68.07%">140.4k</span></td>
+<td><span class="bar tail" style="--value:14.66%">164.0</span></td>
+<td>69.5%</td><td>30.5%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:80.24%">RX 80%</span><span class="bar cpu" style="--value:48.93%">Query 49%</span><span class="bar cpu" style="--value:44.87%">Writer 45%</span></div></td></tr>
+</tbody></table><table>
+<caption>400k nominal <span>· 404,098 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>206.3k</td>
+<td><span class="bar good" style="--value:100.00%">206.3k</span></td>
+<td><span class="bar tail" style="--value:11.67%">130.6</span></td>
+<td>49.5%</td><td>48.9%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:94.97%">RX 95%</span><span class="bar cpu" style="--value:94.03%">Query 94%</span><span class="bar cpu" style="--value:59.14%">Writer 59%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×2</th><td>205.5k</td>
+<td><span class="bar good" style="--value:99.59%">205.5k</span></td>
+<td><span class="bar tail" style="--value:12.18%">136.2</span></td>
+<td>50.8%</td><td>49.1%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:96.77%">RX 97%</span><span class="bar cpu" style="--value:82.99%">Query 83%</span><span class="bar cpu" style="--value:90.91%">Writer 91%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>205.5k</td>
+<td><span class="bar good" style="--value:99.49%">205.3k</span></td>
+<td><span class="bar tail" style="--value:11.00%">123.1</span></td>
+<td>51.0%</td><td>47.7%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:96.48%">RX 96%</span><span class="bar cpu" style="--value:88.02%">Query 88%</span><span class="bar cpu" style="--value:60.06%">Writer 60%</span></div></td></tr>
+</tbody></table>
+<details><summary>Matched changes</summary>
+<p>Median changes against 1×1×3. Wins count schedules with more timely GETs.</p>
+<table><thead><tr><th>Load</th><th>Layout</th><th>Timely/s</th><th>p99 µs</th><th>Wins</th></tr></thead>
+<tbody><tr><td>100k</td><th scope="row">1×2×2</th><td>+0.87%</td><td>-118.8</td><td>5/6</td></tr><tr><td>100k</td><th scope="row">1×2×3</th><td>+0.80%</td><td>-59.3</td><td>6/6</td></tr><tr><td>200k</td><th scope="row">1×2×2</th><td>-0.23%</td><td>+20.8</td><td>1/6</td></tr><tr><td>200k</td><th scope="row">1×2×3</th><td>+0.11%</td><td>+24.3</td><td>4/6</td></tr><tr><td>400k</td><th scope="row">1×2×2</th><td>-0.48%</td><td>+8.9</td><td>1/6</td></tr><tr><td>400k</td><th scope="row">1×2×3</th><td>-0.18%</td><td>-1.4</td><td>1/6</td></tr></tbody></table></details></article><article><h3>Buffered index</h3><table>
+<caption>100k nominal <span>· 101,033 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>90.1k</td>
+<td><span class="bar good" style="--value:43.50%">89.7k</span></td>
+<td><span class="bar tail" style="--value:59.09%">661.2</span></td>
+<td>90.8%</td><td>3.3%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:52.95%">RX 53%</span><span class="bar cpu" style="--value:75.93%">Query 76%</span><span class="bar cpu" style="--value:29.69%">Writer 30%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×2</th><td>95.0k</td>
+<td><span class="bar good" style="--value:46.02%">94.9k</span></td>
+<td><span class="bar tail" style="--value:15.28%">170.9</span></td>
+<td>94.0%</td><td>6.0%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:57.15%">RX 57%</span><span class="bar cpu" style="--value:63.88%">Query 64%</span><span class="bar cpu" style="--value:43.21%">Writer 43%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>95.0k</td>
+<td><span class="bar good" style="--value:46.07%">95.0k</span></td>
+<td><span class="bar tail" style="--value:12.15%">135.9</span></td>
+<td>94.1%</td><td>5.9%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:55.95%">RX 56%</span><span class="bar cpu" style="--value:63.73%">Query 64%</span><span class="bar cpu" style="--value:31.48%">Writer 31%</span></div></td></tr>
+</tbody></table><table>
+<caption>200k nominal <span>· 202,140 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>133.6k</td>
+<td><span class="bar good" style="--value:64.57%">133.2k</span></td>
+<td><span class="bar tail" style="--value:95.40%">1067.4</span></td>
+<td>65.9%</td><td>16.8%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:78.64%">RX 79%</span><span class="bar cpu" style="--value:92.81%">Query 93%</span><span class="bar cpu" style="--value:39.72%">Writer 40%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×2</th><td>140.0k</td>
+<td><span class="bar good" style="--value:67.84%">140.0k</span></td>
+<td><span class="bar tail" style="--value:15.76%">176.3</span></td>
+<td>69.2%</td><td>30.7%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:79.55%">RX 80%</span><span class="bar cpu" style="--value:81.42%">Query 81%</span><span class="bar cpu" style="--value:59.02%">Writer 59%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>140.5k</td>
+<td><span class="bar good" style="--value:68.02%">140.3k</span></td>
+<td><span class="bar tail" style="--value:16.07%">179.8</span></td>
+<td>69.4%</td><td>30.4%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:79.49%">RX 79%</span><span class="bar cpu" style="--value:83.51%">Query 84%</span><span class="bar cpu" style="--value:43.93%">Writer 44%</span></div></td></tr>
+</tbody></table><table>
+<caption>400k nominal <span>· 404,098 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>197.8k</td>
+<td><span class="bar good" style="--value:95.58%">197.2k</span></td>
+<td><span class="bar tail" style="--value:100.00%">1118.8</span></td>
+<td>48.2%</td><td>42.5%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:95.47%">RX 95%</span><span class="bar cpu" style="--value:99.74%">Query 100%</span><span class="bar cpu" style="--value:55.47%">Writer 55%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×2</th><td>205.7k</td>
+<td><span class="bar good" style="--value:99.65%">205.6k</span></td>
+<td><span class="bar tail" style="--value:13.81%">154.5</span></td>
+<td>50.9%</td><td>49.1%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:96.40%">RX 96%</span><span class="bar cpu" style="--value:96.59%">Query 97%</span><span class="bar cpu" style="--value:91.49%">Writer 91%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>206.1k</td>
+<td><span class="bar good" style="--value:99.72%">205.7k</span></td>
+<td><span class="bar tail" style="--value:13.06%">146.2</span></td>
+<td>50.7%</td><td>48.8%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:95.82%">RX 96%</span><span class="bar cpu" style="--value:97.27%">Query 97%</span><span class="bar cpu" style="--value:60.24%">Writer 60%</span></div></td></tr>
+</tbody></table>
+<details><summary>Matched changes</summary>
+<p>Median changes against 1×1×3. Wins count schedules with more timely GETs.</p>
+<table><thead><tr><th>Load</th><th>Layout</th><th>Timely/s</th><th>p99 µs</th><th>Wins</th></tr></thead>
+<tbody><tr><td>100k</td><th scope="row">1×2×2</th><td>+2.84%</td><td>-503.1</td><td>6/6</td></tr><tr><td>100k</td><th scope="row">1×2×3</th><td>+3.41%</td><td>-513.0</td><td>6/6</td></tr><tr><td>200k</td><th scope="row">1×2×2</th><td>+4.95%</td><td>-889.4</td><td>6/6</td></tr><tr><td>200k</td><th scope="row">1×2×3</th><td>+5.11%</td><td>-844.1</td><td>6/6</td></tr><tr><td>400k</td><th scope="row">1×2×2</th><td>+4.11%</td><td>-972.7</td><td>6/6</td></tr><tr><td>400k</td><th scope="row">1×2×3</th><td>+4.41%</td><td>-977.7</td><td>6/6</td></tr></tbody></table></details></article></div>
+</section>
+<section>
+<h2>How busy was the receiver?</h2>
+<p>Six generators shared three cores at 700k nominal GETs/s with locked indexes.
+<b>RX parks</b> disables only receiver polling. Other threads retain adaptive polling.
+The all-miss workload skips record reads and sends 13-byte replies, reducing client validation work too.
+Each number is a median across four matched schedules.</p>
+<div class="grid"><article><h3>4 KiB values · 5% misses</h3><table>
+<caption>700k nominal <span>· 707,623 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>331.3k</td>
+<td><span class="bar good" style="--value:89.97%">331.3k</span></td>
+<td><span class="bar tail" style="--value:35.94%">139.8</span></td>
+<td>46.8%</td><td>53.2%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:99.07%">RX 99%</span><span class="bar cpu" style="--value:99.60%">Query 100%</span><span class="bar cpu" style="--value:97.24%">Writer 97%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3<small>RX parks</small></th><td>332.0k</td>
+<td><span class="bar good" style="--value:90.11%">331.8k</span></td>
+<td><span class="bar tail" style="--value:41.73%">162.3</span></td>
+<td>46.9%</td><td>53.1%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:74.69%">RX 75%</span><span class="bar cpu" style="--value:98.93%">Query 99%</span><span class="bar cpu" style="--value:96.53%">Writer 97%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×2</th><td>335.0k</td>
+<td><span class="bar good" style="--value:90.93%">334.8k</span></td>
+<td><span class="bar tail" style="--value:100.00%">388.9</span></td>
+<td>47.3%</td><td>51.3%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:97.55%">RX 98%</span><span class="bar cpu" style="--value:93.72%">Query 94%</span><span class="bar cpu" style="--value:98.93%">Writer 99%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×2<small>RX parks</small></th><td>333.6k</td>
+<td><span class="bar good" style="--value:90.49%">333.2k</span></td>
+<td><span class="bar tail" style="--value:93.25%">362.7</span></td>
+<td>47.0%</td><td>52.4%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:81.88%">RX 82%</span><span class="bar cpu" style="--value:95.57%">Query 96%</span><span class="bar cpu" style="--value:99.06%">Writer 99%</span></div></td></tr>
+</tbody></table>
+<details><summary>Matched changes</summary>
+<p>Median changes against the same layout with adaptive polling. Wins count schedules with more timely GETs.</p>
+<table><thead><tr><th>Load</th><th>Layout</th><th>Timely/s</th><th>p99 µs</th><th>Wins</th></tr></thead>
+<tbody><tr><td>700k</td><th scope="row">1×1×3<small>RX parks</small></th><td>-0.02%</td><td>+31.0</td><td>2/4</td></tr><tr><td>700k</td><th scope="row">1×2×2<small>RX parks</small></th><td>-0.48%</td><td>-37.6</td><td>1/4</td></tr></tbody></table></details></article><article><h3>All misses</h3><table>
+<caption>700k nominal <span>· 707,623 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>365.8k</td>
+<td><span class="bar good" style="--value:99.35%">365.8k</span></td>
+<td><span class="bar tail" style="--value:30.98%">120.5</span></td>
+<td>51.7%</td><td>48.3%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:99.11%">RX 99%</span><span class="bar cpu" style="--value:99.28%">Query 99%</span><span class="bar cpu" style="--value:95.45%">Writer 95%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3<small>RX parks</small></th><td>365.7k</td>
+<td><span class="bar good" style="--value:99.26%">365.5k</span></td>
+<td><span class="bar tail" style="--value:43.18%">167.9</span></td>
+<td>51.7%</td><td>48.3%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:78.26%">RX 78%</span><span class="bar cpu" style="--value:98.08%">Query 98%</span><span class="bar cpu" style="--value:95.36%">Writer 95%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×2</th><td>368.3k</td>
+<td><span class="bar good" style="--value:100.00%">368.2k</span></td>
+<td><span class="bar tail" style="--value:99.73%">387.9</span></td>
+<td>52.0%</td><td>47.9%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:97.93%">RX 98%</span><span class="bar cpu" style="--value:94.25%">Query 94%</span><span class="bar cpu" style="--value:98.78%">Writer 99%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×2<small>RX parks</small></th><td>368.0k</td>
+<td><span class="bar good" style="--value:99.94%">368.0k</span></td>
+<td><span class="bar tail" style="--value:93.84%">365.0</span></td>
+<td>52.0%</td><td>48.0%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:84.35%">RX 84%</span><span class="bar cpu" style="--value:90.85%">Query 91%</span><span class="bar cpu" style="--value:98.69%">Writer 99%</span></div></td></tr>
+</tbody></table>
+<details><summary>Matched changes</summary>
+<p>Median changes against the same layout with adaptive polling. Wins count schedules with more timely GETs.</p>
+<table><thead><tr><th>Load</th><th>Layout</th><th>Timely/s</th><th>p99 µs</th><th>Wins</th></tr></thead>
+<tbody><tr><td>700k</td><th scope="row">1×1×3<small>RX parks</small></th><td>-0.09%</td><td>+46.8</td><td>1/4</td></tr><tr><td>700k</td><th scope="row">1×2×2<small>RX parks</small></th><td>-0.04%</td><td>+18.7</td><td>2/4</td></tr></tbody></table></details></article></div>
+</section>
+<details><summary>Control · One to three query workers with three writers</summary>
+<p>Two generators shared a single core so that a seventh server core was available.
+Compare these layouts within this control. Each used six schedules.</p>
+<div class="grid"><article><h3>Locked index</h3><table>
+<caption>100k nominal <span>· 101,033 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>68.3k</td>
+<td><span class="bar good" style="--value:65.59%">68.0k</span></td>
+<td><span class="bar tail" style="--value:78.45%">396.7</span></td>
+<td>67.2%</td><td>29.2%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:51.87%">RX 52%</span><span class="bar cpu" style="--value:41.69%">Query 42%</span><span class="bar cpu" style="--value:26.15%">Writer 26%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>69.8k</td>
+<td><span class="bar good" style="--value:67.19%">69.7k</span></td>
+<td><span class="bar tail" style="--value:73.08%">369.6</span></td>
+<td>69.0%</td><td>30.4%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:55.72%">RX 56%</span><span class="bar cpu" style="--value:27.97%">Query 28%</span><span class="bar cpu" style="--value:27.25%">Writer 27%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×3×3</th><td>69.6k</td>
+<td><span class="bar good" style="--value:66.97%">69.4k</span></td>
+<td><span class="bar tail" style="--value:68.18%">344.8</span></td>
+<td>68.7%</td><td>30.4%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:56.87%">RX 57%</span><span class="bar cpu" style="--value:20.88%">Query 21%</span><span class="bar cpu" style="--value:27.11%">Writer 27%</span></div></td></tr>
+</tbody></table><table>
+<caption>200k nominal <span>· 202,140 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>103.3k</td>
+<td><span class="bar good" style="--value:99.44%">103.1k</span></td>
+<td><span class="bar tail" style="--value:52.31%">264.6</span></td>
+<td>51.0%</td><td>48.9%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:69.40%">RX 69%</span><span class="bar cpu" style="--value:54.22%">Query 54%</span><span class="bar cpu" style="--value:36.48%">Writer 36%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>103.3k</td>
+<td><span class="bar good" style="--value:99.19%">102.8k</span></td>
+<td><span class="bar tail" style="--value:53.32%">269.7</span></td>
+<td>50.2%</td><td>48.7%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:75.80%">RX 76%</span><span class="bar cpu" style="--value:38.00%">Query 38%</span><span class="bar cpu" style="--value:37.38%">Writer 37%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×3×3</th><td>103.8k</td>
+<td><span class="bar good" style="--value:100.00%">103.7k</span></td>
+<td><span class="bar tail" style="--value:38.27%">193.5</span></td>
+<td>51.3%</td><td>48.7%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:75.35%">RX 75%</span><span class="bar cpu" style="--value:28.17%">Query 28%</span><span class="bar cpu" style="--value:37.88%">Writer 38%</span></div></td></tr>
+</tbody></table>
+<details><summary>Matched changes</summary>
+<p>Median changes against 1×1×3. Wins count schedules with more timely GETs.</p>
+<table><thead><tr><th>Load</th><th>Layout</th><th>Timely/s</th><th>p99 µs</th><th>Wins</th></tr></thead>
+<tbody><tr><td>100k</td><th scope="row">1×2×3</th><td>+0.80%</td><td>+18.4</td><td>5/6</td></tr><tr><td>100k</td><th scope="row">1×3×3</th><td>+1.58%</td><td>+8.6</td><td>6/6</td></tr><tr><td>200k</td><th scope="row">1×2×3</th><td>+0.05%</td><td>+3.3</td><td>4/6</td></tr><tr><td>200k</td><th scope="row">1×3×3</th><td>+0.43%</td><td>-59.3</td><td>5/6</td></tr></tbody></table></details></article><article><h3>Buffered index</h3><table>
+<caption>100k nominal <span>· 101,033 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>68.3k</td>
+<td><span class="bar good" style="--value:65.48%">67.9k</span></td>
+<td><span class="bar tail" style="--value:100.00%">505.7</span></td>
+<td>67.2%</td><td>29.5%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:50.85%">RX 51%</span><span class="bar cpu" style="--value:76.95%">Query 77%</span><span class="bar cpu" style="--value:25.10%">Writer 25%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>69.1k</td>
+<td><span class="bar good" style="--value:66.65%">69.1k</span></td>
+<td><span class="bar tail" style="--value:51.15%">258.7</span></td>
+<td>68.4%</td><td>31.0%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:49.08%">RX 49%</span><span class="bar cpu" style="--value:63.33%">Query 63%</span><span class="bar cpu" style="--value:26.55%">Writer 27%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×3×3</th><td>69.1k</td>
+<td><span class="bar good" style="--value:66.61%">69.1k</span></td>
+<td><span class="bar tail" style="--value:67.83%">343.0</span></td>
+<td>67.7%</td><td>30.4%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:51.83%">RX 52%</span><span class="bar cpu" style="--value:49.34%">Query 49%</span><span class="bar cpu" style="--value:26.15%">Writer 26%</span></div></td></tr>
+</tbody></table><table>
+<caption>200k nominal <span>· 202,140 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>102.6k</td>
+<td><span class="bar good" style="--value:98.87%">102.5k</span></td>
+<td><span class="bar tail" style="--value:75.35%">381.1</span></td>
+<td>49.2%</td><td>46.4%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:65.95%">RX 66%</span><span class="bar cpu" style="--value:94.58%">Query 95%</span><span class="bar cpu" style="--value:35.84%">Writer 36%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>102.6k</td>
+<td><span class="bar good" style="--value:98.86%">102.5k</span></td>
+<td><span class="bar tail" style="--value:37.32%">188.8</span></td>
+<td>50.7%</td><td>48.9%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:71.78%">RX 72%</span><span class="bar cpu" style="--value:84.16%">Query 84%</span><span class="bar cpu" style="--value:36.19%">Writer 36%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×3×3</th><td>103.3k</td>
+<td><span class="bar good" style="--value:99.58%">103.3k</span></td>
+<td><span class="bar tail" style="--value:29.49%">149.1</span></td>
+<td>51.1%</td><td>48.9%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:78.07%">RX 78%</span><span class="bar cpu" style="--value:68.53%">Query 69%</span><span class="bar cpu" style="--value:36.94%">Writer 37%</span></div></td></tr>
+</tbody></table>
+<details><summary>Matched changes</summary>
+<p>Median changes against 1×1×3. Wins count schedules with more timely GETs.</p>
+<table><thead><tr><th>Load</th><th>Layout</th><th>Timely/s</th><th>p99 µs</th><th>Wins</th></tr></thead>
+<tbody><tr><td>100k</td><th scope="row">1×2×3</th><td>+0.72%</td><td>-170.7</td><td>6/6</td></tr><tr><td>100k</td><th scope="row">1×3×3</th><td>+0.54%</td><td>-134.1</td><td>5/6</td></tr><tr><td>200k</td><th scope="row">1×2×3</th><td>-0.02%</td><td>-185.0</td><td>2/6</td></tr><tr><td>200k</td><th scope="row">1×3×3</th><td>+0.37%</td><td>-232.0</td><td>5/6</td></tr></tbody></table></details></article></div>
+</details>
+<details><summary>Control · Disabling polling across the server</summary>
+<p>Four generators shared two cores. <b>All park</b> disables polling for the receiver, queries and writers.
+Each layout used four schedules.</p>
+<div class="grid"><article><h3>Locked index</h3><table>
+<caption>200k nominal <span>· 202,140 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>138.2k</td>
+<td><span class="bar good" style="--value:66.77%">137.5k</span></td>
+<td><span class="bar tail" style="--value:41.12%">469.8</span></td>
+<td>68.0%</td><td>29.7%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:80.47%">RX 80%</span><span class="bar cpu" style="--value:69.76%">Query 70%</span><span class="bar cpu" style="--value:43.76%">Writer 44%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3<small>all park</small></th><td>137.6k</td>
+<td><span class="bar good" style="--value:66.76%">137.5k</span></td>
+<td><span class="bar tail" style="--value:29.26%">334.3</span></td>
+<td>67.1%</td><td>29.7%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:50.97%">RX 51%</span><span class="bar cpu" style="--value:52.69%">Query 53%</span><span class="bar cpu" style="--value:44.71%">Writer 45%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>138.4k</td>
+<td><span class="bar good" style="--value:67.00%">138.0k</span></td>
+<td><span class="bar tail" style="--value:24.58%">280.7</span></td>
+<td>68.3%</td><td>29.9%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:85.17%">RX 85%</span><span class="bar cpu" style="--value:54.07%">Query 54%</span><span class="bar cpu" style="--value:46.12%">Writer 46%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3<small>all park</small></th><td>140.2k</td>
+<td><span class="bar good" style="--value:68.09%">140.2k</span></td>
+<td><span class="bar tail" style="--value:13.98%">159.7</span></td>
+<td>69.4%</td><td>30.6%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:53.05%">RX 53%</span><span class="bar cpu" style="--value:38.84%">Query 39%</span><span class="bar cpu" style="--value:46.14%">Writer 46%</span></div></td></tr>
+</tbody></table><table>
+<caption>400k nominal <span>· 404,098 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>206.4k</td>
+<td><span class="bar good" style="--value:99.93%">205.8k</span></td>
+<td><span class="bar tail" style="--value:12.27%">140.1</span></td>
+<td>50.9%</td><td>48.8%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:96.28%">RX 96%</span><span class="bar cpu" style="--value:95.28%">Query 95%</span><span class="bar cpu" style="--value:60.33%">Writer 60%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3<small>all park</small></th><td>204.1k</td>
+<td><span class="bar good" style="--value:98.77%">203.4k</span></td>
+<td><span class="bar tail" style="--value:19.53%">223.1</span></td>
+<td>49.4%</td><td>47.4%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:61.50%">RX 61%</span><span class="bar cpu" style="--value:62.21%">Query 62%</span><span class="bar cpu" style="--value:60.90%">Writer 61%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>206.1k</td>
+<td><span class="bar good" style="--value:100.00%">206.0k</span></td>
+<td><span class="bar tail" style="--value:11.22%">128.2</span></td>
+<td>51.0%</td><td>49.0%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:97.31%">RX 97%</span><span class="bar cpu" style="--value:88.00%">Query 88%</span><span class="bar cpu" style="--value:61.28%">Writer 61%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3<small>all park</small></th><td>206.0k</td>
+<td><span class="bar good" style="--value:99.91%">205.8k</span></td>
+<td><span class="bar tail" style="--value:15.03%">171.7</span></td>
+<td>50.9%</td><td>49.0%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:65.60%">RX 66%</span><span class="bar cpu" style="--value:48.25%">Query 48%</span><span class="bar cpu" style="--value:62.72%">Writer 63%</span></div></td></tr>
+</tbody></table>
+<details><summary>Matched changes</summary>
+<p>Median changes against the same layout with adaptive polling. Wins count schedules with more timely GETs.</p>
+<table><thead><tr><th>Load</th><th>Layout</th><th>Timely/s</th><th>p99 µs</th><th>Wins</th></tr></thead>
+<tbody><tr><td>200k</td><th scope="row">1×1×3<small>all park</small></th><td>-0.88%</td><td>-38.1</td><td>1/4</td></tr><tr><td>200k</td><th scope="row">1×2×3<small>all park</small></th><td>+0.40%</td><td>+13.2</td><td>2/4</td></tr><tr><td>400k</td><th scope="row">1×1×3<small>all park</small></th><td>-0.97%</td><td>+60.8</td><td>2/4</td></tr><tr><td>400k</td><th scope="row">1×2×3<small>all park</small></th><td>-0.09%</td><td>+35.6</td><td>2/4</td></tr></tbody></table></details></article><article><h3>Buffered index</h3><table>
+<caption>200k nominal <span>· 202,140 scheduled GETs/s</span></caption>
+<thead><tr><th>Layout</th><th>Sent/s</th><th class="good">Timely/s</th>
+<th class="tail">p99 µs</th><th>Met</th><th>Lag</th></tr></thead><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3</th><td>131.2k</td>
+<td><span class="bar good" style="--value:63.55%">130.9k</span></td>
+<td><span class="bar tail" style="--value:94.46%">1079.0</span></td>
+<td>63.4%</td><td>15.4%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:80.25%">RX 80%</span><span class="bar cpu" style="--value:92.76%">Query 93%</span><span class="bar cpu" style="--value:38.96%">Writer 39%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×1×3<small>all park</small></th><td>128.0k</td>
+<td><span class="bar good" style="--value:61.91%">127.5k</span></td>
+<td><span class="bar tail" style="--value:100.00%">1142.3</span></td>
+<td>64.0%</td><td>15.2%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:49.49%">RX 49%</span><span class="bar cpu" style="--value:84.00%">Query 84%</span><span class="bar cpu" style="--value:39.03%">Writer 39%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3</th><td>140.0k</td>
+<td><span class="bar good" style="--value:67.95%">139.9k</span></td>
+<td><span class="bar tail" style="--value:14.12%">161.3</span></td>
+<td>69.2%</td><td>30.7%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:82.02%">RX 82%</span><span class="bar cpu" style="--value:83.14%">Query 83%</span><span class="bar cpu" style="--value:43.82%">Writer 44%</span></div></td></tr>
+</tbody><tbody>
+<tr><th scope="rowgroup" rowspan="2">1×2×3<small>all park</small></th><td>139.9k</td>
+<td><span class="bar good" style="--value:67.90%">139.9k</span></td>
+<td><span class="bar tail" style="--value:16.92%">193.2</span></td>
+<td>69.2%</td><td>30.6%</td></tr>
+<tr><td colspan="5"><div class="usage"><span class="bar cpu" style="--value:52.10%">RX 52%</span><span class="bar cpu" style="--value:69.13%">Query 69%</span><span class="bar cpu" style="--value:45.16%">Writer 45%</span></div></td></tr>
+</tbody></table>
+<details><summary>Matched changes</summary>
+<p>Median changes against the same layout with adaptive polling. Wins count schedules with more timely GETs.</p>
+<table><thead><tr><th>Load</th><th>Layout</th><th>Timely/s</th><th>p99 µs</th><th>Wins</th></tr></thead>
+<tbody><tr><td>200k</td><th scope="row">1×1×3<small>all park</small></th><td>-2.29%</td><td>+63.3</td><td>1/4</td></tr><tr><td>200k</td><th scope="row">1×2×3<small>all park</small></th><td>-0.01%</td><td>+37.5</td><td>2/4</td></tr></tbody></table></details></article></div>
+</details>
+<footer>
+<p>Each trial on the Ryzen 9 5900HX used 128 persistent connections, 65,536 keys in eight warm tables, 4 KiB values and
+one scheduled miss in twenty except in the all-miss control. One second of warmup preceded one second
+of measurement. CPU samples cover the middle 900 ms.</p>
+</footer>
+</main>
+</html>

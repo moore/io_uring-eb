@@ -14,7 +14,8 @@ use wait::{Check, WaitCost};
 
 use serde::Serialize;
 
-// The query thread records writers needing a wakeup in one byte.
+// A wakeup mask occupies one byte per set of destinations.
+pub(super) const MAX_QUERIES: usize = u8::BITS as usize;
 pub(super) const MAX_WRITERS: usize = u8::BITS as usize;
 
 // The normal CLI never registers these arguments. Tests and the separate
@@ -116,9 +117,13 @@ impl Calibration {
         }
     }
 
-    fn writer_hint(&self) -> Option<usize> {
-        let send = self.send_ns?;
-        let upstream = self.receive_ns?.max(self.query_ns.unwrap_or(0));
+    fn writer_hint(&self, queries: usize) -> Option<usize> {
+        // Estimate the interval between results assuming balanced query
+        // work. Scale both sides by M to preserve fractional nanoseconds.
+        let queries = queries as u128;
+        let send = u128::from(self.send_ns?) * queries;
+        let upstream =
+            (u128::from(self.receive_ns?) * queries).max(u128::from(self.query_ns.unwrap_or(0)));
         if send <= upstream {
             return Some(1);
         }
@@ -128,17 +133,17 @@ impl Calibration {
         // Include that writer to leave room for uneven socket loads.
         // Compare products so rounding cannot move the crossover.
         let count = (2..MAX_WRITERS)
-            .find(|&n| u128::from(send) <= u128::from(upstream) * n as u128 * (n - 1) as u128)
+            .find(|&n| send <= upstream * n as u128 * (n - 1) as u128)
             .unwrap_or(MAX_WRITERS);
         Some(count)
     }
 
-    fn writers(&self, connections: usize) -> usize {
-        // Reserve a receiver and a query worker within the process's
+    fn writers(&self, connections: usize, queries: usize) -> usize {
+        // Reserve a receiver and all query workers within the process's
         // CPU allocation. Never reassign a live socket.
         let cores = self.allowed_cores.unwrap_or(1).min(self.parallelism);
-        let spare = cores.saturating_sub(2).max(1);
-        self.writer_hint()
+        let spare = cores.saturating_sub(1 + queries).max(1);
+        self.writer_hint(queries)
             .unwrap_or(1)
             .min(spare)
             .min(connections)
@@ -251,8 +256,9 @@ pub(super) struct Plan {
     pub fixed_writer_spin: bool,
     pub per_connection: usize,
     pub writer_hint: Option<usize>,
+    pub queries: usize,
     pub writers: usize,
-    pub cpu_map: Option<super::placement::CpuMap>,
+    pub cpu_map: Option<super::placement::Resolved>,
     pub write_batch: usize,
     pub fixed_batch: bool,
     pub gather: super::send::Gather,
@@ -260,7 +266,33 @@ pub(super) struct Plan {
     pub initial_limit: usize,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(super) struct Resources {
+    pub id: usize,
+    pub buffers: usize,
+    pub preallocate: usize,
+    pub depth: usize,
+    pub ring_depth: usize,
+}
+
+// Assign remainders in the same order for every budget. This preserves
+// preallocate <= buffers and depth <= ring_depth <= buffers per worker.
+pub(super) fn share(total: usize, n: usize, i: usize) -> usize {
+    total / n + usize::from(i < total % n)
+}
+
 impl Plan {
+    pub fn resources(&self, id: usize) -> Resources {
+        let local = |total| share(total, self.queries, id);
+        Resources {
+            id,
+            buffers: local(self.buffers),
+            preallocate: local(self.preallocate),
+            depth: local(self.depth),
+            ring_depth: local(self.ring_depth),
+        }
+    }
+
     #[cfg(test)]
     pub fn resolve(
         cfg: &super::Config,
@@ -278,16 +310,15 @@ impl Plan {
     ) -> anyhow::Result<Self> {
         use super::{BATCH, MAX_CONNECTIONS};
         use anyhow::ensure;
-        let automatic = calibration.writers(cfg.max_connections);
-        let cpu_map = cfg
-            .cpu_map
-            .as_ref()
-            .map(|m| m.resolve(automatic, cfg.fixed.writers, cfg.max_connections))
-            .transpose()?;
-        let writers = cpu_map.as_ref().map_or_else(
-            || cfg.fixed.writers.unwrap_or(automatic),
-            |m| m.writers.len(),
+        let queries = cfg.placement.queries();
+        ensure!(
+            (1..=MAX_QUERIES).contains(&queries),
+            "--queries must be 1..{MAX_QUERIES}"
         );
+        let automatic = calibration.writers(cfg.max_connections, queries);
+        let (writers, cpu_map) =
+            cfg.placement
+                .resolve(automatic, cfg.fixed.writers, cfg.max_connections)?;
         ensure!(
             (1..=MAX_WRITERS).contains(&writers),
             "writers must be 1..{MAX_WRITERS}"
@@ -320,15 +351,25 @@ impl Plan {
             (2..=allowed).contains(&buffers),
             "buffers must be 2..{allowed}"
         );
-        let per_connection = cfg.fixed.per_connection.unwrap_or(buffers / 2);
         ensure!(
-            (1..=buffers / 2).contains(&per_connection),
-            "per-connection must be 1..buffers/2"
+            buffers >= 2 * queries,
+            "{queries} query workers need at least {} response buffers and --outbound of at least {} bytes",
+            2 * queries,
+            2 * queries * frame_bytes
         );
+        let local_cap = buffers / queries / 2;
+        let per_connection = cfg.fixed.per_connection.unwrap_or(local_cap);
+        ensure!(
+            (1..=local_cap).contains(&per_connection),
+            "--per-connection must be at least 1 and at most half the smallest query buffer pool ({local_cap})"
+        );
+        // The admission window is global and independent of how we
+        // partition the existing pool. Preserve the single-worker ceiling.
+        let global_share = cfg.fixed.per_connection.unwrap_or(buffers / 2);
         let channel_capacity = cfg
             .fixed
             .max_outstanding
-            .unwrap_or_else(|| cfg.max_connections.saturating_mul(per_connection).min(4096));
+            .unwrap_or_else(|| cfg.max_connections.saturating_mul(global_share).min(4096));
         ensure!(
             (1..=4096).contains(&channel_capacity),
             "max-outstanding must be 1..4096"
@@ -338,14 +379,14 @@ impl Plan {
         // can support. Empty LSM values still require index reads.
         let ring_depth = cfg.fixed.depth.unwrap_or_else(|| {
             if frame_bytes == crate::wire::HEADER && lsm_tables == 0 {
-                1
+                queries
             } else {
-                buffers.min(channel_capacity)
+                buffers.min(channel_capacity).max(queries)
             }
         });
         ensure!(
-            (1..=buffers).contains(&ring_depth),
-            "depth must fit the buffer pool"
+            (queries..=buffers).contains(&ring_depth),
+            "depth must fit the buffer pool with at least one slot per query worker"
         );
         // At startup allow one full dispatch turn. Admitted work also
         // includes replies, so read depth alone must not cap the window.
@@ -370,7 +411,7 @@ impl Plan {
         let depth = cfg
             .fixed
             .depth
-            .unwrap_or(initial_limit.div_ceil(2).min(ring_depth));
+            .unwrap_or(initial_limit.div_ceil(2).clamp(queries, ring_depth));
         let preallocate = if cfg.fixed.buffers.is_some() {
             buffers
         } else if frame_bytes == crate::wire::HEADER {
@@ -401,23 +442,24 @@ impl Plan {
             .allowed_cores
             .unwrap_or(0)
             .min(calibration.parallelism);
+        let roles = 1 + queries + writers;
         if calibration.wait.is_none() || cpus <= 1 {
             fallbacks.push("wake estimate or second CPU unavailable, park on idle");
-        } else if cpus < 2 + writers {
+        } else if cpus < roles {
             fallbacks.push("CPU shared across roles, prorate polling budgets");
         }
         let receive_polls = cfg.fixed.receive_polls.unwrap_or_else(|| {
-            calibration.idle_turns(writers, cfg.admission.target_us, Check::Receiver)
+            calibration.idle_turns(roles, cfg.admission.target_us, Check::Receiver)
         });
         ensure!(
             receive_polls <= u16::MAX as usize,
             "receive-polls is too large"
         );
         let query_spins = cfg.fixed.query_spins.unwrap_or_else(|| {
-            calibration.idle_turns(writers, cfg.admission.target_us, Check::Query)
+            calibration.idle_turns(roles, cfg.admission.target_us, Check::Query)
         });
         let writer_spins = cfg.fixed.writer_spins.unwrap_or_else(|| {
-            calibration.idle_turns(writers, cfg.admission.target_us, Check::Writer)
+            calibration.idle_turns(roles, cfg.admission.target_us, Check::Writer)
         });
         ensure!(
             query_spins.max(writer_spins) <= u16::MAX as usize,
@@ -473,7 +515,7 @@ impl Plan {
             gather,
             lsm_tables,
             fallbacks,
-            writer_hint: calibration.writer_hint(),
+            writer_hint: calibration.writer_hint(queries),
             cpu_map,
             calibration,
             frame_bytes,
@@ -488,6 +530,7 @@ impl Plan {
             writer_spins,
             fixed_writer_spin: cfg.fixed.writer_spins.is_some(),
             per_connection,
+            queries,
             writers,
             write_batch,
             fixed_batch: cfg.fixed.write_batch.is_some(),
@@ -501,6 +544,110 @@ impl Plan {
 mod tests {
     use super::*;
 
+    pub(super) fn config(args: &[&str]) -> crate::server::Config {
+        use crate::{Cli, Command};
+        use clap::Parser;
+        let cli = Cli::parse_from(
+            ["test", "serve", "snapshot"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        );
+        let Command::Serve(cfg) = cli.command else {
+            unreachable!()
+        };
+        cfg
+    }
+
+    #[test]
+    fn uneven_shares_preserve_global_pools_and_channel_ceiling() -> anyhow::Result<()> {
+        let cfg = config(&[
+            "--queries",
+            "3",
+            "--outbound",
+            "1100",
+            "--max-connections",
+            "4",
+            "--initial-limit",
+            "7",
+        ]);
+        let plan = Plan::resolve(&cfg, 100, Default::default())?;
+        assert_eq!((plan.per_connection, plan.channel_capacity), (1, 20));
+        let local = (0..plan.queries)
+            .map(|id| {
+                let r = plan.resources(id);
+                (r.id, r.buffers, r.preallocate, r.depth, r.ring_depth)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(local, [(0, 4, 3, 2, 4), (1, 4, 2, 1, 4), (2, 3, 2, 1, 3)]);
+        Ok(())
+    }
+
+    #[test]
+    fn each_worker_needs_a_ring_slot_even_with_a_single_live_request() -> anyhow::Result<()> {
+        let cfg = config(&["--queries", "3", "--max-outstanding", "1"]);
+        let plan = Plan::resolve(&cfg, 100, Default::default())?;
+        assert_eq!((plan.channel_capacity, plan.preallocate), (1, 1));
+        assert_eq!((plan.depth, plan.ring_depth), (3, 3));
+        for id in 0..plan.queries {
+            let r = plan.resources(id);
+            assert_eq!((r.depth, r.ring_depth), (1, 1));
+            assert_eq!(r.preallocate, usize::from(id == 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_budgets_that_cannot_be_safely_divided() {
+        for args in [
+            &["--queries", "3", "--buffers", "5"][..],
+            &["--queries", "3", "--outbound", "599"],
+            &["--queries", "3", "--depth", "2"],
+            &["--queries", "3", "--buffers", "11", "--per-connection", "2"],
+        ] {
+            assert!(
+                Plan::resolve(&config(args), 100, Default::default()).is_err(),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_turns_count_every_query_and_only_active_writers() -> anyhow::Result<()> {
+        for (map, writers, turns) in [
+            ("auto:8,10,12", 1, (80, 800, 1600)),
+            ("8,10,12", 3, (57, 571, 1142)),
+        ] {
+            let cfg = config(&[
+                "--receiver-cpu",
+                "0",
+                "--query-cpus",
+                "2,4,6",
+                "--writer-cpus",
+                map,
+            ]);
+            let probe = Calibration {
+                parallelism: 16,
+                allowed_cores: Some(5),
+                send_ns: Some(9000),
+                receive_ns: Some(2000),
+                wait: Some(WaitCost {
+                    poll_ns: 200,
+                    channel_ns: 20,
+                    ready_ns: 10,
+                    wake_ns: 8000,
+                }),
+                ..Default::default()
+            };
+            let plan = Plan::resolve(&cfg, 100, probe)?;
+            assert_eq!(plan.writers, writers);
+            assert_eq!(
+                (plan.receive_polls, plan.query_spins, plan.writer_spins),
+                turns
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn expired_calibration_cannot_trigger_a_later_probe() {
         let start = Instant::now();
@@ -508,8 +655,8 @@ mod tests {
         assert!(c.allowed_cores.is_none());
         assert!(c.wait.is_none() && c.submission.is_none());
         assert!(c.query_ns.is_none() && c.send_ns.is_none() && c.receive_ns.is_none());
-        assert_eq!(c.writers(4096), 1);
-        assert_eq!(c.idle_turns(1, 1, Check::Receiver), 0);
+        assert_eq!(c.writers(4096, 1), 1);
+        assert_eq!(c.idle_turns(3, 1, Check::Receiver), 0);
     }
 
     #[test]
@@ -535,7 +682,7 @@ mod tests {
             receive_ns: Some(1000),
             ..Default::default()
         };
-        assert_eq!(probe.writer_hint(), None);
+        assert_eq!(probe.writer_hint(1), None);
         for (send, count) in [
             (500, 1),
             (1000, 1),
@@ -549,10 +696,10 @@ mod tests {
             (u64::MAX, MAX_WRITERS),
         ] {
             probe.send_ns = Some(send);
-            assert_eq!(probe.writer_hint(), Some(count));
+            assert_eq!(probe.writer_hint(1), Some(count));
         }
         probe.query_ns = Some(u64::MAX - 1);
-        assert_eq!(probe.writer_hint(), Some(2));
+        assert_eq!(probe.writer_hint(1), Some(2));
     }
 
     #[test]
@@ -564,26 +711,29 @@ mod tests {
             receive_ns: Some(2000),
             ..Default::default()
         };
-        assert_eq!(probe.writers(4096), 3);
-        assert_eq!(probe.writers(1), 1);
+        assert_eq!(probe.writers(4096, 1), 3);
+        assert_eq!(probe.writers(4096, 2), 2);
+        assert_eq!(probe.writers(4096, 3), 1);
+        assert_eq!(probe.writers(1, 1), 1);
         probe.parallelism = 4;
-        assert_eq!(probe.writers(4096), 2);
+        assert_eq!(probe.writers(4096, 1), 2);
         probe.parallelism = 1;
-        assert_eq!(probe.writers(4096), 1);
+        assert_eq!(probe.writers(4096, 1), 1);
         probe.parallelism = 16;
         probe.allowed_cores = Some(16);
-        assert_eq!(probe.writers(4096), 3);
+        assert_eq!(probe.writers(4096, 1), 3);
         probe.query_ns = Some(4500);
-        assert_eq!(probe.writers(4096), 2);
+        assert_eq!(probe.writers(4096, 1), 2);
+        assert_eq!(probe.writers(4096, 2), 3);
         probe.query_ns = None;
         probe.receive_ns = Some(500);
-        assert_eq!(probe.writers(4096), 5);
+        assert_eq!(probe.writers(4096, 1), 5);
         probe.receive_ns = Some(100);
-        assert_eq!(probe.writers(4096), MAX_WRITERS);
+        assert_eq!(probe.writers(4096, 1), MAX_WRITERS);
         probe.send_ns = Some(90);
-        assert_eq!(probe.writers(4096), 1);
+        assert_eq!(probe.writers(4096, 1), 1);
         probe.send_ns = Some(9000);
         probe.allowed_cores = None;
-        assert_eq!(probe.writers(4096), 1);
+        assert_eq!(probe.writers(4096, 1), 1);
     }
 }

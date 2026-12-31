@@ -75,7 +75,7 @@ unchanged while serving it. Both formats use the Linux page cache.
   and one bit per row to track successful whole-record reads.
 
 ```text
-TCP → receiver → admitted GETs → query worker → replies → writers → TCP
+TCP → receiver → admitted GETs → query workers → replies → writers → TCP
          ↑                            ↕                     │
          │                     io_uring or mmap             │
          └─────────── completion or cancellation ───────────┘
@@ -88,8 +88,10 @@ TCP → receiver → admitted GETs → query worker → replies → writers → 
 2. **Admit.** For each complete GET, the receiver checks for a positive
    budget, available global and per-connection slots, and blocked
    output. Each accepted GET gets its own entry in a bounded FIFO,
-   even if several arrived in one read.
-3. **Look up.** One [query worker](src/server/worker.rs) checks the
+   even if several arrived in one read. With multiple query workers
+   the receiver samples two queues per GET and prefers the one with
+   fewer unfinished lookups. A single stream can use several cores.
+3. **Look up.** The selected [query worker](src/server/worker.rs) checks the
    index. For an LSM, each page or candidate read determines the next
    step. A `warm` lookup can yield while the kernel reads a new record.
    The first reply uses those returned bytes. Repeats use mapped data.
@@ -100,7 +102,9 @@ TCP → receiver → admitted GETs → query worker → replies → writers → 
    A miss or an empty hit needs only a 13-byte reply.
    A later miss can finish before an earlier hit.
 4. **Send.** Each connection belongs to one [writer](src/server/send.rs)
-   for its lifetime. A writer can combine ready replies on one socket
+   for its lifetime. All query workers send results to that same writer.
+   It finishes a partial frame before starting the next one on that
+   stream. A writer can combine ready replies on one socket
    with a vectored write and submit sends for several ready sockets
    together through `io_uring`. It sends directly for a lone socket.
    It never waits to fill a batch. A blocked socket waits for
@@ -280,29 +284,55 @@ the rings and adapts read concurrency, send groups and polling as it runs.
 | `--target-us` | 700 | Target for estimated mean server residence time in µs. |
 | `--retire-every` | 10,000 | Retirements between measurements while busy. A full drain always ends the interval. |
 | `--max-connections` | 4,096 | Simultaneous streams, including those draining work. Maximum 65,536. |
-| `--outbound` | 67,108,864 | Bytes for pooled replies. Allow at least `2 × (largest value in bytes + 13)`. |
-| `--cpu-map` | Unpinned | Ordered Linux CPU IDs for the receiver, query worker and writers. |
+| `--outbound` | 67,108,864 | Bytes for pooled replies. Allow at least `2 × queries × (largest value in bytes + 13)`. |
+| `--receiver-cpu` | Unpinned | Linux CPU ID for the receiver. |
+| `--query-cpus` | Unpinned | Start one query worker per CPU ID, e.g. `2,10`. |
+| `--writer-cpus` | Automatic | Start one writer per CPU ID, e.g. `4,6,8`. |
+| `--queries` | 1 | Number of query workers when omitting `--query-cpus`. |
 
-The pool grows on demand. Budget separately for the hash index or
-LSM search buffers, queues, socket memory and page cache. A stalled reader can hold a buffer and
-a slot until the write progresses or the connection closes.
+All workers share one admission limit and divide the response pool
+and read depth among them. The pool grows on demand. Budget separately
+for the hash index or LSM search buffers, queues, socket memory and
+page cache. A stalled reader can hold a buffer and a slot until the
+write progresses or the connection closes.
 
 ### Pin server threads
 
 Linux normally schedules the threads within the inherited CPU set.
 For a repeatable layout, check `lscpu -e=CPU,CORE,SOCKET,NODE` and
-`grep Cpus_allowed_list /proc/self/status`. For example, on our test
-host the following logical CPUs belong to five different physical cores.
+`grep Cpus_allowed_list /proc/self/status`. To run one receiver,
+two query workers and three writers on our test host, give each
+role its own list.
 
 ```sh
-target/release/uring-kv serve "$work/fixture" --cpu-map 0,2,4,6,8
+target/release/uring-kv serve "$work/fixture" \
+  --receiver-cpu 0 \
+  --query-cpus 2,10 \
+  --writer-cpus 4,6,8
 ```
 
-This puts the receiver on CPU 0, the query worker on 2 and three
-writers on 4, 6 and 8 in that order. Stop this server before the next
-example. You can repeat IDs to share a CPU. Prefix the list with
-`auto:` to let calibration choose how many writer slots to use.
-The startup line reports the actual assignments in `tuning.cpu_map`.
+Each entry creates one worker in list order. For example, change just
+`--writer-cpus` to `4,6` to try two writers. To try three query workers
+on the original six CPUs, use `--query-cpus 2,10,8 --writer-cpus 4,6`.
+Repeating an ID lets two threads share a CPU.
+
+Each option is independent. For example, `--query-cpus 2,10` alone pins
+two query workers and leaves Linux free to schedule the receiver and
+writers. For two unpinned query workers, use `--queries 2` alone.
+Omit `--writer-cpus` for automatic writer sizing or use
+`--writer-cpus auto:4,6,8` to select a prefix of that list.
+The server supports up to eight query workers and eight writers.
+
+The startup JSON reports the counts in `tuning.queries` and
+`tuning.writers` and the assignments in `tuning.cpu_map`. The final
+JSON lists each worker in `queries` and each sender in `writers`.
+
+In the [multi-worker experiment](experiments/query-workers/README.md)
+at 400k scheduled GETs/s, using two query workers on the same five
+cores cut reply p99 from 1,119 µs to 154 µs with buffered indexes.
+With the default locked indexes, p99 changed from 131 µs to 136 µs.
+The [offline charts](experiments/query-workers/report.html) include
+actual send rates, generator lag and CPU use by role.
 
 The [benchmark runner](docs/autotuning.md#cpu-placement) pins threads
 by default when it has enough cores. It also accepts explicit layouts.

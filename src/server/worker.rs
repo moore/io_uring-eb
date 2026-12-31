@@ -1,4 +1,4 @@
-//! One owner for the index, in-flight traversals and file ring.
+//! Each worker owns its traversal state, file ring and payload pool.
 mod cache;
 #[cfg(feature = "ebpf")]
 mod ebpf;
@@ -31,13 +31,31 @@ use crate::{
 };
 
 pub(super) enum Index {
-    Hash(HashMap<u64, Record>),
+    Hash(Arc<HashMap<u64, Record>>),
     Lsm(Box<Runs>),
     #[cfg(feature = "ebpf")]
     Cold(Box<ebpf::Runs>),
 }
 
 impl Index {
+    pub(super) fn split(self, file: &std::fs::File, count: usize) -> Result<Vec<Self>> {
+        if count == 1 {
+            return Ok(vec![self]);
+        }
+        Ok(match self {
+            Self::Hash(map) => (0..count).map(|_| Self::Hash(Arc::clone(&map))).collect(),
+            Self::Lsm(runs) => runs
+                .split(file, count)?
+                .into_iter()
+                .map(|runs| Self::Lsm(Box::new(runs)))
+                .collect(),
+            #[cfg(feature = "ebpf")]
+            Self::Cold(runs) => (0..count)
+                .map(|_| Self::Cold(Box::new(runs.fresh())))
+                .collect(),
+        })
+    }
+
     pub(super) fn lsm(
         cfg: &super::Config,
         policy: TablePolicy,
@@ -129,6 +147,7 @@ enum End {
 pub(super) struct Stats {
     // Preserve the legacy payload count independently of search I/O.
     pub file_reads: u64,
+    pub published: u64,
     #[serde(flatten)]
     pub io: crate::transfer::Counters,
     #[cfg(feature = "ebpf")]
@@ -158,7 +177,57 @@ pub(super) struct Stats {
     pub max_queued: usize,
 }
 
+impl Stats {
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.file_reads += other.file_reads;
+        self.published += other.published;
+        self.searches += other.searches;
+        self.max_searches = self.max_searches.max(other.max_searches);
+        self.tables_visited += other.tables_visited;
+        self.index_pages += other.index_pages;
+        self.mapped_pages += other.mapped_pages;
+        self.range_skips += other.range_skips;
+        self.key_reads += other.key_reads;
+        self.record_reads += other.record_reads;
+        self.record_reuses += other.record_reuses;
+        self.direct_candidates += other.direct_candidates;
+        self.mapped_values += other.mapped_values;
+        self.whole_values += other.whole_values;
+        self.tombstones += other.tombstones;
+        self.max_reads = self.max_reads.max(other.max_reads);
+        self.read_contractions += other.read_contractions;
+        self.max_buffers = self.max_buffers.max(other.max_buffers);
+        self.allocated_buffers += other.allocated_buffers;
+        self.buffer_stalls += other.buffer_stalls;
+        self.depth_stalls += other.depth_stalls;
+        self.max_queued = self.max_queued.max(other.max_queued);
+        self.io.file_sqes += other.io.file_sqes;
+        self.io.file_enters += other.io.file_enters;
+        self.io.file_cqes += other.io.file_cqes;
+        self.io.file_bytes += other.io.file_bytes;
+        self.io.advice_sqes += other.io.advice_sqes;
+        self.io.advice_cqes += other.io.advice_cqes;
+        self.cache.promotions += other.cache.promotions;
+        self.cache.population_errors += other.cache.population_errors;
+        self.cache.replacements += other.cache.replacements;
+        self.cache.discard_errors += other.cache.discard_errors;
+        self.cache.shared_fills += other.cache.shared_fills;
+        self.cache.busy_fallbacks += other.cache.busy_fallbacks;
+        self.cache.frequency_fallbacks += other.cache.frequency_fallbacks;
+        self.cache.peak_eligible += other.cache.peak_eligible;
+        #[cfg(feature = "ebpf")]
+        self.bpf.merge(&other.bpf);
+    }
+}
+
+pub(super) struct Channels {
+    pub jobs: Receiver<Job>,
+    pub replies: Vec<Sender<Reply>>,
+    pub free: Receiver<Vec<u8>>,
+}
+
 pub(super) struct Worker {
+    pub resources: super::tuning::Resources,
     pub reactor: Reactor,
     pub idle: super::idle::Idle,
     pub reads: Reads<Token>,
@@ -178,19 +247,28 @@ impl Worker {
     pub(super) fn new(
         index: Index,
         reads: Reads<Token>,
-        jobs: Receiver<Job>,
-        replies: Vec<Sender<Reply>>,
-        free: Receiver<Vec<u8>>,
+        channels: Channels,
+        resources: super::tuning::Resources,
         cfg: &super::Config,
         plan: &super::tuning::Plan,
     ) -> Result<Self> {
         let reactor = Reactor::new()?;
         reactor.add(reads.fd(), 0)?;
+        let Channels {
+            jobs,
+            replies,
+            free,
+        } = channels;
         Ok(Self {
+            resources,
             reactor,
             idle: super::idle::Idle::new(plan.query_spins, cfg.fixed.query_spins.is_some()),
             reads,
-            depth: Width::new(plan.depth, plan.ring_depth, cfg.fixed.depth.is_some()),
+            depth: Width::new(
+                resources.depth,
+                resources.ring_depth,
+                cfg.fixed.depth.is_some(),
+            ),
             turn_size: plan.query_burst,
             index,
             jobs,
@@ -210,6 +288,7 @@ impl Worker {
     }
 
     fn publish(&mut self, reply: Reply) -> Result<()> {
+        self.stats.published += 1;
         let writer = reply.peer.writer;
         self.notify |= 1 << writer;
         deliver(&self.replies[writer], reply)
@@ -294,7 +373,7 @@ impl Worker {
                 self.reads.recycle(done.frame);
                 Frame::Canceled
             } else {
-                Frame::Value(done.frame)
+                Frame::Value(done.frame, self.resources.id)
             };
             self.publish(Reply { peer, frame })?;
         }
@@ -372,7 +451,7 @@ impl Worker {
                 self.stats.max_buffers = self.stats.max_buffers.max(self.reads.in_use());
                 self.publish(Reply {
                     peer: job.peer,
-                    frame: Frame::Value(frame),
+                    frame: Frame::Value(frame, self.resources.id),
                 })?;
             } else if cancel {
                 ready.push_back((job, payload));
@@ -400,8 +479,8 @@ impl Worker {
         if self.reads.pending() != 0 {
             self.complete()?;
         }
-        let cancel =
-            shared.cancel_pending.load(Acquire) && shared.cancel_pending.swap(false, AcqRel);
+        let pending = &shared.queries[self.resources.id].cancel_pending;
+        let cancel = pending.load(Acquire) && pending.swap(false, AcqRel);
         if cancel {
             self.cancel_closed()?;
         }
@@ -502,6 +581,13 @@ impl Worker {
                     .observe_bounded(self.reads.pending() + deferred, useful),
             );
         }
+        // The receiver uses a slightly stale count as a routing hint. This
+        // counts work up to publication, independent of socket progress.
+        if self.notify != 0 && shared.queries.len() > 1 {
+            shared.queries[self.resources.id]
+                .published
+                .store(self.stats.published, std::sync::atomic::Ordering::Relaxed);
+        }
         // Signal only the writers that received work in this turn.
         while self.notify != 0 {
             let writer = self.notify.trailing_zeros() as usize;
@@ -532,10 +618,11 @@ impl Worker {
             } else if self.idle.poll() {
                 std::hint::spin_loop();
             } else {
-                shared.query.wait(&self.reactor, &mut events, || {
+                let signal = &shared.queries[self.resources.id];
+                signal.bell.wait(&self.reactor, &mut events, || {
                     !self.jobs.is_empty()
                         || !self.free.is_empty()
-                        || shared.cancel_pending.load(Acquire)
+                        || signal.cancel_pending.load(Acquire)
                         || shared.stopping.load(Acquire)
                 })?;
             }
