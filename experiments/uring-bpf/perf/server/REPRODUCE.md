@@ -22,7 +22,28 @@ Optionally run `node "$lab/check-dashboard.mjs" "$replay/index.html"` to exercis
 
 The archives include the ordered plans, kernel and executable digests, CPU maps, console logs and the complete guest JSON for each trial. The logs omit the hex payloads already stored as numbered compressed files. The historical Redis check also reads the [original measurements](../results/measurements.zip).
 
+## Check the current cold policy
+
+Use the [lab toolchain](../../README.md#run-it), a cached guest kernel
+with `CONFIG_IO_URING_BPF_OPS`, and access to `/dev/kvm` as described
+below. The following command builds the current eBPF server and boots
+a diskless guest. It checks that opening a `cold` table as guest UID
+65534 fails before readiness. It then exercises the TCP protocol and
+the query worker with eBPF enabled. It runs no benchmarks.
+
+```sh
+python3 -B experiments/uring-bpf/perf/server/verify.py --cold --tag "policy-$(date +%s)"
+```
+
+The guest log is in `target/bpf-lab/perf/integrated/<tag>/console.log`.
+Use a fresh tag for each run. Run the ordinary Rust tests on the host.
+
 ## Build and run new trials
+
+The following **historical comparison** uses separate server builds
+and the original split reads. Run its commands in a checkout of
+`9a62a61`, before `--table-policy` was introduced. The saved results
+and the current cold policy check above work in the current checkout.
 
 Use the [lab tools and Linux headers](../../README.md#run-it) with the Cargo dependencies cached locally. The default Rust build needs none of the extra BPF build tools. The experimental eBPF build needs LLVM 22, the matching Rust sources, the Linux UAPI headers and libbpf in `target/bpf-lab`. Build instructions for the two servers alone are in [docs/lsm.md](../../../../docs/lsm.md#choose-the-lsm-reader).
 

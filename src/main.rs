@@ -24,7 +24,7 @@ enum Command {
     Get(client::Get),
     /// Run verified GETs or preview application demand and emit JSON lines.
     Bench(client::Bench),
-    /// Serve TCP GETs on separate receive, query and write threads.
+    /// Serve TCP GETs. An LSM file requires an explicit table policy.
     Serve(server::Config),
     /// Build a single immutable file of sorted runs, newest first.
     LsmBuild(lsm::Build),
@@ -62,6 +62,19 @@ fn main() -> Result<()> {
             error.insert(
                 ContextKind::Suggested,
                 ContextValue::StyledStrs(vec![tip.into()]),
+            );
+        }
+        if error.kind() == ErrorKind::UnknownArgument
+            && let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg)
+            && arg == "--lsm-records"
+        {
+            error.remove(ContextKind::SuggestedArg);
+            error.insert(
+                ContextKind::Suggested,
+                ContextValue::StyledStrs(vec![
+                    "record experiments are archived. Select --table-policy warm, mlock or cold."
+                        .into(),
+                ]),
             );
         }
         error.exit()

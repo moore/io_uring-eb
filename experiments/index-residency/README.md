@@ -7,7 +7,9 @@ locked, start with the page directory and buffered reads.** The
 directory keeps full page boundaries on the heap and leaves all
 file I/O asynchronous. Unlocked hints save more work when popular
 pages stay resident. A stale hint can stall an unrelated GET for
-milliseconds, so the server keeps buffered reads as the default.
+milliseconds. The server tested here defaulted to buffered reads.
+Current [warm tables](../../docs/lsm.md#rust-index-options) default
+to locked index pages with a directory.
 
 Only index access changes. A matching eight-byte prefix still requires
 a full-key check. A hit still reads its 4 KiB value through `io_uring`.

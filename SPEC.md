@@ -12,15 +12,33 @@ Pass a hash fixture directory or a single static LSM file to `serve`.
 Keep the snapshot unchanged for the lifetime of the server. Both formats
 allow zero-byte values and values up to 16 MiB. The server checks the
 [buffer budget](DESIGN.md#bounded-resources) against the largest value.
-Both the default Rust build and the optional `ebpf` build use the
-format and wire semantics below. Engine selection happens at build time.
-Clients do not negotiate a reader. The hash directory always uses the
-resident index.
+The directory uses the resident hash index. Passing `--table-policy`
+or any LSM index option with a directory is an error.
 
-The Rust server's [index](docs/lsm.md#rust-index-options) and
-[record options](docs/lsm.md#rust-record-options) change only how it
-accesses a validated LSM. The Rust defaults are `--lsm-index buffered`
-and `--lsm-records reuse`. These add no on-disk or wire fields.
+### Logical table policy
+
+Opening an LSM file requires exactly one `--table-policy`. It applies to
+the full logical table, including every sorted run. The policy belongs
+to this open instance. It is absent from both the file and the wire
+protocol. Reopening a file with a different policy preserves key order,
+tombstones and visible values.
+
+| Policy | Required behavior |
+| --- | --- |
+| `mlock` | Lock the complete read-only file mapping before serving. Read all index and record bytes through that mapping. Fail startup if locking fails. |
+| `warm` | Fetch each new packed candidate through one logical buffered read. Use the returned bytes for its first comparison and any matching value. After successful validation allow direct mapped access to that row. |
+| `cold` | Use the io_uring eBPF traversal. Submit separate payload reads for nonempty hits. Require the `ebpf` feature and a successful attachment. |
+
+Only `warm` accepts [index options](docs/lsm.md#rust-index-options).
+The defaults are `--lsm-index locked` and `--lsm-fences`. Before
+listening, lock every run's index pages and build a full-key page
+directory. Record pages remain unlocked. An explicit `--lsm-index`
+changes index access independently of the directory, which
+`--no-lsm-fences` disables. A failed lock fails the open. There is no
+automatic policy selection or downgrade. The readiness JSON includes
+`table_policy` (`null` for a directory) and the executing `lookup`
+engine. A failed open produces no readiness line.
+
 A mapped snapshot must remain immutable and accessible through
 shutdown. Replacing or truncating the bytes in place violates this contract.
 

@@ -3,46 +3,92 @@
 
 use std::process::Command;
 
-#[cfg(not(feature = "ebpf"))]
 #[test]
-fn invalid_index_options_fail_before_listening() {
+fn table_policy_and_index_options_are_checked_before_listening() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("unused");
     std::fs::write(&file, []).unwrap();
-    for (path, opts, message) in [
-        (&*file, vec!["--lsm-index", "advisory"], "--index-pages"),
+    let mut cases = vec![
+        (&*file, vec![], "--table-policy"),
+        (&*file, vec!["--table-policy", "auto"], "--table-policy"),
         (
             &*file,
-            vec!["--lsm-index", "locked", "--index-pages", "2"],
+            vec!["--table-policy", "warm", "--table-policy", "mlock"],
+            "--table-policy",
+        ),
+        (
+            &*file,
+            vec!["--table-policy", "warm", "--lsm-index", "advisory"],
             "--index-pages",
         ),
-        (&*file, vec!["--index-pages", "0"], "--index-pages"),
+        (
+            &*file,
+            vec![
+                "--table-policy",
+                "warm",
+                "--lsm-index",
+                "locked",
+                "--index-pages",
+                "2",
+            ],
+            "--index-pages",
+        ),
+        (
+            &*file,
+            vec!["--table-policy", "warm", "--index-pages", "0"],
+            "--index-pages",
+        ),
+        (
+            &*file,
+            vec!["--table-policy", "warm", "--index-pages", "2"],
+            "--index-pages",
+        ),
+        (
+            &*file,
+            vec!["--table-policy", "warm", "--lsm-fences", "--no-lsm-fences"],
+            "--no-lsm-fences",
+        ),
         (tmp.path(), vec!["--lsm-fences"], "require an LSM file"),
-        (
-            tmp.path(),
-            vec!["--lsm-records", "populate"],
-            "require an LSM file",
-        ),
-        (
-            tmp.path(),
-            vec!["--lsm-records", "reuse"],
-            "require an LSM file",
-        ),
+        (tmp.path(), vec!["--no-lsm-fences"], "require an LSM file"),
         (
             tmp.path(),
             vec!["--lsm-index", "first"],
             "require an LSM file",
         ),
-    ] {
+        (
+            tmp.path(),
+            vec!["--table-policy", "warm"],
+            "require an LSM file",
+        ),
+    ];
+    for policy in ["mlock", "cold"] {
+        for flags in [
+            vec!["--lsm-index", "buffered"],
+            vec!["--index-pages", "2"],
+            vec!["--lsm-fences"],
+            vec!["--no-lsm-fences"],
+        ] {
+            let mut opts = vec!["--table-policy", policy];
+            opts.extend(flags);
+            cases.push((&file, opts, "require --table-policy warm"));
+        }
+    }
+    for mode in ["reuse", "read", "populate", "direct-random", "hybrid"] {
+        cases.push((&file, vec!["--lsm-records", mode], "--table-policy"));
+    }
+    #[cfg(not(feature = "ebpf"))]
+    cases.push((&file, vec!["--table-policy", "cold"], "--features ebpf"));
+    for (path, opts, message) in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_uring-kv"))
             .arg("serve")
             .arg(path)
-            .args(opts)
+            .args(&opts)
             .output()
             .unwrap();
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&out.stderr).contains(message));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(message), "{opts:?} {err}");
     }
 }
 
@@ -68,17 +114,14 @@ fn serve_exposes_contracts_and_explains_obsolete_flags() {
             "--clients",
             "--cpu-map",
             "--help",
-            #[cfg(not(feature = "ebpf"))]
             "--index-pages",
-            #[cfg(not(feature = "ebpf"))]
             "--lsm-fences",
-            #[cfg(not(feature = "ebpf"))]
             "--lsm-index",
-            #[cfg(not(feature = "ebpf"))]
-            "--lsm-records",
             "--max-connections",
+            "--no-lsm-fences",
             "--outbound",
             "--retire-every",
+            "--table-policy",
             "--target-us"
         ]
     );

@@ -15,9 +15,39 @@ from tune_report import compare, medians, report
 
 class Comparison(unittest.TestCase):
     def test_snapshot_controls_preserve_split_reads_across_server_versions(self):
-        with patch("tune.subprocess.check_output", side_effect=["--lsm-index", "--lsm-records <MODE>"]):
+        with patch("tune.subprocess.check_output", side_effect=[
+                "--lsm-index", "--lsm-records <MODE>", "--table-policy <TABLE_POLICY>"]):
             self.assertEqual(buffered_record_args("old-server"), ())
             self.assertEqual(buffered_record_args("current-server"), ("--lsm-records", "read"))
+            with self.assertRaisesRegex(ValueError, "archived"):
+                buffered_record_args("policy-server")
+
+    def test_table_policy_counts_first_reads_and_mapped_replies_separately(self):
+        config = dict(case=CASES["fan"], lsm_tables=2, table_policy="warm")
+        plan = dict(lsm_tables=2)
+        row = dict(completed=2, searches=2, max_searches=1, max_reads=1, tables_visited=2,
+                   index_pages=2, key_reads=2, file_reads=1, file_enters=3, file_sqes=3,
+                   file_cqes=3, file_bytes=3*4096+16, tombstones=0, advice_sqes=0,
+                   record_reads=1, record_reuses=1, direct_candidates=0, whole_values=1,
+                   mapped_values=1, mapped_pages=0, range_skips=0)
+        check_file_reads(config, plan, row, 2)
+        for field in ("record_reuses", "record_reads", "file_bytes", "whole_values"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check_file_reads(config, plan, dict(row, **{field: 0}), 2)
+        locked = dict(row, mapped_pages=2, direct_candidates=2, record_reads=0,
+                      record_reuses=0, whole_values=0, file_enters=0, file_reads=0,
+                      file_sqes=0, file_cqes=0, file_bytes=0, max_reads=0, mapped_values=2)
+        check_file_reads(dict(config, table_policy="mlock", lsm_index="locked", lsm_fences=True),
+                         plan, locked, 2)
+        cold = dict(row, bpf_jit_bytes=1000, bpf_enters=2, file_reads=2, file_sqes=2,
+                    file_cqes=2, file_bytes=8192, record_reads=0, record_reuses=0,
+                    whole_values=0, mapped_values=0)
+        check_file_reads(dict(config, table_policy="cold"), plan, cold, 2)
+        for field, value in (("bpf_jit_bytes", 0), ("bpf_enters", 0), ("record_reuses", 1)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check_file_reads(dict(config, table_policy="cold"), plan, dict(cold, **{field: value}), 2)
+        with self.assertRaises(ValueError):
+            check_file_reads(config, plan, dict(row, bpf_jit_bytes=1000), 2)
 
     def test_explicit_layout_uses_physical_groups_and_preserves_role_order(self):
         cores = [[2, 11], [3, 12], [51], [60, 69], [80], [110, 112]]

@@ -41,10 +41,10 @@ def check_program(reference):
     print("Default server contains no embedded BPF object.")
 
 
-def binary(features):
-    args = ["cargo", "test", "--bin", "uring-kv", "--offline", "--locked",
+def binary(features, target=("--bin", "uring-kv"), env=None):
+    args = ["cargo", "test", *target, "--offline", "--locked",
             "--release", "--no-run", "--message-format", "json", *features]
-    messages = subprocess.check_output(args, cwd=kvm.ROOT, text=True)
+    messages = subprocess.check_output(args, cwd=kvm.ROOT, text=True, env=env)
     return Path(next(r["executable"] for r in map(json.loads, messages.splitlines())
                      if r.get("executable") and r["profile"]["test"]))
 
@@ -55,6 +55,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--access", action="store_true",
                        help="Run permission and fail-closed checks as guest uid 65534")
+    modes.add_argument("--cold", action="store_true",
+                       help="Build and check just the current cold policy in a diskless guest")
     modes.add_argument("--check-program", type=Path, metavar="OBJECT",
                         help="Compare the embedded programs with the search object and exit without KVM")
     args = parser.parse_args()
@@ -62,17 +64,29 @@ def main():
         check_program(args.check_program)
         return
     if args.tag is None:
-        args.tag = "access" if args.access else "verify"
+        args.tag = "cold" if args.cold else "access" if args.access else "verify"
     if not args.tag or Path(args.tag).name != args.tag or args.tag in (".", ".."):
         parser.error("--tag requires a new directory name")
     base = OUT / args.tag
-    base.mkdir()
+    base.mkdir(parents=True)
     (base/"plan.json").write_text("[]")
     files = {"/init": OUT/"init"}
-    if args.access:
+    if args.access or args.cold:
         probe = base/"probe"
         subprocess.run(["rustc", "--edition=2024", Path(__file__).with_name("access.rs"),
                         "-o", probe], check=True)
+    if args.cold:
+        subprocess.run(["bash", Path(__file__).with_name("build.sh"), "--cold-init"], check=True)
+        target = kvm.ROOT/"target/ebpf"
+        options = ["--target-dir", target, "--features", "ebpf"]
+        subprocess.run(["cargo", "build", "--release", "--offline", "--locked",
+                        "--bin", "uring-kv", *options], cwd=kvm.ROOT, check=True)
+        files = {"/init": OUT/"cold-init", "/cold-access": probe,
+                 "/uring-ebpf": target/"release/uring-kv",
+                 "/cold-lsm-test": binary(options, ("--test", "lsm"),
+                                          dict(os.environ, UKV_TEST_BINARY="/uring-ebpf")),
+                 "/cold-unit-test": binary(options)}
+    elif args.access:
         for name in ("uring-kv", "uring-ebpf"):
             files["/"+name] = OUT/name
             files[f"/{name}-test"] = probe
@@ -81,8 +95,14 @@ def main():
         files["/uring-ebpf-test"] = binary(["--features", "ebpf"])
     binaries = list(files.values())
     files["/ukv-plan.json"] = base/"plan.json"
-    manifest = kvm.pack(base, files, binaries)
+    manifest = kvm.pack(base, files, binaries, fs="tmpfs" if args.cold else "ext4")
     kvm.run_guest(base, [], Path(os.environ.get("UKV_KVM_KERNEL", kvm.KERNEL)), manifest)
+    if args.cold:
+        # A libtest filter that selects zero tests still exits successfully.
+        log = (base/"console.log").read_text()
+        require("EPERM before readiness" in log, "missing permission check")
+        for test in ("cold_serves_", "short_index_read_", "server::live::lsm_lookup::"):
+            require(f"test {test}" in log, f"missing cold tests matching {test}")
 
 
 if __name__ == "__main__":

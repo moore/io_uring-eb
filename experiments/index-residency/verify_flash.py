@@ -76,7 +76,7 @@ def verify(d):
         assert s["index_pages"] == 25 + 48 * (primers - 23)
 
 
-def boot(name, read):
+def boot_metadata(read):
     raw = read("plan.json")
     plan, meta = json.loads(raw), json.loads(read("meta.json"))
     io = [list(map(int,row.split(","))) for row in read("host-io.csv").decode().splitlines()]
@@ -89,6 +89,11 @@ def boot(name, read):
     disk = meta["test_disk"]
     assert disk["read_only"] and disk["cache"] == "none" and disk["aio"] == "native"
     assert disk["flags"] and all(f & os.O_DIRECT and f & os.O_ACCMODE == os.O_RDONLY for f in disk["flags"])
+    return plan, meta, io
+
+
+def boot(name, read):
+    plan, meta, io = boot_metadata(read)
     layout = {}
     subsets = defaultdict(set)
     data = []

@@ -7,12 +7,19 @@ completed without that extra queue. Remembering which records had
 already been populated made repeated lookups faster, with a risk of
 blocking after eviction.
 
-The Rust LSM now defaults to `--lsm-records reuse`. Use
-`--lsm-records read` when a query-thread stall after eviction would
-put other requests at risk. These trials measured a warm, immutable file.
-The [single buffered read](#can-an-ordinary-read-fetch-the-whole-candidate)
-is a promising way to avoid redundant reads without relying on
-continued residency. It is limited to a benchmark fixture here.
+**Archive.** The server used `--lsm-records reuse` by default during
+this comparison. The [current policies](../../../../docs/lsm.md#choose-the-lsm-reader)
+replace this selector. Use the [archived build](../REPRODUCE.md#native-record-comparison)
+to reproduce earlier results. The [single buffered read](#can-an-ordinary-read-fetch-the-whole-candidate)
+here uses a fixed-size benchmark fixture.
+
+The [first-read follow-up](hybrid/README.md) tests a buffered whole
+read on first access and mapped loads on repeats. It separates startup
+from later traffic and measures three passes over the same keys.
+
+The [native follow-up](native/README.md) compares both strategies
+with direct mmap. It varies the fraction of records absent from the
+Linux page cache and measures the effect on other clients.
 
 [Release trials](trials.csv) · [Medians](summary.csv) ·
 [Paired differences](pairs.csv) · [Queue events](trace.csv) ·

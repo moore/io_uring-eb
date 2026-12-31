@@ -1,5 +1,9 @@
 # mmap, eBPF and Redis under combined demand
 
+For the current table policy, see the [native comparison of warm
+uring-kv and Redis](warm-redis/README.md). The results below used
+the earlier split reader in a KVM guest.
+
 [Explore the 60 arrival schedules](report.html) · [Medians](summary.csv) ·
 [180 trials](trials.csv) · [Paired differences](pairs.csv) ·
 [Bursts](bursts.csv) · [Reproduce](REPRODUCE.md)
@@ -11,7 +15,8 @@ the throughput difference.
 The [whole-record experiment](records/README.md) keeps the locked
 index and page directory, then changes how Rust obtains the full key
 and value. All mmap rows below use the original two-read record path
-(`--lsm-records read`). The Rust LSM now defaults to `reuse`.
+(`--lsm-records read`). The current `warm` policy reads the whole
+candidate on its first visit and uses mmap on repeats.
 
 **At a mean 100k GETs/s, mmap and Redis both answered about 99.9% of
 scheduled demand within 2 ms.** The current eBPF reader answered 42.41%.

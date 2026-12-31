@@ -1,25 +1,14 @@
 //! One owner for the index, in-flight traversals and file ring.
+mod cache;
 #[cfg(feature = "ebpf")]
 mod ebpf;
-#[cfg(feature = "ebpf")]
-use ebpf as runs;
-#[cfg(not(feature = "ebpf"))]
-mod cache;
-#[cfg(not(feature = "ebpf"))]
 mod fences;
-#[cfg(not(feature = "ebpf"))]
 mod mapped;
-#[cfg(not(feature = "ebpf"))]
 mod runs;
-#[cfg(not(feature = "ebpf"))]
-pub(super) use mapped::{IndexMode, RecordMode};
+pub(super) use mapped::IndexMode;
 
+use super::TablePolicy;
 use runs::Runs;
-pub(super) const ENGINE: &str = if cfg!(feature = "ebpf") {
-    "ebpf"
-} else {
-    "rust"
-};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -44,56 +33,90 @@ use crate::{
 pub(super) enum Index {
     Hash(HashMap<u64, Record>),
     Lsm(Box<Runs>),
+    #[cfg(feature = "ebpf")]
+    Cold(Box<ebpf::Runs>),
 }
 
 impl Index {
-    pub(super) fn lsm(cfg: &super::Config) -> Result<(std::fs::File, lsm_reader::Header, Self)> {
-        #[cfg(feature = "ebpf")]
-        let (file, h, runs) = {
-            let (file, h) = crate::lsm::open(&cfg.dir)?;
-            (file, h, Runs::new(h))
-        };
-        #[cfg(not(feature = "ebpf"))]
-        let (file, h, runs) = {
-            let (file, h, mapping) = mapped::Pages::open(
-                &cfg.dir,
-                cfg.lsm_index,
-                cfg.index_pages,
-                cfg.lsm_fences,
-                cfg.lsm_records.unwrap_or(RecordMode::Reuse),
-            )?;
-            (file, h, Runs::new(h, mapping))
-        };
-        Ok((file, h, Self::Lsm(Box::new(runs))))
+    pub(super) fn lsm(
+        cfg: &super::Config,
+        policy: TablePolicy,
+    ) -> Result<(std::fs::File, lsm_reader::Header, Self)> {
+        if policy == TablePolicy::Cold {
+            #[cfg(not(feature = "ebpf"))]
+            anyhow::bail!("--table-policy cold requires a server built with --features ebpf");
+            #[cfg(feature = "ebpf")]
+            {
+                let (file, h) = crate::lsm::open(&cfg.dir)?;
+                return Ok((file, h, Self::Cold(Box::new(ebpf::Runs::new(h)))));
+            }
+        }
+        let (file, h, mapping) = mapped::Pages::open(
+            &cfg.dir,
+            policy,
+            cfg.lsm_index.unwrap_or(IndexMode::Locked),
+            cfg.index_pages,
+            !cfg.no_lsm_fences,
+        )?;
+        Ok((file, h, Self::Lsm(Box::new(Runs::new(h, mapping)))))
+    }
+
+    pub(super) fn engine(&self) -> &'static str {
+        match self {
+            Self::Hash(_) => "hash",
+            Self::Lsm(_) => "rust",
+            #[cfg(feature = "ebpf")]
+            Self::Cold(_) => "ebpf",
+        }
+    }
+
+    pub(super) fn policy(&self) -> Option<TablePolicy> {
+        match self {
+            Self::Hash(_) => None,
+            Self::Lsm(runs) => Some(runs.pages.policy),
+            #[cfg(feature = "ebpf")]
+            Self::Cold(_) => Some(TablePolicy::Cold),
+        }
     }
 
     pub(super) fn info(&self) -> serde_json::Value {
         match self {
             Self::Hash(_) => serde_json::Value::Null,
-            #[cfg(feature = "ebpf")]
-            Self::Lsm(_) => serde_json::json!({"mode":"buffered","locked_bytes":0}),
-            #[cfg(not(feature = "ebpf"))]
             Self::Lsm(runs) => runs.pages.info(),
+            #[cfg(feature = "ebpf")]
+            Self::Cold(_) => {
+                serde_json::json!({"mode":"buffered","locked_bytes":0,"records":"read"})
+            }
+        }
+    }
+
+    fn ready(&mut self) -> Option<&mut VecDeque<(Job, Payload)>> {
+        match self {
+            Self::Hash(_) => None,
+            Self::Lsm(runs) => Some(&mut runs.ready),
+            #[cfg(feature = "ebpf")]
+            Self::Cold(runs) => Some(&mut runs.ready),
         }
     }
 }
 
 pub(super) enum Token {
     Value(Arc<Peer>),
-    #[cfg(not(feature = "ebpf"))]
     Lookup(usize),
-    #[cfg(not(feature = "ebpf"))]
     Advice(mapped::Advice),
-    #[cfg(not(feature = "ebpf"))]
-    Record(mapped::RecordAdvice),
+    Record { slot: usize, row: usize },
 }
 
-/// A failed population retries via the normal buffered path. Keep the
-/// chosen source with the result even if a writer holds the last buffer.
+/// Keep the value source with the result, including while all reply
+/// credits are held by writers. A first read never refaults the mapping.
 pub(super) enum Payload {
+    #[cfg(feature = "ebpf")]
     Read(Record),
-    #[cfg(not(feature = "ebpf"))]
     Mapped(Record),
+    Buffered {
+        bytes: Vec<u8>,
+        start: usize,
+    },
 }
 
 enum End {
@@ -110,27 +133,21 @@ pub(super) struct Stats {
     pub io: crate::transfer::Counters,
     #[cfg(feature = "ebpf")]
     #[serde(flatten)]
-    bpf: runs::Counters,
+    bpf: ebpf::Counters,
     pub searches: u64,
     pub max_searches: usize,
     pub tables_visited: u64,
     pub index_pages: u64,
     pub mapped_pages: u64,
     pub range_skips: u64,
-    #[cfg(not(feature = "ebpf"))]
     #[serde(flatten)]
     cache: cache::Counts,
     pub key_reads: u64,
-    #[cfg(not(feature = "ebpf"))]
-    pub record_populates: u64,
-    #[cfg(not(feature = "ebpf"))]
+    pub record_reads: u64,
     pub record_reuses: u64,
-    #[cfg(not(feature = "ebpf"))]
-    pub record_pages: u64,
-    #[cfg(not(feature = "ebpf"))]
-    pub record_population_errors: u64,
-    #[cfg(not(feature = "ebpf"))]
+    pub direct_candidates: u64,
     pub mapped_values: u64,
+    pub whole_values: u64,
     pub tombstones: u64,
     pub max_reads: usize,
     pub read_contractions: u64,
@@ -214,17 +231,18 @@ impl Worker {
         })
     }
 
-    #[cfg(not(feature = "ebpf"))]
     pub(super) fn finish_record(
         &mut self,
-        op: mapped::RecordAdvice,
+        slot: usize,
+        row: usize,
+        bytes: Vec<u8>,
         result: std::io::Result<()>,
     ) -> Result<()> {
         let Index::Lsm(runs) = &mut self.index else {
             anyhow::bail!("unexpected record completion")
         };
         if let Some((job, outcome)) =
-            runs.populated(op, result, &mut self.reads, &mut self.stats)?
+            runs.resume_record(slot, row, bytes, result, &mut self.reads, &mut self.stats)?
         {
             self.answer(job, outcome)?;
         }
@@ -233,13 +251,10 @@ impl Worker {
 
     fn complete(&mut self) -> Result<()> {
         while let Some(done) = self.reads.reap()? {
-            #[cfg(feature = "ebpf")]
-            let Token::Value(peer) = done.conn;
-            #[cfg(not(feature = "ebpf"))]
             let peer = match done.conn {
                 Token::Value(peer) => peer,
-                Token::Record(op) => {
-                    self.finish_record(op, done.result)?;
+                Token::Record { slot, row } => {
+                    self.finish_record(slot, row, done.frame, done.result)?;
                     continue;
                 }
                 Token::Advice(op) => {
@@ -313,40 +328,57 @@ impl Worker {
         // If cancellation is pending, scan past blocked payloads exactly
         // once. Otherwise stop as soon as the response pool is empty.
         let mut skipped = 0;
-        while let Index::Lsm(runs) = &mut self.index {
-            if skipped == runs.ready.len() {
+        while let Some(ready) = self.index.ready() {
+            if skipped == ready.len() {
                 break;
             }
-            let (job, payload) = runs.ready.pop_front().unwrap();
+            let (job, payload) = ready.pop_front().unwrap();
             if job.peer.closed.load(Acquire) {
+                if let Payload::Buffered { bytes, .. } = payload {
+                    let Index::Lsm(runs) = &mut self.index else {
+                        unreachable!()
+                    };
+                    runs.recycle_record(bytes);
+                }
                 self.publish(Reply {
                     peer: job.peer,
                     frame: Frame::Canceled,
                 })?;
             } else if self.reads.available() != 0 {
-                match payload {
-                    Payload::Read(record) => self.value(job, record)?,
-                    #[cfg(not(feature = "ebpf"))]
-                    Payload::Mapped(record) => {
-                        let records = runs
-                            .pages
-                            .records
-                            .as_ref()
-                            .expect("mapped payload without mapping");
-                        let frame = self.reads.copy_value(job.id, records.value(record)?);
-                        self.stats.mapped_values += 1;
-                        self.stats.max_buffers = self.stats.max_buffers.max(self.reads.in_use());
-                        self.publish(Reply {
-                            peer: job.peer,
-                            frame: Frame::Value(frame),
-                        })?;
+                let frame = match payload {
+                    #[cfg(feature = "ebpf")]
+                    Payload::Read(record) => {
+                        self.value(job, record)?;
+                        continue;
                     }
-                }
+                    Payload::Buffered { bytes, start } => {
+                        let Index::Lsm(runs) = &mut self.index else {
+                            unreachable!()
+                        };
+                        let frame = self.reads.copy_value(job.id, &bytes[start..]);
+                        runs.recycle_record(bytes);
+                        self.stats.whole_values += 1;
+                        frame
+                    }
+                    Payload::Mapped(record) => {
+                        let Index::Lsm(runs) = &self.index else {
+                            unreachable!()
+                        };
+                        self.stats.mapped_values += 1;
+                        self.reads
+                            .copy_value(job.id, runs.pages.records.value(record)?)
+                    }
+                };
+                self.stats.max_buffers = self.stats.max_buffers.max(self.reads.in_use());
+                self.publish(Reply {
+                    peer: job.peer,
+                    frame: Frame::Value(frame),
+                })?;
             } else if cancel {
-                runs.ready.push_back((job, payload));
+                ready.push_back((job, payload));
                 skipped += 1;
             } else {
-                runs.ready.push_front((job, payload));
+                ready.push_front((job, payload));
                 self.stats.buffer_stalls += 1;
                 break;
             }
@@ -358,6 +390,8 @@ impl Worker {
         match &self.index {
             Index::Hash(_) => self.reads.can_start(self.depth.limit),
             Index::Lsm(runs) => self.reads.pending() + runs.reserved() < self.depth.limit,
+            #[cfg(feature = "ebpf")]
+            Index::Cold(runs) => self.reads.pending() + runs.reserved() < self.depth.limit,
         }
     }
 
@@ -410,19 +444,23 @@ impl Worker {
                             self.defer(job);
                             continue;
                         }
-                        #[cfg(not(feature = "ebpf"))]
+                        if let Some((job, outcome)) =
+                            runs.start(job, &mut self.reads, &mut self.stats)?
                         {
-                            if let Some((job, outcome)) =
-                                runs.start(job, &mut self.reads, &mut self.stats)?
-                            {
-                                self.answer(job, outcome)?;
-                            } else if !runs.ready.is_empty() && self.reads.available() != 0 {
-                                // A reused record can complete inside start() without a CQE.
-                                self.start_ready(false)?;
-                            }
-                            self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
+                            self.answer(job, outcome)?;
+                        } else if !runs.ready.is_empty() && self.reads.available() != 0 {
+                            // A mapped record can complete inside start() without a CQE.
+                            self.start_ready(false)?;
                         }
-                        #[cfg(feature = "ebpf")]
+                        self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
+                        continue;
+                    }
+                    #[cfg(feature = "ebpf")]
+                    Index::Cold(runs) => {
+                        if !room {
+                            self.defer(job);
+                            continue;
+                        }
                         if runs.stage(job) {
                             self.flush_search()?;
                         }
@@ -509,10 +547,13 @@ impl Worker {
         self.recycle();
         if let Index::Lsm(runs) = &mut self.index {
             ensure!(runs.drained(), "search slots left at shutdown");
-            #[cfg(not(feature = "ebpf"))]
             if let Some(cache) = &mut runs.pages.cache {
                 self.stats.cache = std::mem::take(&mut cache.counts);
             }
+        }
+        #[cfg(feature = "ebpf")]
+        if let Index::Cold(runs) = &self.index {
+            ensure!(runs.drained(), "eBPF searches left at shutdown");
         }
         self.stats.io = std::mem::take(&mut self.reads.counters);
         self.stats.allocated_buffers = self.reads.allocated();

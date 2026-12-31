@@ -1,0 +1,48 @@
+{
+  "execution": "native",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "kernel": "7.3.0-27-generic",
+  "binary": "9b172a3b17effdf25943b234da8750644ccc7d25420148e3891886ee54e5003e",
+  "fixture": "febc0406ddb0c75d790f6beddf4b7565c8318ef1bfc949bdc87fa6682e2fc02f",
+  "server_cpus": [
+    0,
+    2,
+    4,
+    6,
+    8
+  ],
+  "generator_cpus": [
+    10,
+    12,
+    14,
+    11,
+    13,
+    15
+  ],
+  "page_bytes": 4096,
+  "filesystem": "ext4",
+  "device": "nvme0n1",
+  "read_ahead_kib": 128,
+  "siblings": [
+    "0-1",
+    "0-1",
+    "2-3",
+    "2-3",
+    "4-5",
+    "4-5",
+    "6-7",
+    "6-7",
+    "8-9",
+    "8-9",
+    "10-11",
+    "10-11",
+    "12-13",
+    "12-13",
+    "14-15",
+    "14-15"
+  ],
+  "resp_sha": "535ee49a65fd55b4ebe49908ea2ad5e290421404459d902da3ed1c02b77747a8",
+  "redis_sha": "0f3f5d696b7dabd9af484c2d8844dbb0c9bc7722ddf794f63b911a9795509293",
+  "redis_version": "Redis server v=8.0.5 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=d47fc40702b1fad8",
+  "clocksource": "hpet"
+}

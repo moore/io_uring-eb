@@ -204,7 +204,8 @@ pub fn build(cfg: Build) -> Result<()> {
 }
 
 /// Reject corrupt ordering, pointers or record framing before accepting a GET.
-/// The buffered reader needs only the file header.
+/// The cold reader needs only the file header.
+#[cfg(any(test, feature = "ebpf"))]
 pub fn open(path: &Path) -> Result<(File, Header)> {
     inspect(path, |_, _, _, _, _, _| {})
 }

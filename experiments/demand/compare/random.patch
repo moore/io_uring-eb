@@ -1,0 +1,42 @@
+--- a/src/server/worker/mapped.rs
++++ b/src/server/worker/mapped.rs
+@@ -23,6 +23,8 @@
+     Whole,
+     /// Guest-only whole read on first use, then trust the unlocked mapping.
+     Hybrid,
++    /// Guest-only reuse control with the random-access hint on records alone.
++    ReuseRandom,
+ }
+
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+@@ -311,8 +313,11 @@
+                 if records != RecordMode::Read {
+                     record_tables.push(RecordTable {
+                         ends: Vec::with_capacity(lsm_reader::pages(table.rows) as usize),
+-                        seen: matches!(records, RecordMode::Reuse | RecordMode::Hybrid)
+-                            .then(|| Bits::new(table.rows as usize)),
++                        seen: matches!(
++                            records,
++                            RecordMode::Reuse | RecordMode::Hybrid | RecordMode::ReuseRandom
++                        )
++                        .then(|| Bits::new(table.rows as usize)),
+                     });
+                 }
+             }
+@@ -334,6 +339,16 @@
+         if records != RecordMode::Read {
+             // SAFETY: the same immutable descriptor validated by inspect.
+             let region = unsafe { Region::map(&file, 0, header.size.try_into()?, 0)? };
++            if records == RecordMode::ReuseRandom {
++                // SAFETY: fresh, private record mapping. Do not modify the
++                // file descriptor's readahead policy or any index mapping.
++                let rc = unsafe {
++                    libc::madvise(region.base.as_ptr().cast(), region.len, libc::MADV_RANDOM)
++                };
++                if rc != 0 {
++                    return Err(io::Error::last_os_error()).context("record MADV_RANDOM");
++                }
++            }
+             pages.records = Some(Records {
+                 region: Arc::new(region),
+                 tables: record_tables,

@@ -24,7 +24,6 @@ struct Read<T> {
 
 enum Pending<T> {
     Read(Read<T>),
-    #[cfg(not(feature = "ebpf"))]
     Advice(T),
 }
 
@@ -114,13 +113,6 @@ impl Pool {
     }
 }
 
-#[cfg_attr(
-    feature = "ebpf",
-    expect(
-        clippy::infallible_destructuring_match,
-        reason = "only Rust has advice completions"
-    )
-)]
 impl<T> Reads<T> {
     pub fn new(
         file: File,
@@ -180,7 +172,6 @@ impl<T> Reads<T> {
         self.pool.recycle(frame);
     }
 
-    #[cfg(not(feature = "ebpf"))]
     pub fn copy_value(&mut self, id: u64, value: &[u8]) -> Vec<u8> {
         let mut frame = self.pool.take();
         debug_assert!(HEADER + value.len() <= frame.capacity());
@@ -207,7 +198,6 @@ impl<T> Reads<T> {
 
     /// Move an independently owned scratch allocation into the ring.
     /// Its caller recovers it only through the terminal completion.
-    #[cfg(not(feature = "ebpf"))]
     pub fn scratch(&mut self, conn: T, offset: u64, frame: Vec<u8>) -> Result<()> {
         ensure!(
             self.pending.len() < self.depth && !frame.is_empty(),
@@ -225,7 +215,6 @@ impl<T> Reads<T> {
     /// # Safety
     /// The token must keep the whole range mapped until the CQE, including
     /// during shutdown. The caller must exclude borrowers before discard.
-    #[cfg(not(feature = "ebpf"))]
     pub unsafe fn advise(
         &mut self,
         token: T,
@@ -250,7 +239,6 @@ impl<T> Reads<T> {
     fn enqueue(&mut self, slot: usize) -> Result<()> {
         let read = match &mut self.pending[slot] {
             Pending::Read(read) => read,
-            #[cfg(not(feature = "ebpf"))]
             Pending::Advice(_) => anyhow::bail!("attempted to retry advice as a read"),
         };
         let dst = &mut read.frame[read.filled..];
@@ -291,7 +279,6 @@ impl<T> Reads<T> {
                 .context("stray read completion")?;
             let read = match pending {
                 Pending::Read(read) => read,
-                #[cfg(not(feature = "ebpf"))]
                 Pending::Advice(_) => {
                     self.counters.advice_cqes += 1;
                     let Pending::Advice(conn) = self.pending.remove(slot) else {
@@ -321,7 +308,6 @@ impl<T> Reads<T> {
             };
             let Read { conn, frame, .. } = match self.pending.remove(slot) {
                 Pending::Read(read) => read,
-                #[cfg(not(feature = "ebpf"))]
                 Pending::Advice(_) => unreachable!(),
             };
             return Ok(Some(Completion {
@@ -341,7 +327,6 @@ impl<T> Drop for Reads<T> {
         for op in self.pending.drain() {
             match op {
                 Pending::Read(read) => std::mem::forget(read.frame),
-                #[cfg(not(feature = "ebpf"))]
                 Pending::Advice(token) => std::mem::forget(token),
             }
         }

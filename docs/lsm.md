@@ -8,11 +8,10 @@
 [Explore the measurements](../experiments/lsm-be04efcc/results.html) ·
 [Summary CSV](../experiments/lsm-be04efcc/summary.csv)
 
-Each static snapshot contains sorted tables in a log-structured merge
-tree (LSM). Both server builds use one query thread and the same Rust
-reader. A compile-time option chooses where to run the traversal.
-The TCP framing, admission controller, response buffers and socket
-writers stay the same.
+Each logical table is a single snapshot file containing one to eight
+sorted runs in a log-structured merge tree (LSM). Both execution engines
+use the same Rust search and one query thread. The TCP framing, admission
+controller, response buffers and socket writers stay the same.
 
 The [earlier server comparison](../experiments/uring-bpf/perf/server/README.md)
 measures both builds, Redis and our resident hash index over TCP.
@@ -29,12 +28,37 @@ and the Borromean allocator are outside this experiment.
 
 ## Choose the LSM reader
 
-A build contains one LSM execution path. From the repository root,
-build the default Rust reader with ordinary Cargo and Linux tooling.
+Supply exactly one `--table-policy` to `serve FILE`. The choice covers
+every run in this file and lasts until the server closes it. The same
+file can be reopened with a different policy. `lsm-build` and the wire
+format have no policy field. Hash directories reject this option.
+
+| Table policy | Index access | Candidate and value access |
+| --- | --- | --- |
+| `mlock` | Full-key page directory and locked mmap | Direct mapped loads from the same locked file |
+| `warm` | [Locked indexes and a full-key page directory by default](#rust-index-options) | Whole buffered candidate on first use, mapped loads on repeats |
+| `cold` | eBPF traversal in io_uring | Bounded key read, then a separate payload read for a nonempty hit |
+
+Build the two userspace policies with ordinary Cargo and Linux tooling.
+The commands below open the same small snapshot. Stop each server
+before starting the next on the same port.
 
 ```sh
 cargo build --release --locked
+work=$(mktemp -d)
+target/release/uring-kv lsm-build "$work/db.lsm" --tables 4 --records 1024
+target/release/uring-kv serve "$work/db.lsm" --table-policy warm
+target/release/uring-kv serve "$work/db.lsm" --table-policy warm --lsm-index buffered
+target/release/uring-kv serve "$work/db.lsm" --table-policy mlock
 ```
+
+`mlock` uses a single read-only mapping of the complete file, including
+header, padding, indexes and record data. The lock covers the file size
+rounded up to 4 KiB. The directory and response buffers are separate
+allocations. If the lock fails the server reports the error before
+listening. Check `ulimit -l` in KiB. For example, 65,536 4 KiB values
+across eight equal runs need 264,228 KiB for the snapshot. With `warm`
+and locked indexes they need only 1,056 KiB of locks.
 
 For the experimental eBPF build use an x86-64 Linux development host.
 Prepare the [fixture toolchain and build cache](../experiments/uring-bpf/README.md#run-it)
@@ -46,17 +70,20 @@ libraries and zlib. It does no package installation or kernel setup.
 
 ```sh
 cargo build --locked --release --features ebpf --target-dir target/ebpf
+target/ebpf/release/uring-kv serve "$work/db.lsm" --table-policy cold
 ```
 
 [Cargo's build script](../build.rs) calls [server.sh](../experiments/uring-bpf/server.sh).
 It links the Rust traversal into the io_uring callback and embeds
-the object in `target/ebpf/release/uring-kv`. Serving an LSM needs a
+the object in `target/ebpf/release/uring-kv`. Only `cold` needs a
 kernel with `CONFIG_IO_URING_BPF_OPS`, JIT and BTF, plus permission to
-load and attach the program. The [KVM runner](../experiments/uring-bpf/perf/server/README.md)
-tests this inside a diskless guest. Building the binary, creating a
-snapshot and running the client do not attach anything. Startup fails
-if the selected LSM engine cannot initialize. No runtime flag, environment
-variable or client request can switch engines in these builds.
+load and attach the program. The [cold policy tests](../experiments/uring-bpf/perf/server/REPRODUCE.md#check-the-current-cold-policy)
+verify successful attachment and permission failure in a diskless KVM guest.
+Building the binary, creating a snapshot and running the client do not
+attach anything. The feature
+adds `cold` alongside both userspace policies. Only the cold query
+worker loads a program. A missing feature or failed attachment stops
+startup. The server never silently selects another policy.
 
 In both builds, the file ring holds a registered reference to the
 snapshot. The eBPF search ring registers the same file independently.
@@ -67,14 +94,15 @@ separate from registering fixed I/O buffers.
 
 | Server output | Interpretation |
 | --- | --- |
-| `lookup`, `fixed_file` | Startup engine and snapshot registration |
+| `table_policy`, `lookup`, `fixed_file` | Explicit policy (null for hash), execution engine and snapshot registration |
 | `index` | Rust LSM mode, mapped bytes, requested locked bytes, page eligibility limit and directory bytes. Null for the hash index. |
 | `searches`, `index_pages`, `key_reads` | Traversals and logical search reads on either engine |
 | `file_reads` | Nonempty payloads read through the file ring |
 | `mapped_values` | Nonempty payloads copied from the record mapping |
-| `record_populates`, `record_pages` | Candidate population submissions and sum of pages covered, counting repeats |
-| `record_reuses`, `record_population_errors` | Candidate probes using a set bit, and failed record advice completions |
-| `advice_sqes`, `advice_cqes` | All index and record memory advice submissions and completions |
+| `record_reads`, `record_reuses` | Warm whole-candidate reads issued and direct probes of previously read rows |
+| `direct_candidates` | Direct record probes under `mlock` |
+| `whole_values` | Nonempty first-read payloads copied from the completion buffer into a response frame |
+| `advice_sqes`, `advice_cqes` | Advisory **index** operations only |
 | `file_sqes`, `file_enters`, `file_cqes` | File read submissions and completions exclude advice. Ring entries include both kinds of work. |
 | `bpf_jit_bytes` | JIT program size reported by the guest kernel |
 | `bpf_enters`, `bpf_submits` | eBPF search batches and in-kernel submission groups |
@@ -89,17 +117,17 @@ cover the server's lifetime, including warmup. See the
 
 ## Rust index options
 
-Use these with `serve FILE` in the ordinary Rust build. None requires a
-change to the snapshot or to clients. The default Rust build reads index
-pages through the file ring and [reuses mapped records](#rust-record-options)
-after a successful population. The eBPF build uses buffered traversal.
-The hash backend rejects these options when they request an LSM feature.
+In either build, `serve FILE --table-policy warm` is equivalent to
+adding `--lsm-index locked --lsm-fences`. Choose the index mode and
+the page directory independently. All warm modes leave the record
+pages unlocked and use the same hybrid reader. Other table policies
+and hash fixtures reject explicit index options.
 
 | Option | Per-table behavior | Locked bytes for 65,536 keys in eight equal tables |
 | --- | --- | ---: |
-| `--lsm-index buffered` (default) | Read index pages into scratch buffers with `io_uring`. | 0 |
+| `--lsm-index locked` (default) | Map and lock the complete index at startup. | 1,056 KiB |
+| `--lsm-index buffered` | Read index pages into scratch buffers with `io_uring`. | 0 |
 | `--lsm-index first` | Map and lock the first 4 KiB. Read other pages through the ring. | 32 KiB |
-| `--lsm-index locked` | Map and lock the complete index at startup. | 1,056 KiB |
 | `--lsm-index advisory --index-pages 96` | Map every index. Allow direct accesses to up to 96 pages in the whole snapshot. | 0 |
 
 The [mapping code](../src/server/worker/mapped.rs) requires a 4 KiB
@@ -111,15 +139,21 @@ every selected range before listening. Check `ulimit -l` and the
 process's `VmLck`. This says nothing about residency of records, socket
 buffers or other allocations.
 
-**Page directory.** Add `--lsm-fences` to any Rust mode. During validation
-the [directory](../src/server/worker/fences.rs) saves the table header,
-minimum key and last full key on each page. A binary search on those
+**Page directory.** `--lsm-fences` is on by default for every warm
+index mode. During validation the [directory](../src/server/worker/fences.rs)
+saves each run's header and minimum key, plus the last full key on
+each index page. A binary search on those
 keys picks at most one page, even when many keys share the same prefix.
 A gap between pages can still require a probe. A key outside the table
 range skips it entirely. This also means `first` may lock a header page
 that a lookup never needs. `fence_bytes` is the requested heap space for
 the vectors and keys, excluding allocator overhead. The directory is
 rebuilt on startup and uses no additional on-disk format.
+
+Use `--no-lsm-fences` to disable the directory while keeping the
+chosen index mode. For the earlier buffered baseline, pass both
+`--lsm-index buffered --no-lsm-fences`. The server reports zero
+`index.fence_bytes` and zero `index.locked_bytes` for that combination.
 
 **Unlocked cache.** The [policy](../src/server/worker/cache.rs) counts
 logical page visits, halving the per-page counters every 16,384 visits.
@@ -158,55 +192,44 @@ cover these options separately from the older baseline below.
 
 ## Rust record options
 
-The record mode is independent of the index mode. For example, use
-`--lsm-index locked --lsm-fences --lsm-records populate` to keep
-the index locked while preparing each candidate asynchronously.
+**Warm.** On an eight-byte prefix match, the worker obtains the packed
+record extent from the next index entry. For the last slot on a page
+it uses the end offset saved during validation. It submits a single
+logical buffered `io_uring` read for the complete header, key and
+value. A short read continues into the same allocation. The worker
+uses those bytes to validate and compare the full key. It copies a
+matching nonempty value into a pooled reply frame when a credit is
+available. It never needs a second value read or a mapped load for that
+first reply.
 
-| Option | Work after an eight-byte prefix matches |
-| --- | --- |
-| `--lsm-records reuse` (default) | Populate a candidate on first access. After a successful completion, remember that row and inspect its mapping directly on later probes. |
-| `--lsm-records populate` | Submit one `MADV_POPULATE_READ` for all pages covering the packed candidate. After completion, check its full key and use the mapped value. |
-| `--lsm-records read` | Read up to 264 bytes for the header and key. If the key matches a nonempty value, read that value into the reply frame. |
+Each valid candidate sets a bit for its own run and row, including a
+valid prefix collision that led to a different candidate. A malformed
+record or failed read closes the affected connection. An observed
+disconnect before validation leaves the bit unset. Two concurrent first
+visits may issue independent reads. On a repeat, the worker uses the
+mapped bytes for comparison and any resulting value. The bitmap records
+past reads. Linux can evict these unlocked pages and a later mapped
+access can then stall the query worker.
 
-The [reader](../lsm-reader/src/lib.rs) derives the candidate's end from
-the next entry in the same index page. For the last entry on each page
-it uses one absolute end offset saved by validation. This includes the
-last record of the table and avoids a second index page visit.
-A 4 KiB value and its eight-byte key and eight-byte header occupy
-4,112 bytes. A single advice request covers both pages in the numeric
-fixture. Other record sizes and alignments can span more pages.
-Colliding prefixes can require several candidates per GET, including
-values that ultimately go unused.
+For 65,536 keys in eight equal runs, 264 index pages need 2,112 bytes
+of end offsets. Row history needs 8,192 bytes. `--index-pages` limits
+only the advisory index. The worker can read a whole candidate even
+when its key fails the full comparison. With large values and frequent
+prefix collisions this can be significant.
 
-The [mapping](../src/server/worker/mapped.rs) uses a separate read-only
-view of the validated descriptor. Only record bytes are accessed in this
-view. Its virtual size is `record_mapping_bytes`. It does not lock the
-file or hold a second copy of the file data. The 65,536-key fixture
-uses 2,112 bytes of page-end offsets. `reuse` adds 8,192 bytes of bits
-(one bit per row rounded to whole words in each table). These figures
-exclude allocator and vector metadata and kernel page tables.
+**Mlock.** All probes use the locked mapping. There is no row bitmap
+or record read buffer. The directory keeps the minimum and full page
+maxima and allows at most one index page per run. `index.locked_bytes`
+reports the complete lock, including the indexes. `index.index_locked_bytes`
+reports just the indexes. The index and record counts overlap for
+this policy and must not be added together.
 
-On a successful completion the [query thread](../src/server/worker/runs.rs)
-checks the full key, kind, length and exact record boundary.
-A tombstone stops the search and a different key resumes the same binary
-search. A nonempty hit waits for a response credit if necessary, then
-copies its value into the existing frame. The socket writer owns that
-frame as before. If advice fails, the server retries with the ordinary
-bounded key read and reads a matching payload separately. A disconnected
-peer receives no retry. The in-flight operation keeps its mapping alive.
-
-A successful [population](https://man7.org/linux/man-pages/man2/madvise.2.html)
-establishes readable page table entries once. Linux may reclaim pages
-before the query worker accesses them. Either mapped path can fault, and
-`reuse` has a longer window in which that can happen. It has no eviction
-policy. Its bit means a previous population succeeded. Concurrent first
-probes may each submit advice before that bit is set. The `--index-pages`
-budget applies only to index pages. Keep the snapshot immutable through
-shutdown.
-
-The [record benchmark](../experiments/demand/compare/records/README.md)
-compares all three modes and measures worker dispatch
-separately on a warm snapshot.
+**History.** The [native comparison](../experiments/demand/compare/records/native/README.md)
+explains why we chose hybrid first reads. The old `--lsm-records`
+selector, `reuse`, unguarded direct access and the `MADV_RANDOM`
+controls are in the [experiment archive](../experiments/demand/compare/REPRODUCE.md#native-record-comparison).
+The measurements used unlocked record mappings. They do not measure
+the new fully locked policy.
 
 ## Results
 
@@ -402,8 +425,6 @@ errors, canceled GETs or resubmissions in the primary trials.
 
 ## Two GETs through the file ring
 
-This example uses the Rust defaults of `--lsm-index buffered` and
-`--lsm-records reuse` on a fresh server.
 The [hash example](../DESIGN.md#one-connection-two-gets) sends GETs
 for keys 783 and 4096 on one socket. Use the same 4,096 keys with
 4 KiB values and build four sorted tables. Each has 1,024 records.
@@ -411,24 +432,33 @@ Table zero holds keys 0, 4, 8 and so on. Table three holds 3, 7, 11
 and so on. The table header leaves room for 254 entries on page zero.
 The last two entries land on page four.
 
-| GET | Index pages read per table, in order | Record populations | Reply |
+With `--table-policy warm`, the directory routes key 783 to page zero
+of each run. Those four pages are locked. Key 4096 exceeds every run's
+maximum, so it visits no pages. On a fresh server the two GETs together
+require **one file read**, the 4,112-byte record for 783. A repeat
+can use the mapped record.
+
+To see dependent index reads on the same fixture, start with
+`--table-policy warm --lsm-index buffered --no-lsm-fences`.
+
+| GET | Index pages read per table, in order | Whole record reads | Reply |
 | --- | --- | ---: | --- |
 | 783 | Page 0 in each of the four tables | 1 | 4,096-byte value |
 | 4096 | Pages 0, 3, 4 in each of the four tables | 0 | Miss |
 
 For key 783 the first page of every table covers the target. The
 worker searches within each page without further index I/O. In the
-fourth table it finds a matching prefix and populates the entire
-record. It then checks the full key and copies the mapped value.
+fourth table it finds a matching prefix and reads the entire 4,112-byte
+record. It checks the full key and copies the value from that buffer.
 Key 4096 falls above the range of every page it
 visits. The worker rules out all four tables before replying.
 
-That makes **16 index reads and one record population for two GETs**
-when population succeeds. A later GET for 783 still reads four index
-pages but can skip the population. With `--lsm-records read` or eBPF,
-the same two GETs take 18 reads, including one key and one payload.
-Both searches can have their first read
-outstanding together. A completion identifies a search slot and the
+That makes **16 index reads and one whole-record read for two GETs**.
+A later GET for 783 still reads four index pages but can use mapped
+record bytes. With `cold`, these same two GETs take 18 reads including
+one key and one payload. With `mlock` neither GET submits a file read.
+With buffered indexes and no directory both searches can have their
+first read outstanding together. A completion identifies a search slot and the
 worker chooses its next read. Several independent reads can enter
 the kernel in one submission. The [live test](../src/server/live/lsm_lookup.rs)
 checks these counts and the return of both admission slots.
@@ -440,9 +470,11 @@ It neither allocates memory nor opens files. The caller supplies
 the same key and scratch buffers on each resumption. The result is
 a page or record read request, a value location, a miss, a tombstone
 or a corruption error. The [worker](../src/server/worker/runs.rs)
-keeps a scratch page of 4 KiB and a key buffer of up to 264 bytes per
-active traversal. The default mode reuses these buffers across lookups
-without retaining cached index entries. Linux can cache file pages across requests.
+holds a reusable index page per active traversal. Each warm lookup can
+also hold one whole record, including while waiting for a reply buffer.
+The number of simultaneous candidate buffers cannot exceed the file
+ring depth. Each needs at most `264 + max_value` bytes. These buffers
+grow on demand and are separate from the `--outbound` response budget.
 
 * A table holds at most 1,048,575 records. After page zero there are
   at most 4,096 pages to binary search. This requires at most 13 more
@@ -452,9 +484,9 @@ without retaining cached index entries. Linux can cache file pages across reques
   eight interior comparisons. Even if every prefix collides, that
   gives at most `13 × 2 + 10 = 36` full-key probes per table.
 * Eight tables therefore bound a lookup to 400 logical search reads
-  and at most one separate payload read. With mapped records, every
-  prefix collision can populate a complete candidate, even if the full
-  key will disqualify it. Failed advice, short reads and interrupts
+  and at most one separate payload read. With warm records, every
+  new prefix collision can read a complete candidate, even if the
+  full key will disqualify it. Failed advice, short reads and interrupts
   can add submissions. The bound concerns search steps. It places no
   limit on device service time or end-to-end latency.
 
@@ -543,26 +575,28 @@ tombstones are exercised separately in the correctness tests.
 
 One file-ring submission can cover multiple reads. A single read can
 also need a retry. Socket sends and the writer's `ring_enters` are
-counted separately. With `--lsm-records read` a full-key probe reads up to
-264 bytes clipped at the table end. It can include part of a short
-value or the following record. A nonempty hit still reads the payload
-into its reply buffer. [Mapped record options](#rust-record-options)
-use memory advice and copy from the mapped range on success. Those
-bytes do not contribute to `file_bytes`.
+counted separately. Under `warm` a successful whole read contributes
+the complete record length to `file_bytes` even when a prefix collision
+rejects the candidate. Mapped bytes are excluded. Under `cold` the
+search ring counts index and key reads separately from payload I/O.
 
 ### Reproduce
 
 The [experiment archive](../experiments/lsm-be04efcc/README.md) includes exact commands,
 raw measurements, paired changes within each seed and a replay script.
-The baseline script selects `--lsm-records read` on builds with record
-options to preserve the original comparison.
+For the historical split reads build the [archived baseline](../experiments/demand/compare/REPRODUCE.md#native-record-comparison)
+and omit `--table-policy` when passing that older executable to the
+script. For current code choose a policy. The driver applies it only
+to LSM files. Use `--cache warm` with `mlock` and size the fixture for
+the available lock budget. With `--table-policy warm`, the locked indexes
+remain resident even when `--cache evicted` requests eviction of the data.
 For a fresh run on the same CPU layout, allow about 1.4 GiB of disk
 space for temporary fixtures.
 
 ```sh
 cargo build --release --locked
 python3 scripts/lsm_baseline.py --binary target/release/uring-kv \
-    --cpu-map 0,2,4,6,8 --out target/lsm-results
+    --table-policy warm --cpu-map 0,2,4,6,8 --out target/lsm-results
 python3 scripts/tune_report.py target/lsm-results hash \
     --medians-csv target/lsm-results/medians.csv \
     --csv target/lsm-results/paired.csv

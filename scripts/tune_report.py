@@ -26,7 +26,8 @@ def load(root):
         fixed_map = spec if spec and not spec.startswith("auto:") else None
         identity = (cfg["server_sha"], cfg["options"], cfg["client_sha"], fixed_map,
                     cfg.get("pin_server", True), cfg.get("placement_test"),
-                    cfg.get("inherit_affinity", False), cfg.get("lsm_tables", 0))
+                    cfg.get("inherit_affinity", False), cfg.get("lsm_tables", 0),
+                    cfg.get("table_policy"))
         check(binaries.setdefault(cfg["variant"], identity) == identity, "changed variant")
         row = summarize(data)
         case = rows[cfg["name"]][cfg["variant"]]
@@ -85,6 +86,7 @@ def report(rows, reference, repeat=None):
                 b = second[seed][1]
                 check(a["server_sha"] == b["server_sha"] and a["options"] == b["options"]
                       and a.get("lsm_tables", 0) == b.get("lsm_tables", 0)
+                      and a.get("table_policy") == b.get("table_policy")
                       and a.get("pin_server", True) == b.get("pin_server", True),
                       "repeat must use identical server settings and binary")
         for label, group in variants.items():

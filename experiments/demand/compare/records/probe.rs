@@ -1,6 +1,6 @@
 //! Guest-only cost of fetching a known record. Each process measures one
-//! randomized sweep over the same 65,536 warm hits, with no network or timer
-//! in the batch loop. The production server interleaves completions instead.
+//! or three sweeps over the same 65,536 shuffled hits, with no network or
+//! timer in the batch loop. The production server interleaves completions.
 use anyhow::{Context, Result, ensure};
 use io_uring::{IoUring, opcode, squeue, types::Fixed};
 use lsm_reader::{Header, KEY_READ, PAGE, Table};
@@ -8,7 +8,7 @@ use serde_json::json;
 use std::{
     fs::{self, File},
     hint::black_box,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::FileExt},
     time::Instant,
 };
 
@@ -101,6 +101,37 @@ fn worker_cpus() -> Result<Vec<u32>> {
     Ok(cpus)
 }
 
+// Distinguish cached file data from readable entries in this process.
+// Inspect only presence bits and never touch the measured mapping here.
+fn residency(file: &[u8], hits: &[Hit]) -> Result<serde_json::Value> {
+    let pages = file.len() / PAGE;
+    let mut cached = vec![0u8; pages];
+    let mut entries = vec![0u8; pages * 8];
+    // SAFETY: file is page-aligned and cached has one byte per page.
+    ensure!(
+        unsafe {
+            libc::mincore(
+                file.as_ptr().cast_mut().cast(),
+                file.len(),
+                cached.as_mut_ptr(),
+            )
+        } == 0
+    );
+    File::open("/proc/self/pagemap")?
+        .read_exact_at(&mut entries, (file.as_ptr() as usize / PAGE * 8) as u64)?;
+    // x86-64 KVM. Bit 63 is the presence flag in the little-endian entry.
+    let present = |offset: usize| entries[offset / PAGE * 8 + 7] & 0x80 != 0;
+    let ready = hits
+        .iter()
+        .filter(|h| present(h.offset) && present(h.offset + LEN - 1))
+        .count();
+    Ok(
+        json!({"resident_pages":cached.iter().filter(|b| **b & 1 != 0).count(),
+        "mapped_pages":entries.chunks_exact(8).filter(|e| e[7] & 0x80 != 0).count(),
+        "fully_mapped_records":ready}),
+    )
+}
+
 fn main() -> Result<()> {
     let args = std::env::args().collect::<Vec<_>>();
     ensure!(args.len() == 5 && unsafe { libc::sched_getcpu() } == 2);
@@ -108,9 +139,20 @@ fn main() -> Result<()> {
     let mode = args[2].strip_suffix("-other").unwrap_or(&args[2]);
     let batch = args[3].parse::<usize>()?;
     ensure!(matches!(batch, 1 | 8 | 32));
-    let split = matches!(mode, "read" | "forced");
-    let buffered = split || mode == "whole";
-    ensure!(buffered || matches!(mode, "direct" | "inline" | "populate"));
+    let passes = match mode {
+        "passes-reuse" => Some(["populate", "direct", "direct"]),
+        "passes-hybrid" => Some(["whole", "direct", "direct"]),
+        "passes-whole" => Some(["whole"; 3]),
+        "passes-direct" => Some(["direct"; 3]),
+        _ => None,
+    };
+    ensure!(
+        passes.is_some()
+            || matches!(
+                mode,
+                "read" | "forced" | "whole" | "direct" | "inline" | "populate"
+            )
+    );
 
     // This child owns one immutable snapshot mapping and its fixed scratch
     // allocations until process exit, including on any short or failed I/O.
@@ -148,7 +190,9 @@ fn main() -> Result<()> {
         };
         ring.submitter().register_iowq_aff(&mask)?;
     }
-    let mut run = |work: &[Hit], validate: bool| -> Result<()> {
+    let mut run = |mode: &str, work: &[Hit], validate: bool| -> Result<()> {
+        let split = matches!(mode, "read" | "forced");
+        let buffered = split || mode == "whole";
         for chunk in work.chunks_exact(batch) {
             let read_len = if split { KEY_READ } else { LEN };
             if mode != "direct" {
@@ -224,13 +268,38 @@ fn main() -> Result<()> {
         }
         Ok(())
     };
-    run(&hits[..2048], true)?;
+    run(passes.map_or(mode, |p| p[0]), &hits[..2048], true)?;
     let before_cpu = worker_cpus()?;
     let start = Instant::now();
     black_box(start.elapsed());
+    if let Some(methods) = passes {
+        // Drop this child's PTEs after validation. The immutable file stays
+        // in cache. No advice or extra warmup between the three sweeps.
+        // SAFETY: all SQEs have completed, mapping is read-only and private.
+        ensure!(unsafe { libc::madvise(ptr, size, libc::MADV_DONTNEED) } == 0);
+        let before = residency(file, &hits)?;
+        ensure!(before["mapped_pages"] == 0 && before["resident_pages"] == size / PAGE);
+        let mut sweeps = Vec::new();
+        for method in methods {
+            let a = usage();
+            let start = Instant::now();
+            run(method, &hits, false)?;
+            let ns = start.elapsed().as_nanos() as u64;
+            let b = usage();
+            sweeps.push(
+                json!({"method":method,"ns":ns,"minor":b.ru_minflt-a.ru_minflt,
+                "major":b.ru_majflt-a.ru_majflt,"after":residency(file, &hits)?}),
+            );
+        }
+        println!(
+            "{}",
+            json!({"hits":hits.len(), "initial":before, "sweeps":sweeps})
+        );
+        return Ok(());
+    }
     let a = usage();
     let start = Instant::now();
-    run(&hits, false)?;
+    run(mode, &hits, false)?;
     let ns = start.elapsed().as_nanos() as u64;
     let b = usage();
     let after_cpu = worker_cpus()?;

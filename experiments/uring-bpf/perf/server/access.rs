@@ -16,9 +16,17 @@ fn user(binary: &str) -> Command {
     cmd
 }
 
-fn check_get(binary: &str, file: &str, expected: &str) {
-    let mut server = user(binary)
-        .args(["serve", file, "--clients", "1", "--addr", "127.0.0.1:0"])
+fn serve(binary: &str, file: &str, policy: Option<&str>) -> Command {
+    let mut command = user(binary);
+    command.args(["serve", file, "--clients", "1", "--addr", "127.0.0.1:0"]);
+    if let Some(policy) = policy {
+        command.args(["--table-policy", policy]);
+    }
+    command
+}
+
+fn check_get(binary: &str, file: &str, expected: &str, policy: Option<&str>) {
+    let mut server = serve(binary, file, policy)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -50,38 +58,57 @@ fn check_get(binary: &str, file: &str, expected: &str) {
     println!("UKV_ACCESS uid={UID} {binary} lookup={expected} verified hit");
 }
 
+fn fixture(binary: &str, hash: bool) {
+    fs::create_dir(DIR).unwrap();
+    chown(DIR, Some(UID), Some(UID)).unwrap();
+    for (verb, file) in [("lsm-build", "db.lsm"), ("build", "hash")] {
+        if !hash && verb == "build" {
+            continue;
+        }
+        let status = user(binary)
+            .args([verb, file, "--records", "32", "--bytes", "32"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
+fn denied(policy: Option<&str>) {
+    let denied = serve("/uring-ebpf", "db.lsm", policy).output().unwrap();
+    let err = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        !denied.status.success() && denied.stdout.is_empty(),
+        "{denied:?}"
+    );
+    assert!(
+        err.contains("attach eBPF LSM reader") && err.contains("Operation not permitted"),
+        "{err}"
+    );
+    println!("UKV_ACCESS uid={UID} /uring-ebpf lookup=ebpf EPERM before readiness");
+}
+
+// The original benchmark executables predate the table policy selector.
+fn supports_policy(binary: &str) -> bool {
+    let help = user(binary).args(["serve", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    String::from_utf8_lossy(&help.stdout).contains("--table-policy")
+}
+
 fn main() {
     assert_eq!(fs::read_to_string("/ukv-plan.json").unwrap(), "[]");
-    // The guest init runs the Rust preflight first, then the eBPF one.
     match std::env::args().next().as_deref() {
+        Some("/cold-access") => {
+            fixture("/uring-ebpf", false);
+            denied(Some("cold"));
+        }
         Some("/uring-kv-test") => {
-            fs::create_dir(DIR).unwrap();
-            chown(DIR, Some(UID), Some(UID)).unwrap();
-            for (verb, file) in [("lsm-build", "db.lsm"), ("build", "hash")] {
-                let status = user("/uring-kv")
-                    .args([verb, file, "--records", "32", "--bytes", "32"])
-                    .status()
-                    .unwrap();
-                assert!(status.success());
-            }
-            check_get("/uring-kv", "db.lsm", "rust");
+            fixture("/uring-kv", true);
+            let policy = supports_policy("/uring-kv").then_some("warm");
+            check_get("/uring-kv", "db.lsm", "rust", policy);
         }
         Some("/uring-ebpf-test") => {
-            check_get("/uring-ebpf", "hash", "hash");
-            let denied = user("/uring-ebpf")
-                .args(["serve", "db.lsm", "--addr", "127.0.0.1:0", "--clients", "1"])
-                .output()
-                .unwrap();
-            let err = String::from_utf8_lossy(&denied.stderr);
-            assert!(
-                !denied.status.success() && denied.stdout.is_empty(),
-                "{denied:?}"
-            );
-            assert!(
-                err.contains("attach eBPF LSM reader") && err.contains("Operation not permitted"),
-                "{err}"
-            );
-            println!("UKV_ACCESS uid={UID} /uring-ebpf lookup=ebpf EPERM before readiness");
+            check_get("/uring-ebpf", "hash", "hash", None);
+            denied(supports_policy("/uring-ebpf").then_some("cold"));
         }
         _ => panic!("guest only"),
     }

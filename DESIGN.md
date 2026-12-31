@@ -51,39 +51,41 @@ There is still **one job and one receipt per GET**. Both builds use
 the same [Rust search](lsm-reader/src/lib.rs). Each read ring registers
 the immutable snapshot once, then addresses it as fixed file 0.
 
-The eBPF build and the Rust build with `--lsm-index buffered --lsm-records read`
-follow this sequence. The Rust default changes how steps 3 and 4
-access records, as described below.
+One open file is one logical table. The operator chooses its
+[access policy](SPEC.md#logical-table-policy) at `serve` time.
+The selection stays fixed until the table is closed. It applies to
+all sorted runs. The server never infers it from demand or memory
+pressure. The hash fixture keeps its original path.
 
-1. Start at the newest table. Read its first 4 KiB index page through
-   the file ring. It includes the pointer to the next table.
+1. Start at the newest run. Find an index page through its page
+   directory if present, or start at its first 4 KiB page.
 2. Compare the query with the first and last keys on the page. If the
    query falls outside, exclude that page and those beyond it in the
    same direction. Read the middle page of the surviving range.
 3. If the query falls inside, binary search the remaining slots on
-   that same page. Equal prefixes at any step require a record read
-   of up to 264 bytes for metadata and the full key. Keep the page
-   while waiting. A matching tombstone ends the search with a miss.
-   A table with no exact match passes the search to the next table.
-4. A nonempty hit enters the existing payload path. If response
-   buffers are busy, keep the resolved offset and length until a
-   buffer returns. An empty hit or a miss needs only a reply header.
+   that same page. Equal prefixes at any step require the full key.
+   Keep the page while waiting. A matching tombstone ends the search
+   with a miss. A run with no exact match passes the search to the
+   next run.
+4. A nonempty hit needs a response buffer. While all buffers are
+   busy, retain the result and its read slot. An empty hit or miss
+   needs only a reply header.
 
-Every ordinary file read advances one search. Independent searches submit
-their next reads together. A single search has at most one read in
-flight and never rereads a discarded index page.
+Each search has at most one dependent read in flight. Independent
+searches can submit their next reads together. A discarded index
+page never needs to be read again within a search.
 
-The default [userspace driver](src/server/worker/runs.rs) uses the
-payload ring for traversal as well. The worker reuses
-a pair of scratch allocations per concurrent traversal. The page and
-key buffers cost at most 4,360 bytes of requested storage per slot,
-separate from the response pool. Only the buffer for the current
-read moves into the ring. Disconnects stop further work on that GET
-when observed. An outstanding read still owns its buffer through its
-last completion.
+The [userspace driver](src/server/worker/runs.rs) uses the payload
+ring for traversal. Each concurrent traversal can hold one reusable
+4 KiB index page. A warm traversal can also own one packed candidate
+of at most `264 + max_value` bytes, including the key. This scratch
+space is separate from the response pool and bounded by ring depth.
+The ring owns the buffer through the last completion, even after a
+disconnect. A completed buffer is recycled after the key comparison
+or after copying a matching value into a response frame.
 
-The Rust driver also supports [optional index policies](docs/lsm.md#rust-index-options).
-A directory built during validation provides table headers, minimum
+Both Rust table policies use a page directory by default. The
+directory built during validation provides table headers, minimum
 keys and full page maxima. The first maximum at least as large as the
 query identifies the only possible page. A miss there continues with
 the next table. Completely excluded ranges cost no page visit.
@@ -98,23 +100,36 @@ advance and trigger replacement. One lookup disconnecting cannot cancel
 another's fill. Advice tokens retain the mapping until completion. A
 failed population retries with independent buffered reads.
 
-The default Rust [mapped record reader](docs/lsm.md#rust-record-options)
-uses the next entry's offset to bound a candidate. For the last slot
-of each index page, validation saves the end of that page's final
-record. This keeps page selection independent of record access.
-The file ring submits one `MADV_POPULATE_READ` covering the candidate,
-including its value. The query worker waits for the completion before
-reading those bytes. It can work on other GETs in the meantime.
+Both Rust policies [bound each candidate](docs/lsm.md#rust-record-options)
+by the next index entry's offset. For the last slot of each page,
+validation saves the end of its final record. That avoids an extra
+page read even for a record spanning many pages.
 
-After checking the record length, full key and kind, the worker queues
-a resolved value offset as it does for buffered reads. It copies
-the mapped value into a pooled frame when a credit becomes available.
-The writers never borrow the mapping. Failed advice falls back to the
-bounded key read, and only an exact hit can trigger a payload read.
-In the default `reuse` mode a successful population sets one bit for
-that table and row. A repeat candidate needs no further record I/O
-submission. Reclaim can then cause a synchronous fault. The `populate`
-mode requests population again on every matching prefix.
+**Mlock.** One read-only mapping covers the complete snapshot. The
+server locks it and builds the page directory before it announces
+readiness. It accesses all index and record data through that mapping.
+No record bitmap, population requests or per-GET file reads are needed.
+
+**Warm.** By default the server locks only the index pages, in a
+separate mapping for each run. The [index options](docs/lsm.md#rust-index-options)
+can change that lock budget and independently disable the directory.
+The record mapping stays unlocked. A new candidate triggers one logical
+buffered read for its header, key and value. The worker can handle
+other GETs while waiting.
+It checks the entire record, including the full key, from that buffer.
+A valid candidate sets one bit for its run and row even when a prefix
+collision continues the search. A nonempty hit keeps the returned bytes
+until the worker can copy the value to a response frame. An incomplete
+or malformed read cannot mark the row or produce a false miss.
+
+On later visits the worker checks the mapped key and copies an exact
+hit's value from the mapping. The history bit cannot guarantee that
+Linux still holds the pages. Reclaim can cause a synchronous fault.
+Writers never borrow either mapping or search scratch space.
+
+**Cold.** Equal prefixes require a bounded read of the header and
+full key, up to 264 bytes. Only a nonempty exact hit triggers a
+separate payload read.
 
 The [eBPF driver](src/server/worker/ebpf.rs) uses a second, single-issuer
 ring for traversal. The pinned query thread attaches the embedded

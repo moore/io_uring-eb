@@ -9,7 +9,7 @@ from statistics import median
 
 import analyze
 from check import DEMAND, replay, verify
-from records import BIN, DIAGNOSTICS, MODES, WHOLE, cases, suite_option
+from records import BIN, BUFFERED, DIAGNOSTICS, HYBRID, MODES, WHOLE, cases, suite_option
 
 HERE = Path(__file__).resolve().parent
 METRICS = ("offered_rate", "send_rate", "goodput", "timely_offered_pct", "timely_sent_pct",
@@ -19,6 +19,8 @@ METRICS = ("offered_rate", "send_rate", "goodput", "timely_offered_pct", "timely
            "cpu_receive_pct", "cpu_writers_or_io_pct", "cpu_server_pct", "cpu_generators_pct",
            "minor_faults", "major_faults", "run_advice_per_hit", "run_reads_per_hit",
            "run_enter_per_hit", "run_reuse_pct")
+STARTUP = ("startup_goodput", "startup_timely_offered_pct", "startup_answer_p99_us",
+           "startup_generator_late_pct", "first_100ms_timely_offered_pct")
 
 
 def workers(d):
@@ -38,33 +40,42 @@ def workers(d):
 
 
 def record_counters(d):
-    name = d["config"]["name"].removeprefix("trace-")
+    name = d["config"]["name"].removeprefix("trace-").removeprefix("buffered-")
     h, s = d["hello"]["index"], d["server"]["stats"]
     mapped = name not in ("read", "forced", "whole")
     bounds = mapped or name == "whole"
     assert h["records"] == ("read" if name == "forced" else name)
     assert h["record_mapping_bytes"] == (270569472 if bounds else 0)
     assert h["record_end_bytes"] == (2112 if bounds else 0)
-    assert h["record_bitmap_bytes"] == (8192 if name == "reuse" else 0)
+    assert h["record_bitmap_bytes"] == (8192 if name in ("reuse", "hybrid") else 0)
     hits = d["rows"][0]["verified_hits"]
-    # Unique numeric prefixes. The single absent key misses every fence.
+    # Unique numeric prefixes. The single absent key is outside all ranges.
     assert s["key_reads"] == hits > 0 and not s["record_population_errors"]
-    assert s["mapped_values"] == (hits if mapped else 0)
-    assert s["file_reads"] == (0 if mapped else hits)
-    n_reads, n_bytes = (1, 4112) if name == "whole" else (2, 264 + 4096)
-    assert s.get("whole_values", 0) == (hits if name == "whole" else 0)
-    assert s["file_sqes"] == s["file_cqes"] == n_reads * s["file_reads"]
-    assert s["file_bytes"] == n_bytes * s["file_reads"]
+    if name == "hybrid":
+        assert s["mapped_values"] == s["record_reuses"] > 0
+        assert 0 < s["file_reads"] == hits - s["record_reuses"]
+    else:
+        assert s["mapped_values"] == (hits if mapped else 0)
+        assert s["file_reads"] == (0 if mapped else hits)
+    whole = name in ("whole", "hybrid")
+    n_reads, n_bytes = (1, 4112) if whole else (2, 264 + 4096)
+    assert s.get("whole_values", 0) == (s["file_reads"] if whole else 0)
+    index_reads = s["index_pages"] - s["mapped_pages"]
+    assert s["file_sqes"] == s["file_cqes"] == n_reads * s["file_reads"] + index_reads
+    assert s["file_bytes"] == n_bytes * s["file_reads"] + 4096 * index_reads
     assert s.get("forced_key_sqes", 0) == (hits if name == "forced" else 0)
     assert s.get("direct_candidates", 0) == (hits if name in ("inline", "direct") else 0)
     pop = s["record_populates"]
     assert s["advice_sqes"] == s["advice_cqes"] == pop
     # Records are 4,112 bytes long, aligned to 16 bytes and span two pages.
     assert s["record_pages"] == 2 * pop
-    assert pop + s["record_reuses"] == (hits if name in ("populate", "reuse") else 0)
-    if name == "reuse":
+    if name == "hybrid":
+        assert pop == 0
+    elif name == "reuse":
+        assert pop + s["record_reuses"] == hits
         assert 0 < pop < hits
     else:
+        assert pop == (hits if name == "populate" else 0)
         assert s["record_reuses"] == 0
     result = dict(run_hits=hits, run_populates=pop, run_reused=s["record_reuses"],
                   run_file_sqes=s["file_sqes"], run_ring_enters=s["file_enters"],
@@ -111,7 +122,7 @@ def validate(src, trace, modes, regenerate):
     out = []
     for idx, (cfg, d) in enumerate(zip(orders, source, strict=True)):
         assert cfg == d["config"]
-        client, _, p, bins = d["rows"]
+        client, warm, p, bins = d["rows"]
         if idx % len(modes) == 0:
             if regenerate:
                 schedule = replay(cfg, BIN)
@@ -124,11 +135,17 @@ def validate(src, trace, modes, regenerate):
         if trace:
             record.update(traced(d, record))
         row = analyze.trial(idx, d, cpu, [])
-        row["backend"] = cfg["name"].removeprefix("trace-")
+        row["backend"] = cfg["name"].removeprefix("trace-").removeprefix("buffered-")
         row.update(workers(d))
         row["cpu_query_with_wq_pct"] = row["cpu_query_or_main_pct"] + row["cpu_wq_pct"]
         row["cpu_server_with_wq_pct"] = row["cpu_server_pct"] + row["cpu_wq_pct"]
         row.update(record)
+        if modes in (HYBRID, BUFFERED):
+            for k in ("goodput", "timely_offered_pct", "answer_p99_us"):
+                row["startup_" + k] = warm[k]
+            row["startup_generator_late_pct"] = 100 * warm["generator_late"] / warm["offered"]
+            timely = sum(bins["hits"][:100]) + sum(bins["misses"][:100])
+            row["first_100ms_timely_offered_pct"] = 100 * timely / sum(bins["offered"][:100])
         out.append(row)
     print(f"Verified {len(out)} trials from {src}, {sum(r['run_hits'] for r in out):,} hits including warmup")
     return meta, out
@@ -139,20 +156,21 @@ def aggregate(rows, modes):
     for load in sorted({r["load"] for r in rows}):
         g = {(r["backend"], r["arrival_seed"]): r for r in rows if r["load"] == load}
         seeds = sorted({s for _, s in g})
-        for arm in modes:
+        for name in modes:
+            arm = name.removeprefix("buffered-")
             runs = [g[arm, s] for s in seeds]
             summary = dict(load=load, backend=arm, runs=len(runs))
-            for k in METRICS:
+            for k in METRICS + (STARTUP if modes in (HYBRID, BUFFERED) else ()):
                 summary[k] = median(r[k] for r in runs)
             summaries.append(summary)
-        comparisons = [("populate", "read")]
-        if modes == MODES:
-            comparisons.extend([("reuse", "read"), ("reuse", "populate")])
-        elif modes == WHOLE:
-            comparisons.extend([("whole", "read"), ("whole", "populate")])
-        elif modes == DIAGNOSTICS:
-            comparisons.extend([("forced", "read"), ("populate", "inline"), ("inline", "direct"),
-                                ("direct", "read")])
+        comparisons = {
+            MODES: [("populate", "read"), ("reuse", "read"), ("reuse", "populate")],
+            WHOLE: [("populate", "read"), ("whole", "read"), ("whole", "populate")],
+            DIAGNOSTICS: [("populate", "read"), ("forced", "read"), ("populate", "inline"),
+                          ("inline", "direct"), ("direct", "read")],
+            HYBRID: [("hybrid", "reuse"), ("hybrid", "whole"), ("reuse", "whole")],
+            BUFFERED: [("hybrid", "reuse")],
+        }[modes]
         for a, b in comparisons:
             ratios = [g[a, s]["goodput"] / g[b, s]["goodput"] for s in seeds]
             tails = [g[a, s]["answer_p99_us"] - g[b, s]["answer_p99_us"] for s in seeds]
@@ -160,6 +178,14 @@ def aggregate(rows, modes):
                               median_goodput_ratio=median(ratios), min_ratio=min(ratios),
                               max_ratio=max(ratios), first_higher_goodput=sum(r > 1 for r in ratios),
                               median_p99_delta_us=median(tails), first_lower_p99=sum(x < 0 for x in tails)))
+            if modes in (HYBRID, BUFFERED):
+                cur = pairs[-1]
+                cur["median_startup_goodput_ratio"] = median(
+                    g[a, s]["startup_goodput"] / g[b, s]["startup_goodput"] for s in seeds)
+                for key in STARTUP:
+                    diff = [g[a, s][key] - g[b, s][key] for s in seeds]
+                    cur["delta_" + key] = median(diff)
+                    cur["first_higher_" + key] = sum(v > 0 for v in diff)
     return summaries, pairs
 
 

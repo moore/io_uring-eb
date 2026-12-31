@@ -15,10 +15,12 @@ before its deadline.
 
 The server reads one immutable snapshot. A directory uses a resident
 hash index for 64-bit keys. A single **static LSM file** holds sorted
-tables of binary keys up to 256 bytes. By default the query thread
-searches those tables in Rust. The optional [`ebpf` Cargo feature](docs/lsm.md#choose-the-lsm-reader)
-runs the same search inside `io_uring`. Both builds use the same snapshot,
-TCP protocol, admission policy and response writers.
+runs of binary keys up to 256 bytes. At open time, choose one
+[table policy](#compare-the-same-keys-in-sorted-tables) for all the
+runs in the file. `mlock` and `warm` search in userspace Rust.
+`cold` runs the search inside `io_uring` and requires the optional
+[`ebpf` Cargo feature](docs/lsm.md#choose-the-lsm-reader). All three
+use the same snapshot format, TCP protocol, admission and writers.
 Use a trusted network. There are no online updates, replication,
 authentication or TLS.
 
@@ -69,8 +71,8 @@ unchanged while serving it. Both formats use the Linux page cache.
   boundaries. The server searches newest to oldest, comparing eight-byte
   key prefixes in 4 KiB index pages. A prefix match triggers a full key
   check. A matching tombstone stops the search and returns a miss.
-  By default the Rust reader saves one record boundary per index page
-  and one bit per row to track which records it has already populated.
+  For `warm` the Rust reader saves a record boundary per index page
+  and one bit per row to track successful whole-record reads.
 
 ```text
 TCP → receiver → admitted GETs → query worker → replies → writers → TCP
@@ -89,13 +91,13 @@ TCP → receiver → admitted GETs → query worker → replies → writers → 
    even if several arrived in one read.
 3. **Look up.** One [query worker](src/server/worker.rs) checks the
    index. For an LSM, each page or candidate read determines the next
-   step. The default worker handles these completions in userspace.
-   The eBPF build drives up to 16 admitted searches in a kernel call.
+   step. A `warm` lookup can yield while the kernel reads a new record.
+   The first reply uses those returned bytes. Repeats use mapped data.
+   With `mlock` every probe uses the locked mapping. The `cold` worker
+   drives up to 16 admitted searches in one kernel call. It reads
+   matching values into response buffers through the
+   [file ring](src/transfer.rs), as does the hash backend.
    A miss or an empty hit needs only a 13-byte reply.
-   For a nonempty hit the Rust LSM reader normally copies the value from
-   a read-only mapping into a reusable response buffer. The hash and eBPF
-   paths read it into that buffer through [the file ring](src/transfer.rs).
-   The worker can process other lookups during a read or population.
    A later miss can finish before an earlier hit.
 4. **Send.** Each connection belongs to one [writer](src/server/send.rs)
    for its lifetime. A writer can combine ready replies on one socket
@@ -183,79 +185,78 @@ Use the same `--addr` on both ends to change the address. If you change
 
 ### Compare the same keys in sorted tables
 
-After the first server exits, use the same first terminal and run
+Choose **one policy for the logical table** when you open the file.
+It covers every sorted run, from newest to oldest. To change the policy,
+restart the server with the same immutable file. Nothing is written
+to the snapshot and clients send the same GETs.
+
+| `--table-policy` | When to use it | What the server does |
+| --- | --- | --- |
+| `mlock` | The entire snapshot fits in lockable RAM. | Lock one mapping of the file before announcing readiness. Read indexes, keys and values directly from it. |
+| `warm` | Most requests revisit cached records. | Lock the indexes and build a page directory by default. Read a whole candidate through `io_uring` on its first visit, then use mmap on repeats. |
+| `cold` | You want kernel traversal for storage-heavy lookups. | Run the search in eBPF on `io_uring` and read a matching value into a reply buffer. |
+
+After the hash server exits, use the same first terminal and run
 
 ```sh
 target/release/uring-kv lsm-build "$work/menu.lsm" --tables 4
-target/release/uring-kv serve "$work/menu.lsm" --clients 10
+target/release/uring-kv serve "$work/menu.lsm" --table-policy warm --clients 10
 ```
 
 Repeat the two `get` commands and the `bench` command in the second
-terminal. They verify the same values. The new file distributes key
-`k` to table `k % 4`, starting with table zero. In the final server
-report, compare `index_pages` and `file_enters`. Nonempty values count as
-`mapped_values` when copied from a mapping or `file_reads` when read via
-the ring. The [LSM experiment](docs/lsm.md) compares one, two, four and
-eight tables with the hash index.
+terminal. The new file distributes key `k` to run `k % 4`. The startup
+JSON reports `table_policy`, `lookup` and `index`. The final counters
+distinguish first reads (`record_reads`), repeated probes
+(`record_reuses`) and replies copied from the mapping (`mapped_values`).
 
-The Rust server can also retain page boundary keys, lock just the first
-index page of each table, lock the whole index or try an unlocked cache.
-For example, after the last server exits, try one of these with the same
-file and clients.
+**Warm indexes.** `--table-policy warm` includes `--lsm-index locked`
+and `--lsm-fences`. The directory stores the minimum key of each run
+and the last full key of each index page. A GET skips runs outside
+their key range and searches at most one index page in each remaining
+run. In the [mixed workload](experiments/demand/compare/warm-redis/README.md)
+with 256 MiB of values this used 1,056 KiB of locked index pages and
+6,976 bytes of heap for the directory.
+
+If the index exceeds the process's lock limit (`ulimit -l`), startup
+fails before listening. Use `--lsm-index buffered` to read index pages
+through `io_uring` while keeping the directory. Add `--no-lsm-fences`
+to reproduce the original buffered configuration. See the
+[index options](docs/lsm.md#rust-index-options) for other memory budgets.
+
+Linux can reclaim a warm record after its first read. A later mapped
+access can then stall the query worker. The [native record study](experiments/demand/compare/records/native/README.md)
+shows how one storage miss can delay unrelated hot requests. The
+old `--lsm-records` experiments are [archived separately](experiments/demand/compare/REPRODUCE.md#native-record-comparison).
+
+**Fully locked tables.** Locking the entire `menu.lsm` snapshot
+above would exceed an 8 MiB limit. This smaller example fits.
 
 ```sh
-target/release/uring-kv serve "$work/menu.lsm" --clients 10 --lsm-fences
-target/release/uring-kv serve "$work/menu.lsm" --clients 10 --lsm-index locked
+target/release/uring-kv lsm-build "$work/small.lsm" --records 1024 --tables 4
+target/release/uring-kv serve "$work/small.lsm" --table-policy mlock
 ```
 
-The first option narrows a search to at most one index page per table.
-The second requires enough locked memory for the index. The default
-index uses buffered reads. See [index options](docs/lsm.md#rust-index-options)
-for memory requirements and [TCP and storage results](experiments/index-residency/README.md)
-for how much these choices changed latency and throughput.
+Locking must succeed before startup. The server uses a page directory
+and a single mapping, with no record history bitmap. If benchmarking
+this example, pass `--records 1024` to `bench`.
 
-The Rust LSM reader defaults to **`--lsm-records reuse`** with any index.
-On the first prefix match it submits one `MADV_POPULATE_READ` through
-`io_uring` for the entire candidate, including the key and value. After
-a successful completion, later lookups of that row check the key directly
-in the mapping. See `record_populates` and `record_reuses` in the report.
-
-Linux can reclaim the unlocked record pages. A later access can then
-block the query worker, even if the index is locked. To use separate
-buffered reads for the full key and matching value, run
+**Cold tables.** Prepare the [Linux headers, libbpf and toolchain](docs/lsm.md#choose-the-lsm-reader)
+once. The following build supports all three policies. Only `cold`
+attaches a kernel program. It requires a compatible kernel and BPF
+permissions. A missing feature or failed attachment stops startup.
 
 ```sh
-target/release/uring-kv serve "$work/menu.lsm" --clients 10 --lsm-records read
-```
-
-Use `--lsm-records populate` to request population on every matching
-prefix. Both mapped modes fall back to buffered reads if population
-fails. See the [record modes](docs/lsm.md#rust-record-options)
-and [matched measurements](experiments/demand/compare/records/README.md).
-
-On the earlier paced workload with a warm 65,536-key snapshot, eight
-tables and 128 TCP connections, `--lsm-index locked --lsm-fences --lsm-records read`
-delivered 354k replies/s within 2 ms with 820 µs answer p99. Redis
-delivered 271k/s with 1,739 µs p99 on the same host. At 20k/s Redis
-had lower p99 (160 vs 403 µs). The
-[offline comparison](experiments/index-residency/results/index.html)
-separates those native runs from cold storage tests inside KVM.
-
-Choose the LSM engine when compiling the server. The ordinary build
-needs no BPF tools. For the experimental build, first prepare the
-[Linux headers, libbpf and toolchain](docs/lsm.md#choose-the-lsm-reader).
-
-```sh
-cargo build --locked --release
 cargo build --locked --release --features ebpf --target-dir target/ebpf
+target/ebpf/release/uring-kv serve "$work/menu.lsm" --table-policy cold
 ```
 
-These commands leave two executables, `target/release/uring-kv` and
-`target/ebpf/release/uring-kv`. The same `serve` command works with either.
-The startup JSON reports `lookup` as `rust`, `ebpf` or `hash`. Loading the
-kernel program requires a compatible kernel and BPF permissions. The
-[full comparison](experiments/uring-bpf/perf/server/README.md) runs both
-binaries and Redis inside KVM without loading a program on the host.
+**Earlier measurements.** On a warm 65,536-key snapshot with eight
+runs and 128 connections, an earlier reader with locked indexes, a
+directory and split key/value reads delivered 354k replies/s within
+2 ms with 820 µs answer p99. Redis delivered 271k/s with 1,739 µs
+p99 on the same host. At 20k/s Redis had lower p99 (160 vs 403 µs).
+The [offline comparison](experiments/index-residency/results/index.html)
+separates those native runs from cold storage tests inside KVM.
 
 In the [six-second measurements](experiments/uring-bpf/perf/server/README.md#six-second-measurements)
 at 128 connections with one table, Rust returned 200k timely GETs/s,
@@ -365,8 +366,14 @@ opportunity permanently. Check `generator_late` before interpreting
 the server results, then compare `timely_offered_pct` with
 `timely_sent_pct`. A large gap means that many opportunities never
 reached the server. See the [traffic model](docs/demand.md), the
-[native loopback measurements](experiments/demand/README.md) and the
-[matched KVM comparison of mmap, eBPF and Redis](experiments/demand/compare/README.md).
+[generator measurements](experiments/demand/README.md), the
+[native comparison of warm uring-kv and Redis](experiments/demand/compare/warm-redis/README.md)
+and the [earlier KVM comparison](experiments/demand/compare/README.md).
+
+Run Rust reader comparisons on the native host. The
+[direct mmap study](experiments/demand/compare/records/native/README.md)
+compares the same keys on a warm file and with controlled storage misses.
+Reserve KVM for eBPF tests or experiments requiring privileged CPU counters.
 
 ### Read a benchmark result
 
@@ -412,7 +419,7 @@ work=$(mktemp -d target/runs.XXXXXXXX)
 printf '%s\n' '{"key":"00ff","value":"6162"}' '{"key":"01","value":"cc"}' > "$work/old"
 printf '%s\n' '{"key":"01","value":null}' '{"key":"02","value":""}' > "$work/new"
 target/release/uring-kv lsm-build "$work/db.lsm" --run "$work/new" --run "$work/old"
-target/release/uring-kv serve "$work/db.lsm" --clients 3
+target/release/uring-kv serve "$work/db.lsm" --table-policy warm --clients 3
 ```
 
 Once the server is listening, run in a second terminal

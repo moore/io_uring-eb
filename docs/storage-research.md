@@ -4,13 +4,49 @@
 [Seven earlier experiments](../experiments/read-path/README.md) ·
 [Index residency and flash results](../experiments/index-residency/README.md)
 
-**Decision.** The Rust LSM defaults to a buffered index and
-[`--lsm-records reuse`](lsm.md#rust-record-options). Repeated probes
-of a populated row bypass the file ring for the record. If Linux
-reclaims those pages, the query worker can stall on a fault. Use
-`--lsm-records read` for separate asynchronous key and value reads.
-The index policy is independent. Try the full-key page directory when
-locked memory is scarce or lock the index at startup when it fits.
+**Decision.** Choose one [table policy](lsm.md#choose-the-lsm-reader)
+explicitly when opening the snapshot. `mlock` requires the full file
+to fit in locked memory and uses direct mmap. `warm` uses one buffered
+read per new record and mapped access on repeats. It now locks the
+indexes and builds a page directory by default. Both [settings](lsm.md#rust-index-options)
+can be changed independently. `cold` uses the io_uring eBPF search. There is
+no automatic policy change. The file format is identical for all three.
+
+The [native experiment](../experiments/demand/compare/records/native/README.md)
+supports the warm path for mixed residency. With 32 connections and
+four new cold records per 1,024 requests, the hot replies had a p99
+of 115 µs with hybrid and 2,423 µs with unlocked direct mmap in the
+confirmation run. We archived `reuse` and `MADV_RANDOM` with the other
+experimental controls. These measurements do not establish a crossover
+point for a different workload or a cold-data advantage for eBPF.
+
+**Benchmark environment.** Use native Linux for storage and server
+comparisons. Reserve KVM for eBPF or explicit CPU counters that need
+guest privileges. The [native record study](../experiments/demand/compare/records/native/README.md)
+replays the saved arrival schedules on the host. Earlier KVM timings
+remain separate.
+
+## How does a warm table compare with Redis?
+
+**Result, 2026-12-31.** In the [native mixed-demand study](../experiments/demand/compare/warm-redis/README.md),
+`--table-policy warm --lsm-index locked --lsm-fences` delivered more
+timely GETs and lower reply p99 in every matched pair from 200k to
+1M scheduled GETs/s. At 700k/s, it returned 329k/s within 2 ms
+with 136 µs p99. Redis returned 268k/s with 1,835 µs p99. The
+previous default (`--lsm-index buffered --no-lsm-fences`) returned
+53k/s with 1,583 µs p99 on the same data.
+The locked index and directory removed the dependent index reads.
+At that load the generator missed over half its dispatch opportunities
+against the locked index. Use these numbers for the end-to-end
+comparison on this host. The isolated server ceiling remains open.
+
+**Why enable the directory?** In [24 follow-up pairs](../experiments/demand/compare/warm-redis/README.md#what-does-the-page-directory-change)
+with all index pages locked in both cases, the directory cut index-page visits from
+24.05 to 4.27 per GET. It used 6,976 bytes of heap for this 256 MiB
+value set. The median paired throughput change was below 0.3% in
+magnitude at all three loads. The reason to keep it is the bound of
+one candidate index page per run. The large gain over buffered reads
+comes from a comparison that changed both locking and routing.
 
 ## Can a second query worker raise timely throughput?
 
@@ -198,7 +234,7 @@ buffered read of the entire record plus a copy took 1.64 µs. With
 32 hits in flight the respective costs were 0.29, 1.12, 1.54 and
 1.01 µs. The batch spread dispatch costs over more hits.
 
-The [`reuse` mode](lsm.md#rust-record-options) avoids most repeated
+The [archived `reuse` reader](../experiments/demand/compare/records/README.md) avoided most repeated
 advice by remembering which records were populated. Each bit records
 a past success. It cannot identify later eviction. Before relying
 on this path under memory pressure, measure how a cold record affects
@@ -212,6 +248,31 @@ throughput, but its p99 exceeded that of split reads in 11 of 12
 pairs. The control assumes fixed-size values and unique prefixes.
 A general implementation would need to account for speculative
 value reads, bound scratch memory and preserve collisions and deletes.
+
+### Can a first read prepare later mapped loads?
+
+The [hybrid experiment](../experiments/demand/compare/records/hybrid/README.md)
+uses one ordinary buffered read on the first visit, serves that reply
+from the buffer and remembers the row for later mapped access. With
+eight hits in flight on a warm file it took 1.06 µs per first visit
+and 0.52 µs per second visit, compared with 2.27 and 0.30 µs for
+`reuse`. The first buffered read filled no page table entries in
+the record mapping. The first mapped access incurred the minor faults.
+By the third pass both took about 0.29 µs per hit.
+
+On a [cold guest file](../experiments/demand/compare/records/hybrid/README.md#what-happens-when-the-record-pages-start-cold)
+with 128 KiB read-ahead and 32 connections, the hybrid reduced first-pass
+p99 from 3.02 to 1.67 ms. A [repeat](../experiments/demand/compare/records/hybrid/README.md#does-the-cold-result-repeat)
+gave 3.20 and 3.06 ms. The fraction of replies over 2 ms fell in both
+boots, from 9.29% to 0.60% and from 9.69% to 2.14%. The same two
+pages took about one guest disk read with the hybrid and two with
+`MADV_RANDOM` plus population.
+The [earlier buffered index](../experiments/demand/compare/records/hybrid/README.md#warm-tcp-traffic-with-the-default-index)
+showed a trade-off on warm traffic. At 200k/s offered, the hybrid
+completed 9.4% more requests on time in the later window while answer
+p99 rose 158 µs. The experiment used fixed-size numeric records.
+The `warm` implementation now handles binary keys and variable-size
+values. It still relies on page-cache residency after the first access.
 
 ### Earlier warm throughput
 
@@ -237,6 +298,17 @@ indexes on the small warm fixture. Its writers approached saturation.
 Treat those numbers as a separate comparison on an earlier build.
 
 ### A cold lookup can delay a hot one
+
+The [native record test](../experiments/demand/compare/records/native/README.md)
+isolated record access with a locked index. When a second client
+requested a hot record about 22 µs after a cold GET, its reply came
+back first 5.0% of the time with direct mmap, 99.8% with a buffered
+first read and 99.9% with `reuse`. Hot p99 was 703, 165 and 260 µs
+respectively. At 32 connections with four new cold records per 1,024
+GETs, direct mmap had 508 late hot replies. Of these, 503 followed
+an outstanding cold GET in the same burst. The buffered first read
+had no late hot replies in that test. Previously visited pages
+remained resident. Reclamation could still stall either reuse policy.
 
 In the [two-client test](../experiments/mmap-7cddb366/RESULTS.md#one-cold-lookup-can-hold-up-another-client),
 a miss searched all eight tables just before another connection asked
@@ -447,7 +519,7 @@ index or how many storage operations disappear.
 | Other index layouts | Measure an index without prefixes, page-oriented tree layouts and fractional cascading across overlapping runs, one change at a time. Compare retained bytes, page visits and candidate reads. |
 | Hash cache over durable sorted tables | Decide whether to cache offsets or values. Measure the actual device work conditional on a cache miss and account for growth, invalidation and the combined RAM budget. Offset hits can still require a value read. |
 | Direct I/O or a kernel change | Revisit a user-owned page cache if reclaim stalls dominate. Reconsider asynchronous lock and unlock operations if measured lock management remains the limiting cost. Keep both outside the first server test. |
-| Choosing a policy per table | Use current hardware prices to compare the cost of RAM retained with the physical I/O avoided. [Gray and Putzolu’s five-minute rule](https://pages.cs.wisc.edu/~yxy/cs764-f20/papers/5-minute-rule.pdf) gives the economic model. Estimate reuse separately for indexes and values. Check dependent-read latency against the deadline independently. |
+| Recommending a table policy | Use current hardware prices to compare the cost of RAM retained with the physical I/O avoided. [Gray and Putzolu’s five-minute rule](https://pages.cs.wisc.edu/~yxy/cs764-f20/papers/5-minute-rule.pdf) gives the economic model. Estimate reuse separately for indexes and values. Check dependent-read latency against the deadline independently. |
 | Writes and MVCC | The file is an immutable read fixture. A future Borromean-backed design needs publication, version retirement and compaction rules that preserve old readers. |
 
 When adding a result, give the date, exact reader and workload, evidence

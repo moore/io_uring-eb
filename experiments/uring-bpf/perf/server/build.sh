@@ -11,8 +11,8 @@ out="$work/integrated"
 mkdir -p "$out"
 export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$root/target"
 case ${1:-} in
-    ""|--guest-only|--window-only|--layout-only) ;;
-    *) echo "Usage: $0 [--guest-only|--window-only|--layout-only]" >&2; exit 2 ;;
+    ""|--cold-init|--guest-only|--window-only|--layout-only) ;;
+    *) echo "Usage: $0 [--cold-init|--guest-only|--window-only|--layout-only]" >&2; exit 2 ;;
 esac
 build() {
     local name=$1
@@ -45,6 +45,11 @@ cp "$perf/init.rs" "$init/main.rs"
 cp "$perf/redis.rs" "$perf/cores/pmu.rs" "$here/check.rs" "$init/"
 patch -s -d "$init" -p1 < "$here/guest.patch"
 export CARGO_TARGET_DIR="$work/project/target"
+if [[ ${1:-} == --cold-init ]]; then
+    cargo build --manifest-path "$project/Cargo.toml" --offline --locked --release --bin kvm-init
+    cp "$CARGO_TARGET_DIR/release/kvm-init" "$out/cold-init"
+    exit 0
+fi
 # Repeat the sibling controls at one and three writers.
 cp -r "$init" "$project/src/bin/layout-init"
 patch -s -d "$project/src/bin/layout-init" -p1 < "$here/layout.patch"

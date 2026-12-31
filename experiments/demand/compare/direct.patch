@@ -1,0 +1,72 @@
+--- a/src/server/worker/mapped.rs
++++ b/src/server/worker/mapped.rs
+@@ -19,12 +19,16 @@
+     Populate,
+     /// Populate on first use, then trust the unlocked mapping. Reclaimed pages can stall a GET.
+     Reuse,
+-    /// Guest-only whole buffered read of a numeric fixture record.
++    /// Experiment-only whole buffered read of a numeric fixture record.
+     Whole,
+-    /// Guest-only whole read on first use, then trust the unlocked mapping.
++    /// Experiment-only whole read on first use, then trust the unlocked mapping.
+     Hybrid,
+-    /// Guest-only reuse control with the random-access hint on records alone.
++    /// Experiment-only reuse control with the random-access hint on records alone.
+     ReuseRandom,
++    /// Touch the mapped record directly, including on the first access.
++    Direct,
++    /// Same as Direct with random-access advice on the record mapping.
++    DirectRandom,
+ }
+
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+@@ -91,6 +95,7 @@
+
+ pub(super) enum RecordAccess<'a> {
+     Ready(&'a [u8]),
++    Direct(&'a [u8]),
+     Pending(usize),
+     Whole { row: usize, len: u16 },
+ }
+@@ -128,6 +133,9 @@
+         let (row, record) = state
+             .candidate_record(page, &table.ends)
+             .context("invalid candidate extent")?;
++        if matches!(self.mode, RecordMode::Direct | RecordMode::DirectRandom) {
++            return Ok(RecordAccess::Direct(self.region.bytes(record)?));
++        }
+         if table.seen.as_ref().is_some_and(|bits| bits.has(row)) {
+             return Ok(RecordAccess::Ready(self.region.bytes(record)?));
+         }
+@@ -339,7 +347,7 @@
+         if records != RecordMode::Read {
+             // SAFETY: the same immutable descriptor validated by inspect.
+             let region = unsafe { Region::map(&file, 0, header.size.try_into()?, 0)? };
+-            if records == RecordMode::ReuseRandom {
++            if matches!(records, RecordMode::ReuseRandom | RecordMode::DirectRandom) {
+                 // SAFETY: fresh, private record mapping. Do not modify the
+                 // file descriptor's readahead policy or any index mapping.
+                 let rc = unsafe {
+--- a/src/server/worker/runs.rs
++++ b/src/server/worker/runs.rs
+@@ -316,6 +316,10 @@
+                                 stats.record_pages += count as u64;
+                                 return Ok(None);
+                             }
++                            RecordAccess::Direct(bytes) => {
++                                stats.direct_candidates += 1;
++                                bytes
++                            }
+                             RecordAccess::Ready(bytes) => {
+                                 stats.record_reuses += 1;
+                                 bytes
+--- a/src/server/worker.rs
++++ b/src/server/worker.rs
+@@ -133,6 +133,7 @@
+     #[cfg(not(feature = "ebpf"))]
+     pub mapped_values: u64,
+     pub whole_values: u64,
++    pub direct_candidates: u64,
+     pub tombstones: u64,
+     pub max_reads: usize,
+     pub read_contractions: u64,

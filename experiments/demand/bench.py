@@ -66,11 +66,15 @@ def verify(d):
 
 def trial(args, model, rate, seed, client_binary):
     server, client = args.server_cpus, args.client_cpus
-    service = [BINARY, "serve", args.fixture, "--addr", "127.0.0.1:0", "--clients", str(CLIENTS),
-               "--lsm-index", "locked", "--lsm-fences", *tune.buffered_record_args(BINARY),
+    explicit = tune.accepts_table_policy(args.binary)
+    records = ["--table-policy", "warm"] if explicit else tune.buffered_record_args(args.binary)
+    service = [args.binary, "serve", args.fixture, "--addr", "127.0.0.1:0", "--clients", str(CLIENTS),
+               "--lsm-index", "locked", "--lsm-fences", *records,
                "--cpu-map", ",".join(map(str, server))]
     with tune.run(server, service) as db:
         hello = json.loads(db.stdout.readline())
+        if explicit:
+            assert hello["table_policy"] == "warm" and hello["index"]["records"] == "hybrid"
         threads = tune.ready(db, len(server), server=True)
         assert [os.sched_getaffinity(int(t.name)) for t in threads] == [{cpu} for cpu in server]
         bench = [client_binary, "bench", "--addr", hello["listen"], "--records", "65536",
@@ -88,7 +92,7 @@ def trial(args, model, rate, seed, client_binary):
         assert db.returncode == 0
     meta, *rows = map(json.loads, raw.splitlines())
     d = dict(hello=hello, server=final, client=meta, server_cpus=server, client_cpus=client,
-             kernel=os.uname().release, binary=hashlib.sha256(BINARY.read_bytes()).hexdigest(),
+             kernel=os.uname().release, binary=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
              client_binary=hashlib.sha256(client_binary.read_bytes()).hexdigest(),
              phases=[r for r in rows if r["kind"] == "phase"],
              samples=[r for r in rows if r["kind"] == "sample"])
@@ -119,7 +123,7 @@ def schedule(args):
         rng = random.Random(seed)
         for rate in rng.sample(args.rates, len(args.rates)):
             for model in rng.sample(MODELS, len(MODELS)):
-                clients = [("", BINARY)]
+                clients = [("", args.binary)]
                 if args.window_client:
                     clients.append(("-probe", args.window_client))
                     rng.shuffle(clients)
@@ -130,6 +134,8 @@ def schedule(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="New directory for logs and summary.csv")
+    parser.add_argument("--binary", type=Path, default=BINARY,
+                        help="Server and control client (default: target/release/uring-kv)")
     parser.add_argument("--fixture", type=Path, default=ROOT / "target/read-path/fixtures/n65536-t8")
     parser.add_argument("--server-cpus", type=numbers, default="0,2,4,6,8")
     parser.add_argument("--client-cpus", type=numbers, default="10,12,14,11,13,15")

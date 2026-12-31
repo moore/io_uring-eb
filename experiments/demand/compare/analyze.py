@@ -119,13 +119,13 @@ def trial(idx, d, cpu, bursts):
     return row
 
 
-def medians(rows, by_reader=False):
+def medians(rows, by_reader=False, *, arms=ARMS, metrics=METRICS):
     out = []
     for load in sorted({r["load"] for r in rows}):
-        for arm in (READERS if by_reader else ARMS):
+        for arm in (READERS if by_reader else arms):
             group = [r for r in rows if r["load"] == load and r["backend"] == arm]
             result = dict(load=load, backend=arm, schedules=len(group))
-            for k in METRICS:
+            for k in metrics:
                 result[k] = median(r[k] for r in group) if group[0][k] is not None else None
             for k in ("goodput", "timely_offered_pct", "answer_p99_us"):
                 result[k + "_min"] = min(r[k] for r in group)
@@ -134,9 +134,10 @@ def medians(rows, by_reader=False):
     return out
 
 
-def differences(rows, by_reader=False):
+def differences(rows, by_reader=False, *, comparisons=None):
     out = []
-    comparisons = (("mmap", "Redis"), ("mmap", "eBPF"), ("eBPF", "Redis"))
+    if comparisons is None:
+        comparisons = (("mmap", "Redis"), ("mmap", "eBPF"), ("eBPF", "Redis"))
     if by_reader:
         comparisons = (("locked", "buffered"), ("locked-directory", "buffered-directory"),
                        ("locked-directory", "locked"), ("buffered-directory", "buffered"),
@@ -179,12 +180,12 @@ def collect_periods(bins, row, periods):
         counts["timeouts"] += bins["timeouts"][i]
 
 
-def period_summary(periods, rows):
+def period_summary(periods, rows, *, arms=ARMS):
     # Pool equal-length phases, so the three contributions sum to the
     # arithmetic mean goodput. The main summary reports medians instead.
     results = []
     for load in sorted({r["load"] for r in rows}):
-        for arm in ARMS:
+        for arm in arms:
             cases = [r for r in rows if r["load"] == load and r["backend"] == arm]
             duration = sum(r["ms"] for r in cases)
             total = Counter()

@@ -13,6 +13,8 @@ RATES = (100000, 200000, 700000, 1000000)
 MODES = ("read", "populate", "reuse")
 DIAGNOSTICS = ("read", "forced", "populate", "inline", "direct")
 WHOLE = ("read", "whole", "populate")
+HYBRID = ("reuse", "hybrid", "whole")
+BUFFERED = ("buffered-reuse", "buffered-hybrid")
 
 
 def suite_option(parser):
@@ -21,21 +23,27 @@ def suite_option(parser):
                        help="Isolate worker dispatch in the lab build")
     group.add_argument("--whole", action="store_const", dest="modes", const=WHOLE,
                        help="Compare one buffered read of a known numeric fixture record")
+    group.add_argument("--hybrid", action="store_const", dest="modes", const=HYBRID,
+                       help="Compare whole-read then mmap against populate then mmap and always reading")
+    group.add_argument("--buffered", action="store_const", dest="modes", const=BUFFERED,
+                       help="Compare the two reuse strategies with default buffered indexes and no directory")
     parser.set_defaults(modes=MODES)
 
 
 def cases(trace=False, modes=MODES):
     # Balance both position and immediate predecessor at each load.
     tests = []
-    rates = {MODES: RATES, DIAGNOSTICS: (100000, 700000), WHOLE: RATES[:3]}[modes]
+    rates = {MODES: RATES, DIAGNOSTICS: (100000, 700000), WHOLE: RATES[:3], HYBRID: RATES,
+             BUFFERED: (20000, 50000, 200000)}[modes]
     if trace:
-        rates = (700000,)
+        rates = (200000,) if modes == BUFFERED else (700000,)
     if modes == DIAGNOSTICS:
         orders = [tuple(DIAGNOSTICS[(offset + i) % 5] for i in order)
                   for offset in range(5)
                   for order in ((0, 1, -1, 2, -2), (-2, 2, -1, 1, 0))]
     else:
-        orders = list(itertools.permutations(modes)) * 2
+        orders = list(itertools.permutations(modes))
+        orders *= 12 // len(orders)
     order = {rate: orders.copy() for rate in rates}
     for rate in rates:
         random.Random(rate + 607).shuffle(order[rate])

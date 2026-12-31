@@ -1,37 +1,73 @@
 --- a/src/server/worker/mapped.rs
 +++ b/src/server/worker/mapped.rs
-@@ -19,6 +19,8 @@
+@@ -19,6 +19,10 @@
      Populate,
      /// Populate on first use, then trust the unlocked mapping. Reclaimed pages can stall a GET.
      Reuse,
 +    /// Guest-only whole buffered read of a numeric fixture record.
 +    Whole,
++    /// Guest-only whole read on first use, then trust the unlocked mapping.
++    Hybrid,
  }
 
  #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
-@@ -86,6 +88,7 @@
+@@ -86,6 +90,7 @@
  pub(super) enum RecordAccess<'a> {
      Ready(&'a [u8]),
      Pending(usize),
-+    Whole(u16),
++    Whole { row: usize, len: u16 },
  }
 
  pub(in crate::server) struct RecordAdvice {
-@@ -121,6 +124,11 @@
-         let (row, record) = state
-             .candidate_record(page, &table.ends)
-             .context("invalid candidate extent")?;
-+        if self.mode == RecordMode::Whole {
-+            // Same validated extent. Never touch the record mapping in this arm.
-+            ensure!(record.len == 4112, "expected 4 KiB numeric fixture");
-+            return Ok(RecordAccess::Whole(record.len.try_into()?));
-+        }
+@@ -124,6 +129,13 @@
          if table.seen.as_ref().is_some_and(|bits| bits.has(row)) {
              return Ok(RecordAccess::Ready(self.region.bytes(record)?));
          }
++        if matches!(self.mode, RecordMode::Whole | RecordMode::Hybrid) {
++            ensure!(record.len == 4112, "expected 4 KiB numeric fixture");
++            return Ok(RecordAccess::Whole {
++                row,
++                len: record.len.try_into()?,
++            });
++        }
+         let range = self.region.range(record)?;
+         let start = range.start / PAGE * PAGE;
+         let len = range.end - start;
+@@ -144,6 +156,14 @@
+             )?;
+         }
+         Ok(RecordAccess::Pending(len.div_ceil(PAGE)))
++    }
++
++    // Mark only after a successful whole read and an exact key check.
++    // Multiple in-flight first reads of the same row may finish independently.
++    pub(super) fn read_complete(&mut self, table: usize, row: usize) {
++        if let Some(bits) = &mut self.tables[table].seen {
++            bits.set(row);
++        }
+     }
+
+     pub(super) fn value(&self, record: Record) -> Result<&[u8]> {
+@@ -291,7 +311,7 @@
+                 if records != RecordMode::Read {
+                     record_tables.push(RecordTable {
+                         ends: Vec::with_capacity(lsm_reader::pages(table.rows) as usize),
+-                        seen: (records == RecordMode::Reuse)
++                        seen: matches!(records, RecordMode::Reuse | RecordMode::Hybrid)
+                             .then(|| Bits::new(table.rows as usize)),
+                     });
+                 }
 --- a/src/server/worker/runs.rs
 +++ b/src/server/worker/runs.rs
-@@ -62,6 +62,7 @@
+@@ -21,6 +21,7 @@
+     scratch: Scratch,
+     // Retain a page identity, never a slice, across full-key reads.
+     mapped: Option<Page>,
++    whole_row: Option<usize>,
+ }
+
+ impl Scratch {
+@@ -62,6 +63,7 @@
      pub(super) pages: Pages,
      active: Slab<Lookup>,
      spare: Vec<Scratch>,
@@ -39,7 +75,7 @@
      // Already resolved hits retain their read slot while waiting for a
      // response buffer. They never need to restart a binary search.
      pub(super) ready: VecDeque<(Job, Payload)>,
-@@ -74,6 +75,7 @@
+@@ -74,6 +76,7 @@
              pages,
              active: Slab::new(),
              spare: Vec::new(),
@@ -47,13 +83,23 @@
              ready: VecDeque::new(),
          }
      }
-@@ -157,6 +159,21 @@
+@@ -93,6 +96,7 @@
+             state: Search::new(self.file),
+             scratch,
+             mapped: None,
++            whole_row: None,
+         });
+         stats.searches += 1;
+         stats.max_searches = stats.max_searches.max(self.active.len());
+@@ -157,6 +161,28 @@
              return Ok(Some((self.release(slot), End::Disconnected)));
          }
          let page = q.scratch.index_page(&self.pages, q.mapped)?;
-+        if let Action::ReadKey { offset, .. } = q.state.action()
-+            && q.scratch.key.len() == 4112
-+        {
++        if let Some(row) = q.whole_row.take() {
++            let Action::ReadKey { offset, .. } = q.state.action() else {
++                bail!("whole completion without a candidate")
++            };
++            let table = q.state.ordinal();
 +            let Action::Found(record) =
 +                q.state
 +                    .resume_record(q.job.key.bytes(), page, &q.scratch.key)
@@ -61,6 +107,11 @@
 +                bail!("expected exact numeric fixture hit");
 +            };
 +            anyhow::ensure!(record.offset == offset + 16 && record.len == 4096);
++            self.pages
++                .records
++                .as_mut()
++                .context("whole read without records")?
++                .read_complete(table, row);
 +            let bytes = mem::take(&mut q.scratch.key);
 +            let job = self.release(slot);
 +            self.ready.push_back((job, Payload::Whole(bytes)));
@@ -69,16 +120,17 @@
          q.state.resume(q.job.key.bytes(), page, &q.scratch.key);
          self.advance(slot, io, stats, None)
      }
-@@ -275,6 +292,15 @@
+@@ -275,6 +301,16 @@
                      } else {
                          stats.key_reads += 1;
                          match records.access(io, slot, &q.state, page)? {
-+                            RecordAccess::Whole(n) => {
++                            RecordAccess::Whole { row, len } => {
++                                q.whole_row = Some(row);
 +                                // A spare is returned when the reply has a credit.
 +                                if let Some(buf) = self.whole_free.pop() {
 +                                    q.scratch.key = buf;
 +                                }
-+                                q.read_key(slot, io, offset, n)?;
++                                q.read_key(slot, io, offset, len)?;
 +                                stats.file_reads += 1;
 +                                return Ok(None);
 +                            }

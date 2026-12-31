@@ -23,6 +23,7 @@ const PAGES: usize = 1 + 8 * TABLE;
 const MISS: u64 = 65536;
 const FRAME: usize = 13 + PAGE;
 const SERVER: &[usize] = &[0, 2, 4, 6, 8];
+const READAHEAD: &str = "/sys/class/block/vda/queue/read_ahead_kb";
 
 fn mount_disk() -> Result<()> {
     let dev = "/sys/class/block/vda/dev";
@@ -77,8 +78,8 @@ fn device() -> Result<[u64; 2]> {
     }
 }
 
-fn faults(tid: u32) -> Result<[u64; 2]> {
-    let s = fs::read_to_string(format!("/proc/{tid}/stat"))?;
+fn faults(path: &str) -> Result<[u64; 2]> {
+    let s = fs::read_to_string(path)?;
     let fields: Vec<_> = s
         .rsplit_once(')')
         .context("stat")?
@@ -126,6 +127,20 @@ impl Monitor {
             .sum();
         let first = count(&bits[1..1 + INDEX + 2]);
         Ok([count(&bits), index, first])
+    }
+
+    // Each numeric fixture row spans two pages. Count exactly how many
+    // of those pages are already cached before issuing its burst.
+    fn record_pages(&self, key: u64) -> Result<usize> {
+        let k = key as usize;
+        ensure!(k < MISS as usize);
+        let p = 1 + (k % 8) * TABLE + INDEX + (k / 8) * (PAGE + 16) / PAGE;
+        let mut bits = [0u8; 2];
+        // SAFETY: both pages are in this validated file mapping.
+        ensure!(
+            unsafe { libc::mincore(self.addr.add(p * PAGE), 2 * PAGE, bits.as_mut_ptr()) } == 0
+        );
+        Ok(bits.iter().filter(|v| **v & 1 != 0).count())
     }
 
     fn drop_pages(&self, off: usize, len: usize) -> Result<()> {
@@ -357,6 +372,39 @@ fn keys(seed: u64) -> Vec<u64> {
     v
 }
 
+// Reset once per server. The second and third passes deliberately retain
+// the first pass's bitmap, file cache and page tables. Only burst() is timed.
+fn record_pass(
+    m: &Monitor,
+    query_stat: &str,
+    process_stat: &str,
+    sockets: &mut [TcpStream],
+    keys: &[u64],
+    id: &mut u64,
+) -> Result<Value> {
+    let mut ns = Vec::with_capacity(keys.len());
+    let mut cached = [0usize; 3];
+    let mut span = Vec::new();
+    let [ops, sectors] = device()?;
+    let [minor, major] = faults(query_stat)?;
+    let [proc_minor, proc_major] = faults(process_stat)?;
+    for batch in keys.chunks_exact(sockets.len()) {
+        for key in batch {
+            cached[m.record_pages(*key)?] += 1;
+        }
+        let (issued, elapsed) = burst(sockets, batch, *id, 0)?;
+        *id += batch.len() as u64;
+        span.push(issued[batch.len() - 1] - issued[0]);
+        ns.extend(elapsed);
+    }
+    let [mi, ma] = faults(query_stat)?;
+    let [proc_mi, proc_ma] = faults(process_stat)?;
+    let [op, se] = device()?;
+    Ok(json!({"cached":cached, "ops":op-ops, "sectors":se-sectors,
+        "minor":mi-minor, "major":ma-major, "process_minor":proc_mi-proc_minor,
+        "process_major":proc_ma-proc_major, "ns":ns, "issue_span_ns":span}))
+}
+
 fn trial(c: &Value, m: &Monitor) -> Result<Value> {
     let mode = c["mode"].as_str().context("mode")?;
     let state = c["state"].as_str().context("state")?;
@@ -364,6 +412,7 @@ fn trial(c: &Value, m: &Monitor) -> Result<Value> {
     let width = c["width"].as_u64().context("width")? as usize;
     let count = c["bursts"].as_u64().context("bursts")? as usize;
     let seed = c["seed"].as_u64().context("seed")?;
+    let records = c.get("record_mode").and_then(Value::as_str);
     let mut cmd = program(
         if mode == "ebpf" {
             "/uring-ebpf"
@@ -397,6 +446,10 @@ fn trial(c: &Value, m: &Monitor) -> Result<Value> {
         "buffered" | "ebpf" => {}
         _ => anyhow::bail!("unknown mode"),
     }
+    if let Some(reader) = records {
+        ensure!(mode == "locked" && !paired && count * width <= MISS as usize);
+        cmd.args(["--lsm-fences", "--lsm-records", reader]);
+    }
     let mut server = cmd.spawn()?;
     let pid = server.id();
     let mut out = BufReader::new(server.stdout.take().context("stdout")?);
@@ -418,6 +471,8 @@ fn trial(c: &Value, m: &Monitor) -> Result<Value> {
         }
     }
     let tid = tid.context("query thread")?;
+    let query_stat = format!("/proc/{pid}/task/{tid}/stat");
+    let process_stat = format!("/proc/{pid}/stat");
     if state != "cold" {
         // Read the guest file explicitly, separately from server validation.
         let mut file = File::open(DB)?;
@@ -433,10 +488,36 @@ fn trial(c: &Value, m: &Monitor) -> Result<Value> {
         }
     }
     for _ in 0..24 {
-        burst(&mut sockets, &[0], id, 0)?;
+        // A range miss warms the TCP path without setting a record bit.
+        let key = if records.is_some() { MISS } else { 0 };
+        burst(&mut sockets, &[key], id, 0)?;
         id += 1;
     }
     let primers = id - 1;
+    if records.is_some() {
+        let readahead_kib = fs::read_to_string(READAHEAD)?.trim().parse::<u64>()?;
+        let before = m.prepare(state, mode, pid)?;
+        let random = keys(seed);
+        let batch = &random[..count * width];
+        let mut passes = Vec::new();
+        for _ in 0..3 {
+            passes.push(record_pass(
+                m,
+                &query_stat,
+                &process_stat,
+                &mut sockets,
+                batch,
+                &mut id,
+            )?);
+        }
+        drop(sockets);
+        let result: Value = serde_json::from_reader(out)?;
+        ensure!(server.wait()?.success() && result["stats"]["completed"] == id - 1);
+        return Ok(
+            json!({"config":c, "hello":hello, "server":result, "primers":primers,
+            "read_ahead_kib":readahead_kib, "before":before, "keys":batch, "passes":passes}),
+        );
+    }
     let (residency, gap_ns) = match state {
         "gap19" => ("known", 19_000),
         "gap500" => ("known", 500_000),
@@ -452,10 +533,10 @@ fn trial(c: &Value, m: &Monitor) -> Result<Value> {
         };
         let before = m.prepare(residency, mode, pid)?;
         let [ops, sectors] = device()?;
-        let [minor, major] = faults(tid)?;
+        let [minor, major] = faults(&query_stat)?;
         let (issued, ns) = burst(&mut sockets, batch, id, gap_ns)?;
         id += width as u64;
-        let [mi, ma] = faults(tid)?;
+        let [mi, ma] = faults(&query_stat)?;
         let [op, se] = device()?;
         let after = m.residency()?;
         rows.push(json!({"before":before,"after":after,"ops":op-ops,
@@ -471,8 +552,19 @@ fn run() -> Result<()> {
     setup()?;
     mount_disk()?;
     pin(0, &[10])?;
-    let m = Monitor::open()?;
     let plan: Vec<Value> = serde_json::from_slice(&fs::read("/ukv-plan.json")?)?;
+    if let Some(kib) = plan.first().and_then(|c| c["guest_readahead_kib"].as_u64()) {
+        // Guest PID 1, after mount_disk verified the private read-only vda.
+        // Set this before opening any file handles for validation or queries.
+        ensure!(std::process::id() == 1 && kib <= 16384 && kib.is_multiple_of(4));
+        ensure!(
+            plan.iter()
+                .all(|c| c["record_mode"].is_string() && c["guest_readahead_kib"] == kib)
+        );
+        fs::write(READAHEAD, format!("{kib}\n"))?;
+        ensure!(fs::read_to_string(READAHEAD)?.trim().parse::<u64>()? == kib);
+    }
+    let m = Monitor::open()?;
     let mut isolated = false;
     for (i, c) in plan.iter().enumerate() {
         println!("UKV_START {i} {} {}", c["mode"], c["state"]);

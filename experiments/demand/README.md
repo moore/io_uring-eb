@@ -129,12 +129,17 @@ to decide when to allow growth despite a long mean inter-arrival time.
 Run from the repository root with loopback, `io_uring`, at least 1,056 KiB
 of available locked memory and the indicated CPU IDs. Choose fresh output
 paths. Substitute `--server-cpus` and `--client-cpus` for another machine.
+Use the archived binary for the split reads in this study. Omitting
+`--binary` runs today's `target/release/uring-kv` with `--table-policy warm`,
+locked indexes and a page directory. Its hybrid record reads change
+the workload on the file ring.
 
 ```sh
-cargo build --release --locked
-target/release/uring-kv lsm-build target/demand.lsm \
+bash experiments/demand/compare/build.sh --baseline
+baseline=target/demand-comparison/bin/baseline
+"$baseline" lsm-build target/demand.lsm \
   --tables 8 --records 65536 --bytes 4096
-python3 experiments/demand/bench.py target/demand-run --fixture target/demand.lsm
+python3 experiments/demand/bench.py target/demand-run --binary "$baseline" --fixture target/demand.lsm
 python3 experiments/demand/report.py target/demand-run
 ```
 
@@ -151,10 +156,10 @@ directory. Both arms use the original server.
 
 ```sh
 mkdir target/demand-window-source
-cp -r Cargo.toml Cargo.lock build.rs src lsm-reader target/demand-window-source/
+git archive 9a62a61 Cargo.toml Cargo.lock src lsm-reader | tar -x -C target/demand-window-source
 sed -i 's/self.limit < self.ceiling \&\& period < deadline/self.limit < self.ceiling/' \
   target/demand-window-source/src/client/adaptive.rs
 cargo build --release --locked --manifest-path target/demand-window-source/Cargo.toml
-python3 experiments/demand/bench.py target/demand-window --fixture target/demand.lsm \
+python3 experiments/demand/bench.py target/demand-window --binary "$baseline" --fixture target/demand.lsm \
   --rates 50000 --window-client target/demand-window-source/target/release/uring-kv
 ```

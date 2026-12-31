@@ -44,27 +44,38 @@ use worker::{Index, Worker};
 const BATCH: usize = 64;
 const READ_CAPACITY: usize = 4096;
 
+/// Chosen when opening one logical table, including every run in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum TablePolicy {
+    /// Lock the entire snapshot before serving, then read directly through mmap.
+    Mlock,
+    /// Lock indexes and build a page directory by default. Read new records through io_uring and use mmap on repeats.
+    Warm,
+    /// Run the lookup in the io_uring eBPF program (requires the ebpf feature).
+    Cold,
+}
+
 #[derive(Args, Debug)]
 pub struct Config {
     /// Hash fixture directory or immutable LSM file.
     #[arg(value_name = "SNAPSHOT")]
     pub dir: PathBuf,
-    /// LSM index access. Mapped modes require an immutable snapshot.
-    #[cfg(not(feature = "ebpf"))]
-    #[arg(long, value_enum, default_value_t = worker::IndexMode::Buffered)]
-    lsm_index: worker::IndexMode,
-    /// Eligibility limit in 4 KiB pages for the unlocked advisory cache. Required for advisory.
-    #[cfg(not(feature = "ebpf"))]
+    /// Required for an LSM file. Applies to all runs. Omit for a hash fixture.
+    #[arg(long, value_enum)]
+    table_policy: Option<TablePolicy>,
+    /// Warm tables only. Defaults to locked. Use buffered to avoid locking index pages.
+    #[arg(long, value_enum)]
+    lsm_index: Option<worker::IndexMode>,
+    /// Warm advisory index only. Eligibility limit in 4 KiB pages.
     #[arg(long)]
     index_pages: Option<std::num::NonZeroUsize>,
-    /// Retain full page boundary keys at validation to select at most one page per table.
-    #[cfg(not(feature = "ebpf"))]
+    /// Warm tables only. Keep full boundary keys to select at most one index page per run (default).
     #[arg(long)]
     lsm_fences: bool,
-    /// How to fetch LSM records. Defaults to reuse. Mapped records require an immutable file.
-    #[cfg(not(feature = "ebpf"))]
-    #[arg(long, value_enum)]
-    lsm_records: Option<worker::RecordMode>,
+    /// Warm tables only. Skip the page directory and search each run's index directly.
+    #[arg(long, conflicts_with = "lsm_fences")]
+    no_lsm_fences: bool,
     #[arg(long, default_value = "127.0.0.1:7070")]
     addr: SocketAddr,
     /// Exit once this many accepted connections have disconnected and drained.
@@ -85,6 +96,15 @@ pub struct Config {
     /// Memory budget in bytes for the pooled full response frames.
     #[arg(long, default_value_t = 67_108_864)]
     outbound: usize,
+}
+
+impl Config {
+    fn has_index_options(&self) -> bool {
+        self.lsm_index.is_some()
+            || self.index_pages.is_some()
+            || self.lsm_fences
+            || self.no_lsm_fences
+    }
 }
 
 struct Peer {
@@ -216,16 +236,19 @@ impl Server {
             map.prepare()?;
         }
         let (data, index, largest, tables) = if cfg.dir.is_file() {
-            let (file, h, index) = Index::lsm(&cfg)?;
+            let policy = cfg
+                .table_policy
+                .context("an LSM file requires --table-policy mlock, warm or cold")?;
+            ensure!(
+                policy == TablePolicy::Warm || !cfg.has_index_options(),
+                "--lsm-index, --lsm-fences, --no-lsm-fences and --index-pages require --table-policy warm"
+            );
+            let (file, h, index) = Index::lsm(&cfg, policy)?;
             (file, index, h.max_value as usize, h.tables)
         } else {
-            #[cfg(not(feature = "ebpf"))]
             ensure!(
-                cfg.lsm_index == worker::IndexMode::Buffered
-                    && cfg.index_pages.is_none()
-                    && !cfg.lsm_fences
-                    && matches!(cfg.lsm_records, None | Some(worker::RecordMode::Read)),
-                "index and record options require an LSM file"
+                cfg.table_policy.is_none() && !cfg.has_index_options(),
+                "--table-policy and index options require an LSM file"
             );
             let Snapshot { data, index } = Snapshot::open(&cfg.dir)?;
             let largest = index.values().map(|r| r.len as usize).max().unwrap_or(0);
@@ -292,6 +315,8 @@ impl Server {
     fn run(mut self) -> Result<Stats> {
         let shared = &self.shared;
         let index_info = self.worker.index.info();
+        let lookup = self.worker.index.engine();
+        let policy = self.worker.index.policy();
         thread::scope(|scope| -> Result<()> {
             let stop = StopOnExit(shared);
             let count = self.writers.len() + 1;
@@ -342,7 +367,8 @@ impl Server {
             let result = if reports.iter().count() == count {
                 let hello = serde_json::json!({
                     "listen": self.front.listener.local_addr()?,
-                    "lookup": if self.front.plan.lsm_tables == 0 { "hash" } else { worker::ENGINE },
+                    "lookup": lookup,
+                    "table_policy": policy,
                     "index": index_info,
                     "fixed_file": true,
                     "tuning": self.front.plan

@@ -1,0 +1,11 @@
+{
+  "schedules": 120,
+  "unique_measurement_offers": 81322467,
+  "trials": 360,
+  "verified_across_both_phases": 183396771,
+  "measured_verified": 94821298,
+  "measured_timely": 94663702,
+  "measured_unanswered": 283773,
+  "sampled_server_read_bytes": 0,
+  "sampled_main_or_query_major_faults": 0
+}

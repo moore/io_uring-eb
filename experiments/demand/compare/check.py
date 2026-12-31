@@ -47,12 +47,14 @@ def check_server(d, client, sent):
     assert s["file_reads"] + s.get("mapped_values", 0) == client["verified_hits"]
     assert d["server"]["admission"]["retired"] == s["completed"]
     if mode == "rust":
-        name = d["config"]["name"]
-        if name.removeprefix("trace-") not in ("populate", "reuse", "inline", "direct", "whole"):
-            assert h["index"].get("records", "read") == "read"
+        name = d["config"]["name"].removeprefix("trace-")
+        reader = name.removeprefix("buffered-").removesuffix("-no-fences")
+        if reader not in ("populate", "reuse", "inline", "direct", "whole", "hybrid"):
+            reader = "read"
+        assert h["index"].get("records", "read") == reader
         locked = not name.startswith("buffered")
         directory = (name.startswith("combined-") or name.endswith("-directory")
-                     or name.removeprefix("trace-") in ("read", "populate", "reuse", "forced", "inline", "direct", "whole")
+                     or name in ("read", "populate", "reuse", "forced", "inline", "direct", "whole", "hybrid")
                      or name in ("original", "paced", "poisson", "combined"))
         assert h["index"]["mode"] == ("locked" if locked else "buffered")
         # The 65,536-key fixture has the same eight tables and page boundaries in every trial.

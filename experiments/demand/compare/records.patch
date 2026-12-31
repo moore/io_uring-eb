@@ -27,7 +27,7 @@
  }
 
  fn kv(cpus: &'static [usize]) -> Command {
-@@ -218,9 +236,13 @@
+@@ -218,9 +236,18 @@
          "700",
      ]);
 -    check::options(c, &mut cmd, "read")?;
@@ -36,12 +36,17 @@
 -    }
 +    ensure!(c.mode == "rust", "expected Rust record comparison");
 +    let records = c.name.strip_prefix("trace-").unwrap_or(&c.name);
++    let records = if let Some(mode) = records.strip_prefix("buffered-") {
++        mode
++    } else {
++        cmd.args(["--lsm-index", "locked", "--lsm-fences"]);
++        records
++    };
 +    let records = if records == "forced" {
 +        cmd.env("UKV_FORCE_KEY", "1");
 +        "read"
 +    } else { records };
 +    check::options(c, &mut cmd, records)?;
-+    cmd.args(["--lsm-index", "locked", "--lsm-fences"]);
      let mut srv = cmd.spawn().context("serve")?;
      let mut server = BufReader::new(srv.stdout.take().unwrap()).lines();
      let hello: Value = serde_json::from_str(&server.next().context("missing ready")??)?;

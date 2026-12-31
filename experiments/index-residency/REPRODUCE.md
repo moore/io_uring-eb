@@ -38,6 +38,11 @@ binaries, private snapshots, device images and kernels.
 
 ## Before collecting fresh results
 
+The benchmark uses the split record reads from before `--table-policy`.
+Run the historical server builds and guest overlays below in a checkout
+of `9a62a61`. The [current warm policy](../../docs/lsm.md#choose-the-lsm-reader)
+retains the index options and changes how records are read.
+
 These are machine-specific experiments. Review the CPU IDs first.
 The measurements use a Ryzen 9 5900HX with 16 logical CPUs, adjacent
 SMT siblings, kernel 7.3.0-27-generic and local ext4 on NVMe. The server

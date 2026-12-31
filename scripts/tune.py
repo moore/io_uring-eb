@@ -441,6 +441,8 @@ def check_file_reads(config, plan, s, hits):
     check(s["key_reads"] == (hits if tables else 0) and s["tombstones"] == 0,
           "numeric key comparisons")
     check(s["searches"] <= s["tables_visited"] <= tables * s["searches"], "table visits")
+    policy = config.get("table_policy")
+    # Older trials omitted both labels for buffered indexes without a directory.
     fences = config.get("lsm_fences", False)
     if fences:
         check(s["index_pages"] + s["range_skips"] == s["tables_visited"] and
@@ -465,7 +467,7 @@ def check_file_reads(config, plan, s, hits):
             check(mode in expected and mapped == expected[mode], "direct index access count")
         check(s.get("advice_sqes", 0) == s.get("advice_cqes", 0) == 0, "unexpected advice")
     check(int(bool(s["searches"])) <= s["max_searches"] <= s["searches"] and
-          (selective or mapped or fences or s["max_searches"] <= s["max_reads"]),
+          (policy == "cold" or selective or mapped or fences or s["max_searches"] <= s["max_reads"]),
           "active searches")
     if tables and config["case"][4] == 1:
         # The generator always misses just above the largest key. After
@@ -475,6 +477,34 @@ def check_file_reads(config, plan, s, hits):
         visits = 0 if fences else sum(pages.bit_length() for pages in page_counts)
         check(not hits and s["tables_visited"] == s["completed"] * tables and
               s["index_pages"] == s["completed"] * visits, "all-miss traversal")
+    if policy:
+        check(tables and policy in ("mlock", "warm", "cold"), "invalid LSM table policy")
+        size = config["case"][3]
+        if policy == "cold":
+            check(s["bpf_jit_bytes"] > 0
+                  and s["bpf_enters"] <= s["searches"] <= s["max_searches"] * s["bpf_enters"]
+                  and not (s["record_reads"] or s["record_reuses"] or s["direct_candidates"]
+                           or s["whole_values"] or s["mapped_values"])
+                  and s["file_bytes"] == size * hits and s["file_reads"] == (hits if size else 0),
+                  "cold lookup accounting")
+            logical = s["file_reads"]
+        else:
+            reads = s["record_reads"]
+            check(not (s.get("bpf_enters") or s.get("bpf_jit_bytes"))
+                  and s["whole_values"] == (reads if size else 0)
+                  and s["file_reads"] == s["whole_values"], "whole record payload accounting")
+            if policy == "mlock":
+                check(s["direct_candidates"] == hits and not (reads or s["record_reuses"])
+                      and mapped == s["index_pages"], "mlock lookup accounting")
+            else:
+                check(reads + s["record_reuses"] == hits and not s["direct_candidates"],
+                      "warm lookup accounting")
+            logical = s["index_pages"] - mapped + reads
+            check(s["file_bytes"] == reads * (16 + size) + (s["index_pages"] - mapped) * 4096,
+                  "whole record bytes")
+        check(logical <= s["file_sqes"] == s["file_cqes"] and
+              bool(logical + s["advice_sqes"]) == bool(s["file_enters"]), "table ring accounting")
+        return
     logical = s["file_reads"] + s["index_pages"] - mapped + s["key_reads"]
     check(logical <= s["file_sqes"] == s["file_cqes"] and
           bool(logical + s.get("advice_sqes", 0)) == bool(s["file_enters"]), "file ring accounting")
@@ -504,7 +534,13 @@ def validate(d):
     check(sum(p["sent"] for p in phases) == s["received"] == sum(c["sent_per_stream"]), "sent")
     check(s["completed"] == s["admitted"] == a["retired"] ==
           c["verified_hits"] + c["verified_misses"], "lost reply")
-    check(s["file_reads"] == (c["verified_hits"] if size else 0), "read count")
+    check(d["hello"].get("table_policy") == d["config"].get("table_policy"), "wrong table policy")
+    if d["config"].get("table_policy") in ("warm", "mlock"):
+        index = d["hello"]["index"]
+        check(index["mode"] == d["config"].get("lsm_index", "buffered") and
+              bool(index["fence_bytes"]) == d["config"].get("lsm_fences", False),
+              "wrong index mode or page directory")
+    check(s["file_reads"] + s.get("mapped_values", 0) == (c["verified_hits"] if size else 0), "read count")
     check_file_reads(d["config"], plan, s, c["verified_hits"])
     check(s["rejected_full"] + s["expired_on_arrival"] == c["unanswered"] ==
           sum(p["unanswered"] for p in phases), "unanswered")
@@ -557,6 +593,8 @@ def trial(config, client, binary, fixture):
     opts = config["options"]
     cmd = [binary, "serve", fixture, "--addr", "127.0.0.1:0", "--clients", str(n),
            "--target-us", str(target), *config.get("common", []), *opts]
+    if "table_policy" in config:
+        cmd.extend(["--table-policy", config["table_policy"]])
     if "cpu_map" in config:
         cmd.extend(["--cpu-map", config["cpu_map"]])
     if config["name"] in EVICT_MIB:
@@ -735,10 +773,20 @@ def signature(file):
 
 
 @cache
+def serve_help(binary):
+    return subprocess.check_output([binary, "serve", "--help"], text=True)
+
+
+def accepts_table_policy(binary):
+    return "--table-policy" in serve_help(binary)
+
+
 def buffered_record_args(binary):
-    """Keep the split-read baseline across releases that changed the LSM default."""
-    help_text = subprocess.check_output([binary, "serve", "--help"], text=True)
-    return ("--lsm-records", "read") if "--lsm-records" in help_text else ()
+    """Keep historical split-read controls from silently switching readers."""
+    check(not accepts_table_policy(binary),
+          "split reads require the archived executable. Run bash experiments/demand/compare/build.sh "
+          "--baseline and use target/demand-comparison/bin/baseline")
+    return ("--lsm-records", "read") if "--lsm-records" in serve_help(binary) else ()
 
 
 def variants(values):

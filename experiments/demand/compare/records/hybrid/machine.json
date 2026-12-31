@@ -1,0 +1,62 @@
+{
+  "host": "7.3.0-27-generic",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "siblings": [
+    "0-1",
+    "0-1",
+    "2-3",
+    "2-3",
+    "4-5",
+    "4-5",
+    "6-7",
+    "6-7",
+    "8-9",
+    "8-9",
+    "10-11",
+    "10-11",
+    "12-13",
+    "12-13",
+    "14-15",
+    "14-15"
+  ],
+  "kernel": "vmlinuz-7.3.0-27-generic",
+  "kernel_sha256": "7b43eb2b49e96c2add0de354aa6b63b8fc4ecee5a9a44faa1378322e6915223e",
+  "files": {
+    "/uring-kv": "517a0472a04cdaee797cfd96a9df7695bc0fd0bc47e04709ef90498ab87dd43f",
+    "/uring-ebpf": "faa15fb39bf0693a43c1ba2ba5b367eed254b77add98101b1b0f74d9ea56a9bf",
+    "/uring-kv-test": "01c00e0aef9e095160eed6a6cad556f6446a14a7e895d0c9ea15a88c0fc60ee0",
+    "/uring-ebpf-test": "ec3ddf92dd2160bbb717df876f693cc586f1689c3d2d7f6f6615b2724542345e",
+    "/init": "e8e8382440833f0eda48cd73b061c811c87a8455abee9a32c99859aa3b323567",
+    "/ukv-plan.json": "ca7941ca44a41980140bd957d43ec54ede8ada55fbf2b3700a3657d4602b53bc",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1": "a1e90d180188096c5de561b8d1358ed345f096872f3a8411024997b80b5e75a0",
+    "/lib/x86_64-linux-gnu/libm.so.6": "beb48d7b639d2cb1191243e3adc12beab771a03574877898b604b11a0584d3e7",
+    "/lib/x86_64-linux-gnu/libc.so.6": "f2f590ee5f77b622da2e0ed822a14442c9429b388e8a75c916be301327167f4f",
+    "/lib64/ld-linux-x86-64.so.2": "5296dbb31de5e1daff912f91d8ad40778b34b3b925682590a755dd304df06f4f",
+    "/lib/x86_64-linux-gnu/libz.so.1": "aa53325c62fdc08cac7bb331f4da444667819cf60df6612a75b9205c99e81bda",
+    "/empty.ext4": "ea902ee29e3bb2fe28f2eb81ed2557558bd357c90b10482615289e362e77639d"
+  },
+  "qemu": "QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4)",
+  "args": [
+    "-accel",
+    "kvm",
+    "-cpu",
+    "host,topoext=on",
+    "-smp",
+    "16,sockets=1,cores=8,threads=2",
+    "-m",
+    "4096M",
+    "-nodefaults",
+    "-no-reboot",
+    "-nic",
+    "none",
+    "-display",
+    "none"
+  ],
+  "fs": "UKV_FS type=0xef53",
+  "boot": "UKV_BOOT 7.3.0-27-generic online=0-15 ticks=100 clock=kvm-clock",
+  "guest_checks": [
+    "UKV_TEST PASS /uring-kv-test",
+    "UKV_TEST PASS /uring-ebpf-test",
+    "UKV_PERF PASS"
+  ]
+}

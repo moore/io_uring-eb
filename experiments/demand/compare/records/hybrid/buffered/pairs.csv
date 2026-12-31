@@ -1,0 +1,4 @@
+load,first,second,pairs,median_goodput_ratio,min_ratio,max_ratio,first_higher_goodput,median_p99_delta_us,first_lower_p99,median_startup_goodput_ratio,delta_startup_goodput,first_higher_startup_goodput,delta_startup_timely_offered_pct,first_higher_startup_timely_offered_pct,delta_startup_answer_p99_us,first_higher_startup_answer_p99_us,delta_startup_generator_late_pct,first_higher_startup_generator_late_pct,delta_first_100ms_timely_offered_pct,first_higher_first_100ms_timely_offered_pct
+20000,hybrid,reuse,12,1.069551,1.025767,1.712027,12,-321.1395,11,1.096791,1615.75,12,7.864026,12,-372.6905,0,0.0,5,2.055741,10
+50000,hybrid,reuse,12,1.076789,0.794697,1.136936,10,102.9335,1,1.158345,3620.75,12,7.309863,12,156.304,12,0.000479,6,6.08932,12
+200000,hybrid,reuse,12,1.093559,1.034329,1.179484,12,157.635,1,1.204947,7512.25,12,3.813676,12,273.6605,12,0.000477,8,3.553719,12

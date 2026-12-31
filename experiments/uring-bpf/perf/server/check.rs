@@ -10,14 +10,43 @@ use std::{
     thread,
 };
 
+fn check(path: &str, args: &[&str]) -> Result<()> {
+    let status = program(path, SERVER)
+        .args(args)
+        .stdout(Stdio::inherit())
+        .status()?;
+    ensure!(status.success(), "KVM integration tests failed for {path}");
+    println!("UKV_TEST PASS {path}");
+    Ok(())
+}
+
 pub(super) fn verify() -> Result<()> {
+    if fs::exists("/cold-lsm-test")? {
+        // Only the eBPF policy needs a privileged guest. The Rust readers
+        // and hash control run on the host.
+        check("/cold-access", &[])?;
+        check(
+            "/cold-lsm-test",
+            &[
+                "--ignored",
+                "--test-threads=1",
+                "cold_serves_",
+                "short_index_read_",
+            ],
+        )?;
+        return check(
+            "/cold-unit-test",
+            &[
+                "--ignored",
+                "--test-threads=1",
+                "server::live::lsm_lookup::",
+                "--skip",
+                "hash_control",
+            ],
+        );
+    }
     for path in ["/uring-kv-test", "/uring-ebpf-test"] {
-        let status = program(path, SERVER)
-            .args(["--include-ignored", "--test-threads=1"])
-            .stdout(Stdio::inherit())
-            .status()?;
-        ensure!(status.success(), "KVM integration tests failed for {path}");
-        println!("UKV_TEST PASS {path}");
+        check(path, &["--include-ignored", "--test-threads=1"])?;
     }
     Ok(())
 }

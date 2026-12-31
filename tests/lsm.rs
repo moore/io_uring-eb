@@ -60,68 +60,35 @@ fn reject_invalid_cli_inputs_before_publish_or_connect() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires io_uring and loopback TCP"]
-fn binary_lookups_match_across_runs_and_page_boundaries() -> Result<()> {
-    check_binary(&[])
-}
-
-#[cfg(not(feature = "ebpf"))]
-#[test]
-#[ignore = "requires io_uring, loopback TCP and 20 KiB of lockable memory"]
-fn locked_indexes_preserve_binary_search_across_key_reads() -> Result<()> {
-    for mode in ["first", "locked"] {
-        check_binary(&["--lsm-index", mode])?;
-    }
-    Ok(())
-}
-
-#[cfg(not(feature = "ebpf"))]
-#[test]
-#[ignore = "requires io_uring memory advice and loopback TCP"]
-fn advisory_cache_preserves_binary_lookup_with_one_or_many_pages() -> Result<()> {
-    for pages in ["1", "5"] {
-        check_binary(&["--lsm-index", "advisory", "--index-pages", pages])?;
-    }
-    Ok(())
-}
-
-#[cfg(not(feature = "ebpf"))]
-#[test]
-#[ignore = "requires io_uring, loopback TCP and 20 KiB of lockable memory"]
-fn exact_fences_route_shared_prefixes_across_tables() -> Result<()> {
-    for mode in ["buffered", "first", "locked"] {
-        check_binary(&["--lsm-index", mode, "--lsm-fences"])?;
-    }
-    check_binary(&[
-        "--lsm-index",
-        "advisory",
-        "--index-pages",
-        "2",
-        "--lsm-fences",
-    ])
-}
-
-#[cfg(not(feature = "ebpf"))]
-#[test]
-#[ignore = "requires io_uring memory advice, loopback TCP and 20 KiB of lockable memory"]
-fn populated_records_preserve_binary_keys_tombstones_and_page_edges() -> Result<()> {
+#[ignore = "requires io_uring, loopback TCP and up to 20 KiB of lockable memory"]
+fn warm_handles_overlapping_runs_and_prefix_collisions_with_each_index() -> Result<()> {
+    check_binary("warm", &[])?;
+    check_binary("warm", &["--no-lsm-fences"])?;
     for mode in ["buffered", "first", "locked", "advisory"] {
         let mut opts = vec!["--lsm-index", mode];
         if mode == "advisory" {
             opts.extend(["--index-pages", "1"]);
         }
-        for records in ["read", "populate", "reuse"] {
-            let mut args = opts.clone();
-            args.extend(["--lsm-records", records]);
-            check_binary(&args)?;
-            args.push("--lsm-fences");
-            check_binary(&args)?;
-        }
+        check_binary("warm", &opts)?;
+        opts.push("--no-lsm-fences");
+        check_binary("warm", &opts)?;
     }
     Ok(())
 }
 
-#[cfg(not(feature = "ebpf"))]
+#[test]
+#[ignore = "requires io_uring, loopback TCP and 64 KiB of lockable memory"]
+fn mlock_serves_overlapping_runs_directly() -> Result<()> {
+    check_binary("mlock", &[])
+}
+
+#[cfg(feature = "ebpf")]
+#[test]
+#[ignore = "requires io_uring struct_ops and loopback TCP"]
+fn cold_serves_overlapping_runs_with_ebpf() -> Result<()> {
+    check_binary("cold", &[])
+}
+
 #[test]
 fn failed_lock_prevents_service_before_listening() -> Result<()> {
     use std::os::unix::process::CommandExt;
@@ -139,41 +106,146 @@ fn failed_lock_prevents_service_before_listening() -> Result<()> {
             .status()?
             .success()
     );
-    let mut server = Command::new(KV);
-    server
-        .arg("serve")
-        .arg(file)
-        // Also bound execution if this user can bypass the quota. The
-        // unusable response budget is checked after index setup.
-        .args([
-            "--lsm-index",
-            "locked",
-            "--addr",
-            "127.0.0.1:0",
-            "--outbound",
-            "1",
-        ]);
-    // SAFETY: change only the test child's limit using an async-signal-safe syscall.
-    unsafe {
-        server.pre_exec(|| {
-            let limit = libc::rlimit {
-                rlim_cur: 4096,
-                rlim_max: 4096,
-            };
-            if libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    // Two 4 KiB indexes fit the first limit, the entire file does not.
+    // The second limit cannot cover both indexes even on a warm table.
+    for (opts, bytes) in [
+        (&["--table-policy", "mlock"][..], 8192),
+        (&["--table-policy", "warm"], 4096),
+        (&["--table-policy", "warm", "--lsm-index", "locked"], 4096),
+    ] {
+        let mut server = Command::new(KV);
+        server
+            .arg("serve")
+            .arg(&file)
+            .args(opts)
+            // Bound execution if this user can bypass the quota.
+            .args(["--addr", "127.0.0.1:0", "--outbound", "1"]);
+        // SAFETY: change only the test child's limit before exec.
+        unsafe {
+            server.pre_exec(move || {
+                let limit = libc::rlimit {
+                    rlim_cur: bytes,
+                    rlim_max: bytes,
+                };
+                if libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = server.output()?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains("RLIMIT_MEMLOCK"), "{error}");
+        assert_eq!(error.contains("--lsm-index buffered"), opts[1] == "warm");
     }
-    let output = server.output()?;
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8(output.stderr)?.contains("mlock"));
     Ok(())
 }
 
-fn check_binary(options: &[&str]) -> Result<()> {
+#[test]
+#[ignore = "requires io_uring, loopback TCP and 96 KiB of lockable memory"]
+fn reopening_a_logical_table_changes_only_its_policy() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let file = tmp.path().join("snapshot");
+    let new = tmp.path().join("empty");
+    let old = tmp.path().join("one");
+    // Exercise a maximum-length binary key and a record too long for u16.
+    let key: Vec<_> = (0..=255u8).collect();
+    let value = vec![0xab; 70_003];
+    let hex = |s: &[u8]| s.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    fs::write(&new, "")?;
+    fs::write(
+        &old,
+        serde_json::json!({"key":hex(&key), "value":hex(&value)}).to_string(),
+    )?;
+    assert!(
+        Command::new(KV)
+            .arg("lsm-build")
+            .arg(&file)
+            .arg("--run")
+            .arg(&new)
+            .arg("--run")
+            .arg(&old)
+            .status()?
+            .success()
+    );
+    let original = fs::read(&file)?;
+    let mut warm_index = None;
+    for (policy, options) in [
+        ("warm", &[][..]),
+        ("mlock", &[]),
+        ("warm", &["--lsm-index", "locked", "--lsm-fences"]),
+    ] {
+        let mut cmd = Command::new(KV);
+        cmd.arg("serve").arg(&file).args([
+            "--table-policy",
+            policy,
+            "--clients",
+            "1",
+            "--addr",
+            "127.0.0.1:0",
+        ]);
+        let hybrid = policy == "warm";
+        cmd.args(options);
+        let mut server = Service(cmd.stdout(Stdio::piped()).spawn()?);
+        let mut lines = BufReader::new(server.0.stdout.take().unwrap()).lines();
+        let hello: Value = serde_json::from_str(&lines.next().context("listen")??)?;
+        assert_eq!(hello["table_policy"], policy);
+        assert_eq!(hello["tuning"]["lsm_tables"], 2);
+        if hybrid {
+            // The warm default must reproduce the measured locked + directory setup.
+            let index = &hello["index"];
+            assert_eq!(index["locked_bytes"], 2 * 4096);
+            assert!(index["fence_bytes"].as_u64().unwrap() > 0);
+            assert_eq!(warm_index.get_or_insert_with(|| index.clone()), index);
+        }
+        let mut stream = TcpStream::connect(hello["listen"].as_str().context("address")?)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        for id in [1u64, 2] {
+            let mut get = Vec::new();
+            get.extend(id.to_be_bytes());
+            get.extend(1_000_000u64.to_be_bytes());
+            get.extend((key.len() as u16).to_be_bytes());
+            get.extend(&key);
+            stream.write_all(&get)?;
+            let mut header = [0; 13];
+            stream.read_exact(&mut header)?;
+            assert_eq!(&header[..8], &id.to_be_bytes());
+            assert_eq!(header[8], 0);
+            assert_eq!(
+                u32::from_be_bytes(header[9..].try_into()?) as usize,
+                value.len()
+            );
+            let mut body = vec![0; value.len()];
+            stream.read_exact(&mut body)?;
+            assert!(body == value);
+        }
+        drop(stream);
+        let done: Value = serde_json::from_str(&lines.next().context("final")??)?;
+        assert!(server.0.wait()?.success());
+        let stats = &done["stats"];
+        assert_eq!(stats["range_skips"], 2);
+        assert_eq!(stats["whole_values"], u64::from(hybrid));
+        assert_eq!(stats["mapped_values"], if hybrid { 1 } else { 2 });
+        assert_eq!(stats["record_reuses"], u64::from(hybrid));
+        assert_eq!(stats["direct_candidates"], if hybrid { 0 } else { 2 });
+        assert_eq!(stats["file_sqes"], u64::from(hybrid));
+        assert_eq!(
+            stats["file_bytes"],
+            if hybrid {
+                8 + key.len() + value.len()
+            } else {
+                0
+            }
+        );
+        assert_eq!(stats["advice_sqes"], 0);
+        assert!(fs::read(&file)? == original);
+    }
+    Ok(())
+}
+
+fn check_binary(policy: &str, options: &[&str]) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let file = tmp.path().join("snapshot");
     let mut build = Command::new(KV);
@@ -212,6 +284,7 @@ fn check_binary(options: &[&str]) -> Result<()> {
         Command::new(KV)
             .arg("serve")
             .arg(&file)
+            .args(["--table-policy", policy])
             .args(options)
             .args([
                 "--addr",
@@ -228,26 +301,47 @@ fn check_binary(options: &[&str]) -> Result<()> {
     let hello: Value = serde_json::from_str(&lines.next().context("listen")??)?;
     assert_eq!(hello["tuning"]["lsm_tables"], 3);
     assert_eq!(hello["fixed_file"], true);
-    let engine = if cfg!(feature = "ebpf") {
-        "ebpf"
-    } else {
-        "rust"
-    };
-    assert_eq!(hello["lookup"], engine);
+    assert_eq!(hello["table_policy"], policy);
+    let cold = policy == "cold";
+    let lock_all = policy == "mlock";
+    assert_eq!(hello["lookup"], if cold { "ebpf" } else { "rust" });
     let option = |flag| {
         options
             .windows(2)
             .find(|pair| pair[0] == flag)
             .map(|pair| pair[1])
     };
-    let mode = option("--lsm-index").unwrap_or("buffered");
+    let mode = option("--lsm-index").unwrap_or(if cold { "buffered" } else { "locked" });
     assert_eq!(hello["index"]["mode"], mode);
-    let locked = match mode {
+    let size = fs::metadata(&file)?.len();
+    let lock_bytes = match mode {
         "first" => 3 * 4096,
+        "locked" if lock_all => size.next_multiple_of(4096),
         "locked" => 5 * 4096,
         _ => 0,
     };
-    assert_eq!(hello["index"]["locked_bytes"], locked);
+    assert_eq!(hello["index"]["locked_bytes"], lock_bytes);
+    if !cold {
+        // Check the actual locked mappings before any record access.
+        let smaps = fs::read_to_string(format!("/proc/{}/smaps", server.0.id()))?;
+        let mut selected = false;
+        let mut mappings = 0;
+        let mut pinned = 0;
+        for line in smaps.lines() {
+            if line
+                .split_whitespace()
+                .next()
+                .is_some_and(|field| field.contains('-'))
+            {
+                selected = line.ends_with(file.to_str().unwrap());
+                mappings += usize::from(selected);
+            } else if selected && line.starts_with("Locked:") {
+                pinned += line.split_whitespace().nth(1).unwrap().parse::<u64>()? * 1024;
+            }
+        }
+        assert_eq!(mappings, if lock_all || mode == "buffered" { 1 } else { 4 });
+        assert_eq!(pinned, lock_bytes);
+    }
     let addr = hello["listen"].as_str().unwrap();
     let mut stream = TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -307,7 +401,7 @@ fn check_binary(options: &[&str]) -> Result<()> {
     let done: Value = serde_json::from_str(&lines.next().context("final")??)?;
     assert!(server.0.wait()?.success());
     let stats = &done["stats"];
-    let fences = options.contains(&"--lsm-fences");
+    let fences = !cold && !options.contains(&"--no-lsm-fences");
     if fences {
         assert!(hello["index"]["fence_bytes"].as_u64().unwrap() > 0);
         assert!(stats["range_skips"].as_u64().unwrap() > 0);
@@ -315,56 +409,58 @@ fn check_binary(options: &[&str]) -> Result<()> {
             stats["index_pages"].as_u64().unwrap() + stats["range_skips"].as_u64().unwrap(),
             stats["tables_visited"]
         );
+    } else if !cold {
+        assert_eq!(hello["index"]["fence_bytes"], 0);
+        assert_eq!(stats["range_skips"], 0);
     }
     assert_eq!(stats["searches"], 12);
     assert_eq!(stats["completed"], 12);
     assert_eq!(stats["tombstones"], 2);
-    let records = option("--lsm-records").unwrap_or(if cfg!(feature = "ebpf") {
-        "read"
-    } else {
-        "reuse"
-    });
-    let populated = records != "read";
-    assert_eq!(stats["file_reads"], if populated { 0 } else { 7 });
     assert!(stats["key_reads"].as_u64().unwrap() > 12);
     assert_eq!(stats["io_errors"], 0);
     assert_eq!(stats["file_sqes"], stats["file_cqes"]);
-    if cfg!(feature = "ebpf") {
+    if cold {
         assert!(stats["bpf_jit_bytes"].as_u64().unwrap() > 0);
         assert!(stats["bpf_enters"].as_u64().unwrap() > 0);
+        assert_eq!(stats["file_reads"], 7);
         assert_eq!(stats["file_sqes"], stats["file_reads"]);
     } else {
-        assert!(stats.get("bpf_enters").is_none());
-        if populated {
-            let reuse = records == "reuse";
-            assert_eq!(hello["index"]["records"], records);
-            assert_eq!(
-                hello["index"]["record_bitmap_bytes"].as_u64().unwrap() > 0,
-                reuse
-            );
-            assert_eq!(hello["index"]["record_end_bytes"], 5 * 8);
-            assert_eq!(
-                hello["index"]["record_mapping_bytes"],
-                fs::metadata(&file)?.len()
-            );
+        assert_eq!(stats["bpf_enters"].as_u64().unwrap_or(0), 0);
+        assert_eq!(
+            hello["index"]["records"],
+            if lock_all { "direct" } else { "hybrid" }
+        );
+        assert_eq!(
+            hello["index"]["record_bitmap_bytes"].as_u64().unwrap() > 0,
+            !lock_all
+        );
+        assert_eq!(hello["index"]["record_end_bytes"], 5 * 8);
+        assert_eq!(hello["index"]["record_mapping_bytes"], size);
+        assert_eq!(
+            stats["mapped_values"].as_u64().unwrap() + stats["whole_values"].as_u64().unwrap(),
+            7
+        );
+        assert_eq!(stats["file_reads"], stats["whole_values"]);
+        let reads = stats["record_reads"].as_u64().unwrap();
+        if lock_all {
+            assert_eq!(stats["direct_candidates"], stats["key_reads"]);
+            assert_eq!(stats["record_reuses"], 0);
+            assert_eq!(reads, 0);
             assert_eq!(stats["mapped_values"], 7);
+            assert_eq!(stats["file_enters"], 0);
+            assert_eq!(stats["file_bytes"], 0);
+        } else {
+            assert_eq!(stats["direct_candidates"], 0);
+            assert!(reads > 0 && stats["record_reuses"].as_u64().unwrap() > 0);
             assert_eq!(
-                stats["record_populates"].as_u64().unwrap()
-                    + stats["record_reuses"].as_u64().unwrap(),
+                reads + stats["record_reuses"].as_u64().unwrap(),
                 stats["key_reads"]
             );
-            assert_eq!(stats["record_reuses"].as_u64().unwrap() > 0, reuse);
-            assert_eq!(stats["record_population_errors"], 0);
-            assert_eq!(stats["advice_sqes"], stats["advice_cqes"]);
-            if mode != "advisory" {
-                assert_eq!(stats["advice_sqes"], stats["record_populates"]);
-            }
-        } else {
-            assert_eq!(hello["index"]["records"], "read");
-            assert_eq!(hello["index"]["record_mapping_bytes"], 0);
-            assert_eq!(hello["index"]["record_end_bytes"], 0);
-            assert_eq!(stats["record_populates"], 0);
-            assert!(stats["file_sqes"].as_u64().unwrap() > 12);
+            // The last, separate client repeated a key after the first client drained.
+            assert!(stats["mapped_values"].as_u64().unwrap() >= 1);
+        }
+        if mode != "advisory" {
+            assert_eq!(stats["advice_sqes"], 0);
         }
         let mapped = match mode {
             "first" if fences => {
@@ -393,12 +489,7 @@ fn check_binary(options: &[&str]) -> Result<()> {
         assert_eq!(stats["mapped_pages"], mapped);
         assert_eq!(
             stats["file_sqes"].as_u64().unwrap(),
-            stats["index_pages"].as_u64().unwrap() - mapped
-                + if populated {
-                    0
-                } else {
-                    stats["key_reads"].as_u64().unwrap() + 7
-                }
+            stats["index_pages"].as_u64().unwrap() - mapped + reads
         );
     }
     Ok(())
@@ -419,9 +510,12 @@ fn short_index_read_closes_peer_without_a_false_miss() -> Result<()> {
     );
     let mut cmd = Command::new(KV);
     cmd.arg("serve").arg(&file);
-    // Truncation is only valid as fault injection with an unmapped file.
-    #[cfg(not(feature = "ebpf"))]
-    cmd.args(["--lsm-records", "read"]);
+    // Fault injection requires an index read, never a truncated mapped access.
+    if cfg!(feature = "ebpf") {
+        cmd.args(["--table-policy", "cold"]);
+    } else {
+        cmd.args(["--table-policy", "warm", "--lsm-index", "buffered"]);
+    }
     let mut server = Service(
         cmd.args(["--addr", "127.0.0.1:0", "--clients", "1"])
             .stdout(Stdio::piped())

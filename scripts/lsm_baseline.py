@@ -68,6 +68,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--table-policy", choices=["warm", "mlock", "cold"],
+                   help="Required for current servers. Omit for the archived split-read control.")
     p.add_argument("--cpu-map", required=True, metavar="RX,QUERY,WRITER[,...]")
     p.add_argument("--generators", type=int, default=6)
     p.add_argument("--pairs", type=int, default=5)
@@ -75,8 +77,12 @@ def main():
     p.add_argument("--seed", type=int, default=88001)
     p.add_argument("--records", type=int, nargs="+", default=[4096, 65536])
     p.add_argument("--connections", type=int, choices=RATES, nargs="+", default=list(RATES))
-    p.add_argument("--cache", choices=["warm", "evicted"], nargs="+", default=["warm", "evicted"])
+    p.add_argument("--cache", choices=["warm", "evicted"], nargs="+")
     args = p.parse_args()
+    if args.cache is None:
+        args.cache = ["warm"] if args.table_policy == "mlock" else ["warm", "evicted"]
+    if args.table_policy == "mlock" and "evicted" in args.cache:
+        p.error("an mlock table cannot have an evicted start")
     tune.check(args.pairs > 0 and args.ms >= 400 and args.ms % 100 == 0 and
                args.generators > 0 and 0 < min(args.records) <= max(args.records) < 2**20,
                "invalid experiment dimensions")
@@ -85,10 +91,23 @@ def main():
     digest = tune.signature(binary)
     cores = tune.topology()
     jobs = list(schedule(args, cores, digest))
-    common = list(tune.buffered_record_args(binary))
-    if common:
+    if tune.accepts_table_policy(binary):
+        if not args.table_policy:
+            p.error("choose --table-policy warm, mlock or cold for this server")
         for cfg in jobs:
-            cfg["common"] = common
+            if cfg["lsm_tables"]:
+                cfg["table_policy"] = args.table_policy
+                # Exercise the server defaults. Record the expected index settings
+                # explicitly so saved trials remain unambiguous across versions.
+                if args.table_policy in ("warm", "mlock"):
+                    cfg.update(lsm_index="locked", lsm_fences=True)
+    else:
+        if args.table_policy:
+            p.error("the selected binary predates --table-policy")
+        common = list(tune.buffered_record_args(binary))
+        if common:
+            for cfg in jobs:
+                cfg["common"] = common
     args.out.mkdir(parents=True, exist_ok=True)
     host = args.out / "machine.json"
     info = tune.machine(cores)

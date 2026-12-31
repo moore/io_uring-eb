@@ -1,0 +1,7 @@
+kind,width,cold,cold_pct,sweep,reader,reference,pairs,delta_p50_us,wins_p50_us,delta_p99_us,wins_p99_us,delta_late_pct,wins_late_pct,delta_active_us_per_get,wins_active_us_per_get,change_pct_active_us_per_get,reference_lower_p99
+repeat,32,0,0.0,1,direct,hybrid,32,-0.14,19,0.2435,16,0.0,1,-0.005321,18,-0.071421,16
+repeat,32,1,0.097656,1,direct,hybrid,32,-0.0695,17,667.214,6,0.0,1,0.512129,8,5.687014,26
+repeat,32,2,0.195312,1,direct,hybrid,32,0.45375,6,1015.8725,1,0.0,6,1.189758,11,13.123676,31
+repeat,32,4,0.390625,1,direct,hybrid,32,0.9255,3,2127.0815,0,1.318359,2,1.765593,6,14.38321,32
+repeat,32,8,0.78125,1,direct,hybrid,32,1.6415,5,2403.1355,0,1.5625,6,2.58475,9,18.936228,32
+repeat,32,16,1.5625,1,direct,hybrid,32,6.6005,0,3043.7055,0,1.904297,2,4.65424,3,30.411035,32

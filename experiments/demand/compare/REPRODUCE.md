@@ -8,7 +8,85 @@ without a VM.
 The three-way comparison and the index and workload controls select
 `--lsm-records read` on Rust to reproduce the original split reads.
 The [record comparison](#compare-whole-record-access) selects each
-mode explicitly, including the current Rust default, `reuse`.
+mode explicitly, including the default at the time, `reuse`.
+
+For the [native direct mmap experiments](records/native/README.md),
+use the [host commands](#native-record-comparison) below. These need
+the ordinary Rust toolchain, loopback and io_uring access. They do
+not start a VM or load BPF.
+
+## Native record comparison
+
+These are **archived controls**. [build.sh](build.sh) extracts the
+pre-policy server and tests at `9a62a61` from the local Git history
+into a temporary directory. It applies the overlays there. Check that
+`git show 9a62a61:src/server/worker/mapped.rs` works before rebuilding.
+Replaying the saved data below needs no Git history or kernel features.
+
+| Build option | Executable under `target/demand-comparison` | Purpose |
+| --- | --- | --- |
+| `--baseline` | `bin/baseline` | Archive of the unmodified Rust server with split reads, population and `reuse` |
+| `--native` | `records-bin/native` | Also includes hybrid, direct mmap and the `MADV_RANDOM` variants |
+| `--native` | `records-bin/native-bursts` | Measure the original 32-connection bursts and paired clients |
+
+For example, `bash experiments/demand/compare/build.sh --baseline`
+builds the old executable for `scripts/lsm_baseline.py`. The original
+record flags apply only to the archived server. In the current server,
+[choose a table policy](../../../docs/lsm.md#choose-the-lsm-reader).
+
+To replay the saved archives, use Python 3.11 or later with
+assertions enabled. The warm verifier checks all offered arrivals
+against the saved schedules in `records/hybrid`. The storage verifier
+rebuilds each key order and checks residency, mapped pages, timings
+and server counters. The optional Node check exercises the charts.
+
+```sh
+lab=experiments/demand/compare
+src="$lab/records/native"
+check=$(mktemp -d)
+for suite in warm storage rare; do
+    python3 -B "$lab/native_results.py" "$suite" "$src/$suite/measurements.jsonl.xz" "$check/$suite"
+    for file in trials.csv summary.csv pairs.csv machine.json; do
+        cmp "$check/$suite/$file" "$src/$suite/$file"
+    done
+done
+python3 -B "$src/report.py" "$check/report.html" --source "$check"
+cmp "$src/report.html" "$check/report.html"
+if command -v node >/dev/null; then node "$src/check-report.mjs" "$check/report.html"; fi
+```
+
+For new measurements on this machine, start with the same CPU mapping
+and 4 KiB page size. The host needs at least 1,056 KiB of lockable
+memory for the indexes, plus the ring's normal requirements. Use a
+local filesystem on an SSD under `target`. The controller reads
+`/proc` for its own child server and `/sys` for device metadata.
+Run each suite alone. Each creates a private 258 MiB file, removes
+it at completion and leaves the measurements under a fresh tag. The
+storage driver advises only its private file. Leave host caches and
+device read-ahead settings alone.
+
+```sh
+lab=experiments/demand/compare
+work=target/demand-comparison
+bash "$lab/build.sh" --native
+python3 -B "$lab/native_warm.py" native_warm --reps 12
+python3 -B "$lab/native_storage.py" native_storage --reps 12
+python3 -B "$lab/native_storage.py" native_rare --rare --reps 32
+for suite in warm storage rare; do
+    python3 -B "$lab/native_results.py" "$suite" "$work/native_$suite" \
+        "$work/native-results/$suite" --archive
+done
+python3 -B "$lab/records/native/report.py" "$work/native-results/report.html" --source "$work/native-results"
+```
+
+The build applies [whole.patch](whole.patch), [random.patch](random.patch)
+and [direct.patch](direct.patch) to a temporary source copy. For a
+short launch check, use a separate tag and `--smoke` on each driver.
+Smoke workloads omit parts of the matrix and are excluded from the
+report. Warm trials pin the service and generators to the same CPUs
+as the earlier comparison. Storage trials use two generator cores,
+10 for requests and 12 for replies. The server keeps CPUs 0 and 2
+for receive and query, with writers on 4, 6 and 8.
 
 ## Check the saved measurements
 
@@ -225,6 +303,120 @@ their observed CPUs at each endpoint. The elapsed time covers only the
 shuffled record loop, after mapping, setup and a warmup. Every batch
 waits for all its completions before the next step. The production query
 loop interleaves GETs and may process unrelated work during a wait.
+
+## First read followed by mapped reuse
+
+The [hybrid study](records/hybrid/README.md) uses the temporary
+[`whole` build](whole.patch) for every server in the warm throughput
+comparison, including the `reuse` control. The storage suite adds a
+[random-access control](random.patch) to the same source copy.
+The regular build keeps its existing record modes. Only the 4,112-byte
+numeric fixture is supported here.
+
+Replay the saved results with Python 3.11 or later. No KVM is needed.
+
+```sh
+lab=experiments/demand/compare
+src="$lab/records/hybrid"
+check=$(mktemp -d)
+for part in hybrid buffered; do
+    data="$src"
+    if [ "$part" = buffered ]; then data="$src/buffered"; fi
+    python3 -B "$lab/record_stats.py" "$data/measurements.jsonl.xz" \
+        "$data/trace.jsonl.xz" "$check/$part" --"$part"
+    for file in trials.csv trace.csv summary.csv pairs.csv machine.json; do
+        cmp "$check/$part/$file" "$data/$file"
+    done
+done
+python3 -B "$lab/probe.py" check "$src/probe/measurements.jsonl.xz" "$check/probe" --hybrid
+for part in storage virtio repeat; do
+    python3 -B experiments/index-residency/verify_records.py "$src/$part/measurements.zip" "$check/$part"
+done
+for part in probe storage virtio repeat; do
+    for file in trials.csv summary.csv; do
+        cmp "$check/$part/$file" "$src/$part/$file"
+    done
+done
+cmp "$check/probe/machine.json" "$src/probe/machine.json"
+python3 -B "$src/report.py" "$check/report.html"
+cmp "$check/report.html" "$src/report.html"
+if command -v node >/dev/null; then node "$src/check-report.mjs" "$check/report.html"; fi
+```
+
+For fresh KVM measurements, use the same host layout and guest
+prerequisites as above. Run the boots sequentially with fresh tags.
+The locked suite uses the directory. The buffered suite uses neither
+index flags nor a directory. Both start a new server for each schedule
+and reader. The first two seconds of traffic are reported separately
+as `startup_` fields. `first_100ms_timely_offered_pct` uses the first
+100 one-millisecond arrival bins. The unprefixed timed fields cover the
+next two seconds. Both phases contribute to `run_` counters.
+
+```sh
+lab=experiments/demand/compare
+work=target/demand-comparison
+bash "$lab/build.sh" --records
+bash "$lab/build.sh" --whole
+bash "$lab/build.sh" --probe
+for part in hybrid buffered; do
+    python3 -B "$lab/records.py" "$part-trace" --"$part" --trace
+    python3 -B "$lab/records.py" "$part-tcp" --"$part"
+    python3 -B "$lab/record_stats.py" "$work/$part-tcp" "$work/$part-trace" \
+        "$work/$part-checked" --"$part" --replay --archive
+done
+python3 -B "$lab/probe.py" run hybrid-probe --hybrid
+python3 -B "$lab/probe.py" check "$work/hybrid-probe" "$work/passes-checked" --hybrid --archive
+```
+
+The probe discards only its own private mapping's page table entries
+after setup. It checks file residency with `mincore` and checks the
+present bit in `/proc/self/pagemap` before timing and after each pass.
+Each pass shuffles the same way and every record occurs exactly once.
+With this fixed order, the first pass uses the first-access operation
+and the next two use the repeat operation. No bitmap or index is needed
+in this cost measurement. The TCP tests exercise both.
+
+The [storage test](../../index-residency/flash.py) uses a private
+read-only virtio image on local storage. Its guest needs virtio-blk
+and ext4. QEMU opens only the test image as a disk, with direct I/O.
+Reserve space for the 384 MiB image and 258 MiB fixture. The guest
+evicts only fixture pages, without flushing host caches.
+
+```sh
+bash experiments/demand/compare/build.sh --storage
+python3 -B experiments/index-residency/flash.py kvm-hybrid-storage records \
+    --reps 12 --keys-per-pass 512 --widths 1 8 32 --seed 63000 --guest-readahead-kib 128
+python3 -B experiments/index-residency/verify_records.py \
+    target/read-path/kvm-hybrid-storage target/read-path/verified-hybrid --archive
+python3 -B experiments/index-residency/flash.py kvm-hybrid-virtio records \
+    --reps 12 --keys-per-pass 512 --widths 1 8 32 --seed 63000
+python3 -B experiments/index-residency/verify_records.py \
+    target/read-path/kvm-hybrid-virtio target/read-path/verified-virtio --archive
+python3 -B experiments/index-residency/flash.py kvm-hybrid-repeat records \
+    --reps 24 --keys-per-pass 512 --widths 32 --seed 63000 --guest-readahead-kib 128
+python3 -B experiments/index-residency/verify_records.py \
+    target/read-path/kvm-hybrid-repeat target/read-path/verified-repeat --archive
+```
+
+The first boot sets the private guest disk's read-ahead to 128 KiB,
+matching the host NVMe setting on the test machine. The second retains
+the guest default. The third repeats the 32-connection test with the
+first 12 key orders and 12 fresh orders at 128 KiB. Each boot records
+the effective value from guest sysfs. The host settings remain
+unchanged. Each guest uses the same binary in
+all four arms. The `reuse-random` control applies `MADV_RANDOM` to the
+record mapping once and otherwise uses `reuse`.
+
+Each storage trial uses 24 out-of-range misses to establish TCP
+traffic without touching any record. After validation, the guest checks
+that all 66,057 pages are present for warm trials or just the 264 locked
+index pages for cold trials. The three sweeps then share the same cache,
+bitmap and TCP connections. The guest counts resident pages for every
+target before issuing each burst. It records query-thread faults and
+virtio disk sectors around each sweep and verifies every response byte
+outside the timers. The 50 ms server admission target keeps these
+diagnostic bursts small relative to capacity. We still measure complete
+reply latency from the TCP write against the 2 ms client budget.
 
 ## Interpreting the files
 

@@ -1,0 +1,17 @@
+index,load,phase,reader,reference,pairs,delta_goodput,wins_goodput,change_pct_goodput,delta_timely_offered_pct,wins_timely_offered_pct,delta_answer_p99_us,wins_answer_p99_us,delta_wire_answer_p99_us,wins_wire_answer_p99_us
+buffered,20000,later,direct,hybrid,12,183.0,7,1.016646,0.954387,7,-102.9575,10,-102.2525,10
+buffered,20000,later,direct,reuse,12,686.75,10,3.825871,3.409041,10,-364.1735,12,-363.1925,12
+buffered,20000,startup,direct,hybrid,12,82.25,7,0.482265,0.419937,7,-105.7115,7,-104.591,7
+buffered,20000,startup,direct,reuse,12,1182.5,10,7.128547,5.932915,10,-424.66,10,-422.84,10
+buffered,200000,later,direct,hybrid,12,-480.5,4,-0.976363,-0.222763,4,28.7885,5,28.3215,5
+buffered,200000,later,direct,reuse,12,4439.75,10,9.97731,2.286128,10,147.418,1,146.7755,1
+buffered,200000,startup,direct,hybrid,12,1819.5,9,4.033527,0.901965,9,54.5365,5,55.21,5
+buffered,200000,startup,direct,reuse,12,9988.75,12,27.105629,4.853584,12,417.1925,0,416.7645,0
+locked,200000,later,direct,hybrid,12,-123.75,3,-0.074323,-0.063091,3,-2.166,9,-3.282,9
+locked,200000,later,direct,reuse,12,17.75,6,0.010774,0.009129,6,-9.5045,7,-11.804,8
+locked,200000,startup,direct,hybrid,12,1050.75,9,0.664831,0.52978,9,-20.6745,9,-21.408,8
+locked,200000,startup,direct,reuse,12,7805.75,11,5.221036,3.986128,11,-377.8775,12,-394.309,12
+locked,700000,later,direct,hybrid,12,76.0,8,0.023018,0.011256,8,-4.0055,9,-3.8415,9
+locked,700000,later,direct,reuse,12,37.0,6,0.011291,0.005644,6,-4.729,8,-4.7495,8
+locked,700000,startup,direct,hybrid,12,1962.0,9,0.629337,0.303097,9,-5.368,8,-4.7145,7
+locked,700000,startup,direct,reuse,12,19485.75,12,6.620262,2.860516,12,-292.2555,12,-305.9205,12

@@ -2,6 +2,14 @@ use super::*;
 use crate::lsm;
 use std::fs;
 
+// Some tests need dependent index reads, including misses outside the
+// run's range. Cold already uses that path and rejects warm index flags.
+const INDEX_IO: &[&str] = if cfg!(feature = "ebpf") {
+    &[]
+} else {
+    &["--lsm-index", "buffered", "--no-lsm-fences"]
+};
+
 // Stepped tests issue I/O on this thread instead of calling Server::run.
 fn stepped(cfg: Config) -> Result<Server> {
     let server = Server::new(cfg)?;
@@ -17,6 +25,11 @@ fn stepped(cfg: Config) -> Result<Server> {
 fn runs(bytes: u32, options: &[&str]) -> Result<(tempfile::TempDir, Server)> {
     let tmp = tempfile::tempdir()?;
     let mut cfg = config(options);
+    cfg.table_policy = Some(if cfg!(feature = "ebpf") {
+        TablePolicy::Cold
+    } else {
+        TablePolicy::Warm
+    });
     cfg.dir = tmp.path().join("db");
     cfg.fixed.writers = Some(1);
     lsm::build(lsm::Build {
@@ -29,33 +42,12 @@ fn runs(bytes: u32, options: &[&str]) -> Result<(tempfile::TempDir, Server)> {
     Ok((tmp, stepped(cfg)?))
 }
 
-// Tests that count each dependent read or mutate an open snapshot must
-// explicitly use the unmapped record path. eBPF always uses that path.
-fn buffered_runs(bytes: u32, options: &[&str]) -> Result<(tempfile::TempDir, Server)> {
-    if cfg!(feature = "ebpf") {
-        runs(bytes, options)
-    } else {
-        runs(bytes, &[options, &["--lsm-records", "read"]].concat())
-    }
-}
-
 #[cfg(not(feature = "ebpf"))]
 #[test]
-#[ignore = "requires io_uring memory advice and loopback TCP"]
-fn one_population_covers_the_key_and_unaligned_payload_even_at_eof() -> Result<()> {
-    for (bytes, pages) in [(0, 1), (4080, 1), (4096, 2), (8209, 3)] {
-        let (_tmp, mut s) = runs(
-            bytes,
-            &[
-                "--lsm-index",
-                "locked",
-                "--lsm-fences",
-                "--lsm-records",
-                "populate",
-                "--initial-limit",
-                "8",
-            ],
-        )?;
+#[ignore = "requires io_uring and loopback TCP"]
+fn one_read_covers_the_key_and_unaligned_payload_even_at_eof() -> Result<()> {
+    for bytes in [0, 4080, 4096, 8209, 65_537] {
+        let (_tmp, mut s) = runs(bytes, &["--initial-limit", "8"])?;
         let mut client = connect(&s)?;
         s.front.accept()?;
         // Last key of the last table, then a miss outside the directory.
@@ -67,15 +59,15 @@ fn one_population_covers_the_key_and_unaligned_payload_even_at_eof() -> Result<(
         s.step_writer()?;
         drained(&s);
         let io = &s.worker.reads.counters;
-        assert_eq!((io.file_sqes, io.file_cqes, io.file_bytes), (0, 0, 0));
-        assert_eq!((io.advice_sqes, io.advice_cqes), (1, 1));
-        let stats = &s.worker.stats;
         assert_eq!(
-            (stats.key_reads, stats.record_populates, stats.record_pages),
-            (1, 1, pages)
+            (io.file_sqes, io.file_cqes, io.file_bytes),
+            (1, 1, u64::from(bytes) + 16)
         );
-        assert_eq!(stats.mapped_values, u64::from(bytes > 0));
-        assert_eq!(stats.record_population_errors, 0);
+        assert_eq!((io.advice_sqes, io.advice_cqes), (0, 0));
+        let stats = &s.worker.stats;
+        assert_eq!((stats.key_reads, stats.record_reads), (1, 1));
+        assert_eq!(stats.whole_values, u64::from(bytes > 0));
+        assert_eq!(stats.mapped_values, 0);
         let mut expected = vec![0; bytes as usize];
         fixture::pattern(7, &mut expected);
         for id in [11, 10] {
@@ -97,16 +89,14 @@ fn one_population_covers_the_key_and_unaligned_payload_even_at_eof() -> Result<(
 
 #[cfg(not(feature = "ebpf"))]
 #[test]
-#[ignore = "requires io_uring memory advice and loopback TCP"]
-fn populated_hit_waits_for_a_reply_buffer_and_disconnect_releases_the_slot() -> Result<()> {
+#[ignore = "requires io_uring and loopback TCP"]
+fn whole_record_waits_for_a_reply_buffer_and_disconnect_releases_the_slot() -> Result<()> {
     for cancel in [false, true] {
         let (_tmp, mut s) = runs(
             2048,
             &[
                 "--lsm-index",
                 "locked",
-                "--lsm-records",
-                "populate",
                 "--buffers",
                 "2",
                 "--depth",
@@ -126,16 +116,16 @@ fn populated_hit_waits_for_a_reply_buffer_and_disconnect_releases_the_slot() -> 
         s.admit(2, req(2, 4))?;
         s.dispatch()?;
         reap_all(&mut s)?;
-        assert_eq!(s.worker.stats.mapped_values, 2);
+        assert_eq!(s.worker.stats.whole_values, 2);
         if cancel {
             s.front.disconnect(2, &s.shared)?;
         }
         s.step_writer()?;
         s.dispatch()?;
         s.step_writer()?;
-        assert_eq!(s.worker.stats.mapped_values, if cancel { 2 } else { 3 });
-        assert_eq!(s.worker.reads.counters.advice_sqes, 3);
-        assert_eq!(s.worker.reads.counters.file_sqes, 0);
+        assert_eq!(s.worker.stats.whole_values, if cancel { 2 } else { 3 });
+        assert_eq!(s.worker.reads.counters.advice_sqes, 0);
+        assert_eq!(s.worker.reads.counters.file_sqes, 3);
         assert_eq!(s.front.stats.canceled, u64::from(cancel));
         drained(&s);
         s.worker.finish(2)?;
@@ -145,9 +135,9 @@ fn populated_hit_waits_for_a_reply_buffer_and_disconnect_releases_the_slot() -> 
 
 #[cfg(not(feature = "ebpf"))]
 #[test]
-#[ignore = "requires io_uring memory advice and loopback TCP"]
-fn default_reuses_successful_populations_per_table_row() -> Result<()> {
-    let (_tmp, mut s) = runs(4096, &["--lsm-index", "locked", "--lsm-fences"])?;
+#[ignore = "requires io_uring and loopback TCP"]
+fn warm_reads_once_then_maps_each_row_independently_across_runs() -> Result<()> {
+    let (_tmp, mut s) = runs(4096, &[])?;
     let mut client = connect(&s)?;
     s.front.accept()?;
     // Rows zero and one occur at the same positions in both tables.
@@ -165,68 +155,58 @@ fn default_reuses_successful_populations_per_table_row() -> Result<()> {
         assert_eq!(answer[HEADER..], expected);
         drained(&s);
     }
-    assert_eq!(s.worker.stats.record_populates, 4);
+    assert_eq!(s.worker.stats.record_reads, 4);
     assert_eq!(s.worker.stats.record_reuses, 4);
-    assert_eq!(s.worker.stats.mapped_values, 8);
-    assert_eq!(s.worker.reads.counters.file_sqes, 0);
+    assert_eq!(s.worker.stats.mapped_values, 4);
+    assert_eq!(s.worker.stats.whole_values, 4);
+    assert_eq!(s.worker.reads.counters.file_sqes, 4);
     s.worker.finish(s.front.plan.buffers)?;
     Ok(())
 }
 
 #[cfg(not(feature = "ebpf"))]
 #[test]
-#[ignore = "requires io_uring memory advice and loopback TCP"]
-fn failed_record_population_retries_once_and_closed_peers_do_not_retry() -> Result<()> {
-    for cancel in [false, true] {
-        let (_tmp, mut s) = runs(4096, &["--lsm-index", "locked", "--lsm-records", "reuse"])?;
-        let mut client = connect(&s)?;
+#[ignore = "requires io_uring and loopback TCP"]
+fn failed_invalid_and_canceled_whole_reads_do_not_warm_the_row() -> Result<()> {
+    for failure in ["io", "invalid", "disconnect"] {
+        let (_tmp, mut s) = runs(4096, &["--lsm-index", "locked"])?;
+        let _first = connect(&s)?;
+        let mut second = connect(&s)?;
         s.front.accept()?;
         s.admit(0, req(9, 5))?;
         s.dispatch()?;
-        if cancel {
-            s.front.disconnect(0, &s.shared)?;
-        }
         readable(s.worker.reads.fd())?;
-        let worker::Token::Record(op) = s.worker.reads.reap()?.unwrap().conn else {
-            panic!("expected advice")
+        let mut done = s.worker.reads.reap()?.unwrap();
+        let worker::Token::Record { slot, row } = done.conn else {
+            panic!("expected a whole candidate")
         };
-        // Inject a kernel without MADV_POPULATE_READ support at the CQE.
-        let result = Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-        s.worker.finish_record(op, result)?;
+        match failure {
+            "io" => done.result = Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            "invalid" => done.frame[2] = 9,
+            _ => s.front.disconnect(0, &s.shared)?,
+        }
+        s.worker.finish_record(slot, row, done.frame, done.result)?;
         s.dispatch()?;
-        reap_all(&mut s)?;
         s.step_writer()?;
         drained(&s);
-        assert_eq!(s.worker.stats.record_population_errors, 1);
-        assert_eq!(s.worker.stats.key_reads, 1);
-        assert_eq!(s.worker.stats.mapped_values, 0);
-        assert_eq!(s.worker.reads.counters.advice_sqes, 1);
-        assert_eq!(
-            s.worker.reads.counters.file_sqes,
-            if cancel { 0 } else { 2 }
-        );
-        assert_eq!(s.front.stats.canceled, u64::from(cancel));
-        if !cancel {
-            let mut answer = [0; HEADER + 4096];
-            client.read_exact(&mut answer)?;
-            assert_eq!(answer[..HEADER], wire::header(9, Status::Hit, 4096));
-            let mut expected = [0; 4096];
-            fixture::pattern(5, &mut expected);
-            assert_eq!(answer[HEADER..], expected);
-            // The buffered retry must not mark the mapping as populated.
-            s.admit(0, req(10, 5))?;
-            s.dispatch()?;
-            assert_eq!(s.worker.reads.pending(), 1);
-            reap_all(&mut s)?;
-            s.step_writer()?;
-            client.read_exact(&mut answer)?;
-            assert_eq!(answer[..HEADER], wire::header(10, Status::Hit, 4096));
-            assert_eq!(answer[HEADER..], expected);
-            assert_eq!(s.worker.reads.counters.advice_sqes, 2);
-            assert_eq!(s.worker.stats.record_reuses, 0);
-            assert_eq!(s.worker.stats.mapped_values, 1);
-            drained(&s);
-        }
+        assert_eq!(s.worker.io_errors, u64::from(failure != "disconnect"));
+        assert_eq!(s.front.stats.canceled, 1);
+        // A different peer requests the same record and must read it anew.
+        s.admit(1, req(10, 5))?;
+        s.dispatch()?;
+        assert_eq!(s.worker.reads.pending(), 1);
+        reap_all(&mut s)?;
+        s.step_writer()?;
+        let mut answer = [0; HEADER + 4096];
+        second.read_exact(&mut answer)?;
+        let mut value = [0; 4096];
+        fixture::pattern(5, &mut value);
+        assert_eq!(answer[..HEADER], wire::header(10, Status::Hit, 4096));
+        assert_eq!(answer[HEADER..], value);
+        assert_eq!(s.worker.stats.record_reads, 2);
+        assert_eq!(s.worker.stats.record_reuses, 0);
+        assert_eq!(s.worker.stats.whole_values, 1);
+        drained(&s);
         s.worker.finish(s.front.plan.buffers)?;
     }
     Ok(())
@@ -234,9 +214,9 @@ fn failed_record_population_retries_once_and_closed_peers_do_not_retry() -> Resu
 
 #[cfg(not(feature = "ebpf"))]
 #[test]
-#[ignore = "requires io_uring memory advice and loopback TCP"]
+#[ignore = "requires io_uring and loopback TCP"]
 fn disconnect_during_shared_fill_only_cancels_that_peer() -> Result<()> {
-    let (_tmp, mut s) = buffered_runs(
+    let (_tmp, mut s) = runs(
         0,
         &[
             "--lsm-index",
@@ -281,9 +261,9 @@ fn disconnect_during_shared_fill_only_cancels_that_peer() -> Result<()> {
 fn disconnect_during_each_dependent_read_releases_credits_once() -> Result<()> {
     // The Rust worker sees each dependent CQE. The eBPF worker only
     // regains control when it can start the value read.
-    let payload = if cfg!(feature = "ebpf") { 0 } else { 2 };
+    let payload = if cfg!(feature = "ebpf") { 0 } else { 1 };
     for phase in 0..=payload {
-        let (_tmp, mut s) = buffered_runs(100, &[])?;
+        let (_tmp, mut s) = runs(100, INDEX_IO)?;
         let _client = connect(&s)?;
         s.front.accept()?;
         s.admit(0, req(1, 0))?;
@@ -297,7 +277,8 @@ fn disconnect_during_each_dependent_read_releases_credits_once() -> Result<()> {
         reap_all(&mut s)?;
         s.step_writer()?;
         assert_eq!(s.front.stats.canceled, 1);
-        assert_eq!(s.worker.stats.file_reads, u64::from(phase == payload));
+        assert_eq!(s.worker.stats.file_reads, u64::from(cfg!(feature = "ebpf")));
+        assert_eq!(s.worker.stats.record_reads, u64::from(phase == 1));
         assert_eq!(
             s.worker.stats.key_reads,
             u64::from(phase >= 1 || payload == 0)
@@ -313,7 +294,7 @@ fn disconnect_during_each_dependent_read_releases_credits_once() -> Result<()> {
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
 fn index_io_failure_cancels_without_a_false_miss() -> Result<()> {
-    let (tmp, mut s) = buffered_runs(100, &[])?;
+    let (tmp, mut s) = runs(100, INDEX_IO)?;
     let _client = connect(&s)?;
     s.front.accept()?;
     fs::OpenOptions::new()
@@ -338,7 +319,7 @@ fn index_io_failure_cancels_without_a_false_miss() -> Result<()> {
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
 fn empty_hits_and_misses_still_overlap_without_buffers() -> Result<()> {
-    let (_tmp, mut s) = runs(0, &["--initial-limit", "16"])?;
+    let (_tmp, mut s) = runs(0, &[INDEX_IO, &["--initial-limit", "16"]].concat())?;
     let _client = connect(&s)?;
     s.front.accept()?;
     for i in 0..8 {
@@ -364,7 +345,7 @@ fn empty_hits_and_misses_still_overlap_without_buffers() -> Result<()> {
 #[ignore = "requires io_uring and loopback TCP"]
 fn resolved_payloads_wait_without_repeating_the_lookup() -> Result<()> {
     for cancel in [false, true] {
-        let (_tmp, mut s) = buffered_runs(
+        let (_tmp, mut s) = runs(
             2048,
             &["--buffers", "2", "--depth", "2", "--initial-limit", "8"],
         )?;
@@ -377,6 +358,8 @@ fn resolved_payloads_wait_without_repeating_the_lookup() -> Result<()> {
         reap_all(&mut s)?;
         assert_eq!(s.worker.reads.available(), 0);
         assert_eq!(s.worker.stats.searches, 3);
+        // The first two reads overlap. The third search cannot start
+        // until one completes, so a warm table already knows this row.
         assert_eq!(s.worker.stats.file_reads, 2);
         if cancel {
             s.front.disconnect(2, &s.shared)?;
@@ -386,7 +369,13 @@ fn resolved_payloads_wait_without_repeating_the_lookup() -> Result<()> {
         reap_all(&mut s)?;
         s.step_writer()?;
         assert_eq!(s.worker.stats.key_reads, 3);
-        assert_eq!(s.worker.stats.file_reads, if cancel { 2 } else { 3 });
+        if cfg!(feature = "ebpf") {
+            assert_eq!(s.worker.stats.file_reads, if cancel { 2 } else { 3 });
+        } else {
+            assert_eq!(s.worker.stats.whole_values, 2);
+            assert_eq!(s.worker.stats.record_reuses, 1);
+            assert_eq!(s.worker.stats.mapped_values, u64::from(!cancel));
+        }
         assert_eq!(s.front.stats.canceled, u64::from(cancel));
         drained(&s);
         s.worker.finish(2)?;
@@ -397,9 +386,27 @@ fn resolved_payloads_wait_without_repeating_the_lookup() -> Result<()> {
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
 fn two_get_walkthrough_keeps_independent_searches_in_one_worker() -> Result<()> {
+    two_get_walkthrough(INDEX_IO)
+}
+
+#[cfg(not(feature = "ebpf"))]
+#[test]
+#[ignore = "requires io_uring, loopback TCP and 80 KiB of lockable memory"]
+fn warm_default_skips_all_four_runs_on_a_miss_and_only_reads_the_hit_record() -> Result<()> {
+    two_get_walkthrough(&[])
+}
+
+fn two_get_walkthrough(options: &[&str]) -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let mut cfg = config(&["--initial-limit", "8", "--writers", "1", "--depth", "2"]);
+    let warm_default = !cfg!(feature = "ebpf") && options.is_empty();
+    let limits = &["--initial-limit", "8", "--writers", "1", "--depth", "2"];
+    let mut cfg = config(&[options, limits].concat());
     cfg.dir = tmp.path().join("db");
+    cfg.table_policy = Some(if cfg!(feature = "ebpf") {
+        TablePolicy::Cold
+    } else {
+        TablePolicy::Warm
+    });
     lsm::build(lsm::Build {
         file: cfg.dir.clone(),
         records: 4096,
@@ -415,7 +422,11 @@ fn two_get_walkthrough_keeps_independent_searches_in_one_worker() -> Result<()> 
     s.dispatch()?;
     assert_eq!(
         s.worker.reads.pending(),
-        if cfg!(feature = "ebpf") { 1 } else { 2 }
+        if cfg!(feature = "ebpf") || warm_default {
+            1
+        } else {
+            2
+        }
     );
     assert_eq!(s.worker.stats.max_searches, 2);
     reap_all(&mut s)?;
@@ -423,9 +434,15 @@ fn two_get_walkthrough_keeps_independent_searches_in_one_worker() -> Result<()> 
     drained(&s);
     assert_eq!(s.front.stats.completed, 2);
     assert_eq!(s.worker.stats.tables_visited, 8);
-    // 783 lies on page 0 of the fourth table. The absent 4096 probes
-    // pages 0, 3 and 4 in all four tables.
-    assert_eq!(s.worker.stats.index_pages, 4 + 4 * 3);
+    // 783 lies on page 0 of the fourth run. Without the directory the
+    // absent 4096 probes pages 0, 3 and 4 in each of the four runs.
+    if warm_default {
+        assert_eq!(s.worker.stats.range_skips, 4);
+        assert_eq!(s.worker.stats.index_pages, 4);
+        assert_eq!(s.worker.stats.mapped_pages, 4);
+    } else {
+        assert_eq!(s.worker.stats.index_pages, 4 + 4 * 3);
+    }
     assert_eq!(s.worker.stats.key_reads, 1);
     let io = &s.worker.reads.counters;
     assert_eq!(io.file_sqes, io.file_cqes);
@@ -437,12 +454,13 @@ fn two_get_walkthrough_keeps_independent_searches_in_one_worker() -> Result<()> 
     }
     #[cfg(not(feature = "ebpf"))]
     {
-        assert_eq!(s.worker.stats.file_reads, 0);
-        assert_eq!(s.worker.stats.mapped_values, 1);
-        assert_eq!(s.worker.stats.record_populates, 1);
-        assert_eq!((io.advice_sqes, io.advice_cqes), (1, 1));
-        assert!(io.file_sqes >= 16);
-        assert_eq!(io.file_bytes, 16 * 4096);
+        assert_eq!(s.worker.stats.file_reads, 1);
+        assert_eq!(s.worker.stats.whole_values, 1);
+        assert_eq!(s.worker.stats.record_reads, 1);
+        assert_eq!((io.advice_sqes, io.advice_cqes), (0, 0));
+        let index_reads = if warm_default { 0 } else { 16 };
+        assert_eq!(io.file_sqes, index_reads + 1);
+        assert_eq!(io.file_bytes, index_reads * 4096 + 4112);
     }
     s.worker.finish(s.front.plan.buffers)?;
     Ok(())
@@ -452,7 +470,7 @@ fn two_get_walkthrough_keeps_independent_searches_in_one_worker() -> Result<()> 
 #[ignore = "requires io_uring and loopback TCP"]
 fn invalid_record_after_startup_is_never_a_negative_reply() -> Result<()> {
     use std::os::unix::fs::FileExt;
-    let (tmp, mut s) = buffered_runs(32, &[])?;
+    let (tmp, mut s) = runs(32, &[])?;
     let _client = connect(&s)?;
     s.front.accept()?;
     // Fault injection into the record kind after validation. Reading the
@@ -502,7 +520,7 @@ fn only_exact_eight_byte_keys_match_in_the_hash_control() -> Result<()> {
 #[ignore = "requires io_uring and loopback TCP"]
 fn corrupt_lane_does_not_cancel_the_neighboring_peer() -> Result<()> {
     use std::os::unix::fs::FileExt;
-    let (tmp, mut s) = buffered_runs(32, &["--initial-limit", "8", "--query-burst", "8"])?;
+    let (tmp, mut s) = runs(32, &["--initial-limit", "8", "--query-burst", "8"])?;
     let mut failed = connect(&s)?;
     let mut healthy = connect(&s)?;
     s.front.accept()?;

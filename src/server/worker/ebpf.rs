@@ -1,4 +1,4 @@
-//! Compile-time alternative to runs.rs. Batch only already admitted work.
+//! Cold tables only. Batch only already admitted work.
 //! Each search enter returns a complete set of offsets or terminal answers.
 //! Value reads, writer ownership and retirement stay on the common path.
 use super::{End, Index, Job, Payload, Record, Status, Worker};
@@ -113,7 +113,7 @@ impl Runs {
 
 impl Worker {
     pub(in crate::server) fn attach(&mut self) -> Result<()> {
-        let Index::Lsm(runs) = &mut self.index else {
+        let Index::Cold(runs) = &mut self.index else {
             return Ok(());
         };
         let h = runs.file;
@@ -141,7 +141,7 @@ impl Worker {
     }
 
     pub(super) fn flush_search(&mut self) -> Result<()> {
-        let Index::Lsm(runs) = &mut self.index else {
+        let Index::Cold(runs) = &mut self.index else {
             return Ok(());
         };
         let n = runs.jobs.len();
@@ -172,7 +172,7 @@ impl Worker {
         self.stats.searches += n as u64;
         self.stats.max_searches = self.stats.max_searches.max(n);
         for item in &items[..n] {
-            let Index::Lsm(runs) = &mut self.index else {
+            let Index::Cold(runs) = &mut self.index else {
                 unreachable!()
             };
             let job = runs.jobs.pop_front().unwrap();
