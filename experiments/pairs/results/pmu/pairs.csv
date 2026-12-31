@@ -1,0 +1,4 @@
+variant,profile,load,first,second,pairs,first_higher_goodput,first_lower_p99,median_goodput_ratio,median_goodput_delta,median_p99_ratio,median_p99_delta_us,median_coverage_delta_pp,median_generator_late_delta_pp,median_server_cpu_delta_pp,min_goodput_ratio,max_goodput_ratio,min_p99_delta_us,max_p99_delta_us,min_coverage_delta_pp,max_coverage_delta_pp
+reuse,uniform,200000,two,classic,6,6,6,1.099888,17000.75,0.646443,-189.117,8.117508,2.244535,36.597004,1.059557,1.209428,-223.852,-158.277,4.982112,15.447722
+reuse,uniform,200000,paired,classic,6,0,6,0.940771,-9508.25,0.742565,-137.878,-4.676685,-1.396889,182.467854,0.882077,0.982347,-227.661,-44.756,-9.430055,-1.45993
+reuse,uniform,200000,paired,two,6,0,1,0.85623,-26350.0,1.181332,60.5535,-12.901232,-3.490893,145.857062,0.791818,0.897238,-29.908,117.583,-18.57171,-9.304693

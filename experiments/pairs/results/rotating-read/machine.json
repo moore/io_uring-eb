@@ -1,0 +1,59 @@
+{
+  "host": "7.3.0-27-generic",
+  "cpu": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "siblings": [
+    "0-1",
+    "0-1",
+    "2-3",
+    "2-3",
+    "4-5",
+    "4-5",
+    "6-7",
+    "6-7",
+    "8-9",
+    "8-9",
+    "10-11",
+    "10-11",
+    "12-13",
+    "12-13",
+    "14-15",
+    "14-15"
+  ],
+  "kernel": "vmlinuz-7.3.0-27-generic",
+  "kernel_sha256": "7b43eb2b49e96c2add0de354aa6b63b8fc4ecee5a9a44faa1378322e6915223e",
+  "files": {
+    "/init": "e288b500c4717cfbf0dea3a6a6ff11d1172010442aab5ddc9a809cd5824f97da",
+    "/uring-kv": "58d2f982168241e4493dca40c2daba2ffca6a7f660e68bc344a580850941462e",
+    "/uring-kv-test": "70a68a8bac26d32644f37f1af628f4dad61e6b3692c99db368121d1178814c78",
+    "/ukv-plan.json": "cef09074bedc539a7a4813aeaaf85ebb155e020436d114809cedc204b401c121",
+    "/lib/x86_64-linux-gnu/libz.so.1": "aa53325c62fdc08cac7bb331f4da444667819cf60df6612a75b9205c99e81bda",
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1": "a1e90d180188096c5de561b8d1358ed345f096872f3a8411024997b80b5e75a0",
+    "/lib/x86_64-linux-gnu/libc.so.6": "f2f590ee5f77b622da2e0ed822a14442c9429b388e8a75c916be301327167f4f",
+    "/lib64/ld-linux-x86-64.so.2": "5296dbb31de5e1daff912f91d8ad40778b34b3b925682590a755dd304df06f4f",
+    "/lib/x86_64-linux-gnu/libm.so.6": "beb48d7b639d2cb1191243e3adc12beab771a03574877898b604b11a0584d3e7",
+    "/empty.ext4": "8ba99df4b12f7f20c57dc5fddf7107f6878e25532b42b11cd53d3cb56213d644"
+  },
+  "qemu": "QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4)",
+  "args": [
+    "-accel",
+    "kvm",
+    "-cpu",
+    "host,topoext=on",
+    "-smp",
+    "16,sockets=1,cores=8,threads=2",
+    "-m",
+    "4096M",
+    "-nodefaults",
+    "-no-reboot",
+    "-nic",
+    "none",
+    "-display",
+    "none"
+  ],
+  "fs": "UKV_FS type=0xef53",
+  "boot": "UKV_BOOT 7.3.0-27-generic online=0-15 ticks=100 clock=kvm-clock",
+  "guest_checks": [
+    "UKV_TEST PASS /uring-kv-test",
+    "UKV_PERF PASS"
+  ]
+}

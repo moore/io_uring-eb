@@ -14,10 +14,16 @@ locked memory is scarce or lock the index at startup when it fits.
 
 ## Can a second query worker raise timely throughput?
 
-**Proposed experiment, 2026-12-31.** Hold the layout and admission
-policy fixed. Find the demand at which the current server starts losing
-timely replies, then see whether a second query worker shifts that
-point while preserving p99 and service to slower connections.
+**Result, 2026-12-31.** The [paired-worker study](../experiments/pairs/README.md)
+compares one query worker and three writers, two query/writer pairs
+on separate cores and four pairs on SMT siblings. All use five physical
+server cores including the receiver. With separate record reads, two
+pairs improved timely throughput and answer p99 in all 96 matched
+comparisons from 200k to 1M offered GETs/s. With the locked index and
+record reuse, the single-query server had the lowest median p99 in nine
+of ten settings. We retired the paired scheduler. The two-query
+result is worth revisiting if separate reads become a priority. Slow
+storage, slow clients and an independent generator remain open tests.
 
 ### What the recent workload actually measured
 
@@ -77,17 +83,71 @@ a server limit from a throughput plateau.
    the query worker used 99.8% of a core, the receiver 57.6% and each
    writer 36–50%. This gives more room to detect scaling than the faster
    locked reader. Repeat on locked + directory and use hash as a control.
-3. Compare one and two query workers with the same writers and client
-   CPU placement. Try fixed connection assignment, private rings and
-   scratch buffers, shared immutable metadata, one owner per socket for
-   sends, and one global admission and memory budget. Check per-worker
-   queue depth, CPU and skew. Separately compare one query + three
-   writers against two queries + two writers at a fixed five server cores.
+3. **Tested at fixed core count.** The [archived study](../experiments/pairs/README.md)
+   changed the worker split while keeping the receiver and generator
+   placement fixed. Holding the writer count constant while adding
+   query workers would be a separate experiment.
 4. Sweep demand through saturation. Report scheduled, suppressed,
    locally refused, sent, admitted and timely rates alongside late and
    missing replies, per-client service and answer p99. Show generator
    headroom before interpreting a flat result. Repeat the cold/hot pair
    with both clients on the same worker and on different workers.
+
+### Would a query and its writer benefit from sharing a core?
+
+**Decision.** At 700k under uniform demand with record reuse, placing
+the writer on its query worker's sibling changed median matched goodput
+by +0.03% over rotating the writers. All three placement controls used
+SMT. Moving from two pairs on separate cores to four pairs on siblings
+also changed the number of threads. Four pairs had higher answer p99
+in every one of the 240 matched trials. The [report](../experiments/pairs/README.md#does-sharing-the-producers-core-help)
+explains why we kept the original server and removed the prototype.
+
+**Original hypothesis.** Keep the receiver on its own physical core. On each
+of the other four server cores, put a query thread on one hardware
+thread and a writer on its sibling. Assign both sides of a connection
+to the same pair. Share the immutable snapshot and keep one total
+admission limit and buffer budget. Give each query thread its own
+ring and scratch space.
+
+There are three possible benefits to distinguish.
+
+* **Load balance.** In the [native polling-disabled test](../experiments/index-residency/README.md#which-server-thread-is-busiest)
+  at 350k timely GETs/s, the locked index with a directory used 99.6%
+  of a CPU for search and 83.7%, 84.0% and 83.0% for sending. At that
+  rate, dividing the work evenly gives each pair about 25% of a
+  standalone core's query work and 63% of a core's send work. At 400k
+  each pair would have to handle 100k GETs/s. That is about 28% query
+  work and 72% send work in the same units. This is a sizing estimate
+  assuming unchanged work per GET. Contention, polling, wakeups and
+  changes in batch size can all change the cost.
+* **Overlap.** The [earlier two-query experiment](../experiments/uring-bpf/perf/cores/README.md#was-the-original-worker-saturated)
+  delivered 112,677 timely Rust GETs/s on one thread, 175,597 on two
+  siblings, and 227,057 on two physical cores. It paired two buffered
+  searches. A writer may compete for different resources. In another
+  [eBPF control](../experiments/uring-bpf/perf/server/README.md#put-pressure-on-one-physical-core-at-a-time),
+  unrelated computation on the query sibling lowered timely throughput
+  by 18.8% at 128 connections and eight tables.
+* **Locality.** The query produces a 4 KiB response that its writer
+  consumes soon afterwards. The siblings share a 512 KiB L2 on this
+  machine. A short handoff could keep the frame there. The search,
+  network stack and queued replies compete for that same space.
+
+The [earlier Rust search counters](../experiments/uring-bpf/perf/search/results/summary.csv)
+stop at the payload location. With eight tables and width 16 they
+counted 11.1 data and 21.7 instruction L2 misses per lookup. At width
+one, total misses were similar (32.0 versus 32.8) while cycles per
+lookup rose from 26,724 to 46,894. Misses can hit L3 and independent
+loads can overlap. To estimate stalls, distinguish load source and
+latency as described in [AMD's sampling guide](https://docs.amd.com/r/en-US/68658-uProf-getting-started-guide/Analyzing-Performance-Using-IBS-Data).
+The [record controls](../experiments/demand/compare/records/dispatch/summary.csv)
+track CPU time and page faults, which cannot answer that question.
+
+The [experiment](../experiments/pairs/README.md#what-changes-between-layouts)
+rotates the four writers one core over with the same routing rule,
+thread counts and scheduled arrivals. The assignment of a particular
+stream can still vary with completion timing. Another layout pairs
+like roles. Counter collection runs in a separate boot.
 
 ## What runs today
 

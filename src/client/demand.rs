@@ -20,11 +20,48 @@ enum Model {
     Combined,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum TrafficProfile {
+    /// Choose any connection with equal probability.
+    #[default]
+    Uniform,
+    /// Send 80% of offers to 12 clients, alternating groups every 250 ms.
+    Rotating,
+    /// Send 80% of offers to the first connection throughout the run.
+    Hot,
+}
+
+const GROUP: usize = 12;
+const ROTATION_NS: u64 = 250 * MS;
+
+impl TrafficProfile {
+    fn client(self, at: u64, connections: usize, routing: &mut Random) -> usize {
+        // IDs are global. Assign each to a generator only after this draw.
+        // Each consecutive group of 12 has two clients on each of six workers.
+        let (start, size) = match self {
+            Self::Uniform => return (routing.uniform() * connections as f64) as usize,
+            Self::Rotating => ((at / ROTATION_NS % 2) as usize * GROUP, GROUP),
+            Self::Hot => (0, 1),
+        };
+        if routing.uniform() < 0.8 {
+            start + (routing.uniform() * size as f64) as usize
+        } else {
+            // Sample the complement uniformly, skipping the active range.
+            let other = (routing.uniform() * (connections - size) as f64) as usize;
+            if other < start { other } else { other + size }
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 pub(super) struct Options {
     /// Model for application demand. Stochastic modes count every opportunity.
     #[arg(long = "demand", value_enum, default_value = "paced")]
     model: Model,
+    /// Route stochastic offers to connections (default uniform).
+    #[arg(long, value_enum)]
+    traffic_profile: Option<TrafficProfile>,
     /// Override --seed just for arrival times, burst states and client assignment.
     #[arg(long)]
     arrival_seed: Option<u64>,
@@ -83,7 +120,22 @@ impl Options {
         self.max_lag_us.unwrap_or(50) * 1000
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self, connections: usize) -> Result<()> {
+        if let Some(profile) = self.traffic_profile {
+            ensure!(
+                self.independent(),
+                "--traffic-profile requires stochastic --demand"
+            );
+            ensure!(
+                profile != TrafficProfile::Rotating || connections >= 2 * GROUP,
+                "--traffic-profile rotating requires at least {} connections",
+                2 * GROUP
+            );
+            ensure!(
+                profile != TrafficProfile::Hot || connections >= 2,
+                "--traffic-profile hot requires at least 2 connections"
+            );
+        }
         ensure!(
             self.independent()
                 || (!self.demand_only && self.max_lag_us.is_none() && self.arrival_seed.is_none()),
@@ -206,6 +258,7 @@ impl Trace {
         let mut state = Random(mix(seed ^ 0x1820_24ea_2ba7_8891));
         let mut gaps = Random(mix(seed ^ 0x9384_b8da_1856_2c75));
         let mut routing = Random(mix(seed ^ 0xc121_1b73_04c3_ad66));
+        let profile = opts.traffic_profile.unwrap_or_default();
         let phase_ns = cfg.phase_ms * MS;
         let bin_ns = cfg.sample_ms * MS;
         let mut on = opts.share() > 0. && state.uniform() < opts.duty();
@@ -213,7 +266,7 @@ impl Trace {
         let mut begin = 0.;
         let mut count = 0;
         let mut changes = 0;
-        // One common rate process, then uniform independent marking by client.
+        // One common rate process, then independent marking by client.
         // This preserves a surge across machines and across generator counts.
         for (phase, &rate) in cfg.rates.iter().enumerate() {
             let rates = opts.rates(rate);
@@ -252,7 +305,7 @@ impl Trace {
                             "realized demand exceeds {MAX_ATTEMPTS} opportunities, split the experiment into smaller runs"
                         );
                         let at = time as u64;
-                        let client = (routing.uniform() * cfg.connections as f64) as usize;
+                        let client = profile.client(at, cfg.connections, &mut routing);
                         let ordinal = trace.per_stream[client];
                         if !opts.demand_only {
                             trace.shards[client % cfg.generators].push(Arrival {
@@ -293,6 +346,7 @@ impl Trace {
     pub(super) fn describe(&self, cfg: &Bench, row: &mut Value) {
         let opts = &cfg.demand;
         row["demand"] = json!(opts.model);
+        row["traffic_profile"] = json!(opts.traffic_profile.unwrap_or_default());
         row["seed"] = json!(cfg.seed);
         row["arrival_seed"] = json!(opts.arrival_seed.unwrap_or(cfg.seed));
         row["sample_ms"] = json!(cfg.sample_ms);
@@ -380,6 +434,10 @@ pub(super) fn interval(cfg: &Bench, phase: usize, ms: u64, whole: bool) -> Value
 }
 
 impl super::Generator<'_> {
+    pub(super) fn late_offers(&self) -> usize {
+        self.local_rejected.values().map(|v| v.generator_late).sum()
+    }
+
     // Drop stale opportunities in groups. Never replay an expired phase, even
     // if a worker was descheduled for its entire duration.
     pub(super) fn discard_before(&mut self, cutoff: u64) {

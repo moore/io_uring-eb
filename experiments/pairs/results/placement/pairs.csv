@@ -1,0 +1,7 @@
+variant,profile,load,first,second,pairs,first_higher_goodput,first_lower_p99,median_goodput_ratio,median_goodput_delta,median_p99_ratio,median_p99_delta_us,median_coverage_delta_pp,median_generator_late_delta_pp,median_server_cpu_delta_pp,min_goodput_ratio,max_goodput_ratio,min_p99_delta_us,max_p99_delta_us,min_coverage_delta_pp,max_coverage_delta_pp
+reuse,uniform,200000,paired,rotated,6,5,1,1.001485,293.25,1.039341,24.822,0.13746,-0.081978,-5.141772,0.99944,1.008221,-32.95,52.653,-0.052359,0.759438
+reuse,uniform,200000,paired,split,6,1,5,0.999303,-126.0,0.972111,-18.664,-0.065132,0.066518,7.568648,0.996802,1.001403,-49.672,65.102,-0.297885,0.130341
+reuse,uniform,200000,rotated,split,6,0,4,0.997063,-569.75,0.935688,-44.405,-0.272638,0.137252,12.671408,0.991362,0.999949,-72.707,30.113,-0.804959,-0.004784
+reuse,uniform,700000,paired,rotated,6,5,3,1.000269,102.0,1.004426,3.411,0.013965,-0.014719,-21.540884,0.9824,1.002802,-44.673,61.993,-0.952619,0.15807
+reuse,uniform,700000,paired,split,6,1,4,0.998476,-581.25,0.962845,-28.474,-0.077578,0.077965,6.466738,0.980809,1.002705,-63.509,42.296,-1.040448,0.143324
+reuse,uniform,700000,rotated,split,6,1,4,0.998177,-684.0,0.97835,-16.57,-0.098762,0.099917,24.585713,0.996422,1.002318,-122.477,86.969,-0.202527,0.122819

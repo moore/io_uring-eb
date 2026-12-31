@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Four cores for search and replies · uring-kv archive</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f6f5;--paper:#fff;--ink:#173137;--sub:#52656a;
+  --line:#d9e2e1;--wash:#e9f1ef;--classic:#00756b;--two:#ac4b1b;--paired:#5f50ad}
+@media(prefers-color-scheme:dark){
+  :root{--bg:#10191c;--paper:#182428;--ink:#eff8f8;--sub:#b1c4c7;--line:#354b50;
+    --wash:#293a3f;--classic:#55d5c3;--two:#ffae80;--paired:#bdabff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif;
+  font-variant-numeric:tabular-nums}
+main{max-width:1060px;margin:auto;padding:30px 24px}
+h1,h2,p,figure{margin:0}
+h1{font:500 clamp(32px,4.4vw,46px)/1.12 Georgia,serif;letter-spacing:-.035em;margin:6px 0 10px}
+h2{font-size:18px;letter-spacing:-.015em}
+p,footer,figcaption{color:var(--sub);font-size:14px}
+.kicker{text-transform:uppercase;letter-spacing:.11em;font-size:12px;font-weight:700;color:var(--classic)}
+section{margin:16px 0;background:var(--paper);padding:18px 22px;border:1px solid var(--line);border-radius:14px}
+.row,.legend{display:flex;gap:10px 22px;align-items:center;flex-wrap:wrap}
+.legend{margin:14px 0;font-size:14px;font-weight:600}
+.legend span:before{content:"";display:inline-block;background:currentColor;width:11px;height:11px;margin-right:6px}
+.classic{color:var(--classic)}.two{color:var(--two)}.paired{color:var(--paired)}
+label{font-size:14px;font-weight:600}
+select{font:400 16px system-ui;color:inherit;background:var(--paper);border:1px solid var(--line);
+  padding:7px 9px;border-radius:7px;margin-left:6px}
+.plots,.detail{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
+svg{display:block;width:100%;margin-top:8px}
+text{fill:var(--sub);font:11px system-ui,sans-serif}
+g[data-rate]{cursor:pointer}
+g[data-rate]:hover .focus{fill:var(--wash)}
+figcaption{text-align:center;font-size:13px}
+.detail{grid-template-columns:1.2fr 1fr;align-items:start;margin-top:10px}
+table{border-collapse:collapse;width:100%;text-align:right;font-size:14px}
+td,th{padding:6px 2px;border-bottom:1px solid var(--line)}
+th:first-child{text-align:left}
+th[scope=row]{color:var(--sub);font-weight:500}
+.detail p,footer p+p,#context{margin-top:9px}
+@media(max-width:820px){.plots,.detail{grid-template-columns:1fr;gap:16px}
+  main{max-width:610px;padding:18px 10px}section{padding:14px 10px}.legend{gap:6px 18px}}
+@media(max-width:480px){table{font-size:clamp(12px,3.45vw,14px)}.legend{display:grid}}
+</style>
+<main>
+<header>
+  <p class="kicker">uring-kv archive · Linux KVM · 2 ms deadline</p>
+  <h1>Four cores for search and replies</h1>
+  <p><b>The paired-worker prototype has been retired.</b> In 720 main trials across 20 settings,
+  four pairs’ largest median gain over two query workers was <b>2.84%</b>
+  in timely GETs/s on matched schedules. Two workers had lower answer p99 in every setting.
+  With record reuse, Classic had the lowest median p99 in nine of ten settings.</p>
+</header>
+<section>
+  <div class="row">
+    <label>Traffic <select id="traffic"><option value="uniform">Uniform</option><option value="rotating">Rotating</option></select></label>
+    <label>Records <select id="records"><option value="reuse">Reuse mapping</option><option value="read">Separate reads</option></select></label>
+  </div>
+  <p id="context"></p>
+  <div class="legend">
+    <span class="classic">Classic · 1 query + 3 writers</span>
+    <span class="two">Two · 2 queries + 2 writers</span>
+    <span class="paired">Paired · 4 queries + 4 sibling writers</span>
+  </div>
+  <p>Classic and Two used one thread per core. Paired put each query worker and its writer on the same core.
+  Bars show medians of 12 schedules. Select a group of bars to inspect that rate.</p>
+  <div class="plots">
+    <figure><h2>Timely GETs/s</h2><svg id="good" viewBox="0 0 360 200" role="img"></svg>
+      <figcaption>Nominal offers/s · higher bars are better</figcaption></figure>
+    <figure><h2>Answer p99 in µs</h2><svg id="tail" viewBox="0 0 360 200" role="img"></svg>
+      <figcaption>Nominal offers/s · lower bars are better</figcaption></figure>
+  </div>
+</section>
+<section>
+  <label>Nominal offers/s <select id="rate"></select></label>
+  <div class="detail" aria-live="polite">
+    <table aria-label="Median of 12 schedules">
+      <thead><tr><th>Median</th><th class="classic">Classic</th><th class="two">Two</th><th class="paired">Paired</th></tr></thead>
+      <tbody id="metrics"></tbody>
+    </table>
+    <div>
+      <h2>What did four pairs change?</h2>
+      <table aria-label="Four pairs compared within each schedule">
+        <thead><tr><th>Against</th><th>Timely GETs/s</th><th>Wins</th><th>p99</th></tr></thead>
+        <tbody id="delta"></tbody>
+      </table>
+      <p>Changes are medians of 12 matched comparisons. A win means four pairs delivered more timely GETs on the same schedule.</p>
+      <p id="warning"></p>
+    </div>
+  </div>
+</section>
+<section>
+  <h2>Did sharing a core with the query’s own writer help?</h2>
+  <div class="detail">
+    <div>
+      <p>Throughput barely changed. In 36 separate trials with uniform traffic and record reuse, all layouts ran
+      four query workers and four writers on four cores using simultaneous multithreading (SMT).</p>
+      <p><b>Rotated</b> put each query worker beside a different worker’s writer.
+      <b>Split</b> put all query workers on two cores and all writers on the other two.</p>
+    </div>
+    <div>
+      <table aria-label="Effect of placing each query and its own writer on the same core">
+        <thead><tr><th>Offers/s</th><th>Paired vs.</th><th>Timely GETs/s</th><th>Answer p99</th></tr></thead>
+        <tbody><tr><th scope="row">200k</th><td>Rotated</td><td>+0.15%</td><td>+24.8 µs</td></tr>
+<tr><th scope="row">200k</th><td>Split</td><td>-0.07%</td><td>-18.7 µs</td></tr>
+<tr><th scope="row">700k</th><td>Rotated</td><td>+0.03%</td><td>+3.4 µs</td></tr>
+<tr><th scope="row">700k</th><td>Split</td><td>-0.15%</td><td>-28.5 µs</td></tr></tbody>
+      </table>
+      <p>Median changes across six matched schedules. SMT stayed enabled throughout, so this comparison only tests placement.</p>
+    </div>
+  </div>
+</section>
+<footer>
+  <p><b>Coverage</b> counts verified hits and misses within 2 ms of scheduled arrival, divided by all offers.
+  Answer p99 includes late replies and excludes unanswered GETs. Generator late, client gated and unanswered also use all offers.
+  Client gating includes backoff, window limits and local refusals. Each metric has its own median.</p>
+  <p><b>Setup</b> · All layouts reserve a fifth core for receiving requests. Ryzen 9 5900HX, Linux KVM,
+  128 loopback connections, eight warm tables, locked indexes,
+  4 KiB values and one scheduled miss in twenty. Bursty Poisson traffic alternates between 0.5× and 2.5×
+  the nominal rate. Each trial measures two seconds after two seconds of warmup.</p>
+</footer>
+</main>
+<script type="application/json" id="data">{"uniform-reuse":[{"rate":100000,"arms":[{"goodput":98435.5,"answer_p99_us":77.808,"timely_offered_pct":99.887816,"generator_late_pct":0.112184,"client_gated_pct":0.0,"send_rate":98435.5,"unanswered_pct":0.0},{"goodput":98457.75,"answer_p99_us":79.339,"timely_offered_pct":99.896055,"generator_late_pct":0.103945,"client_gated_pct":0.0,"send_rate":98457.75,"unanswered_pct":0.0},{"goodput":98471.75,"answer_p99_us":90.8,"timely_offered_pct":99.913697,"generator_late_pct":0.086303,"client_gated_pct":0.0,"send_rate":98471.75,"unanswered_pct":0.0}],"differences":[{"gain":0.025999999999992696,"tail":12.976,"wins":11},{"gain":0.016499999999997073,"tail":11.0685,"wins":10}]},{"rate":200000,"arms":[{"goodput":183176.75,"answer_p99_us":120.9025,"timely_offered_pct":92.94782,"generator_late_pct":7.05218,"client_gated_pct":0.0,"send_rate":183176.75,"unanswered_pct":0.0},{"goodput":183150.5,"answer_p99_us":223.343,"timely_offered_pct":92.873104,"generator_late_pct":7.126896,"client_gated_pct":0.0,"send_rate":183152.0,"unanswered_pct":0.0},{"goodput":183856.75,"answer_p99_us":624.3275,"timely_offered_pct":93.262351,"generator_late_pct":6.736637,"client_gated_pct":0.0,"send_rate":183859.0,"unanswered_pct":0.00147}],"differences":[{"gain":0.37570000000000103,"tail":505.2005,"wins":11},{"gain":0.4342000000000068,"tail":404.392,"wins":12}]},{"rate":400000,"arms":[{"goodput":267016.25,"answer_p99_us":143.242,"timely_offered_pct":67.900035,"generator_late_pct":32.061713,"client_gated_pct":0.0,"send_rate":267016.25,"unanswered_pct":0.0},{"goodput":266685.0,"answer_p99_us":287.864,"timely_offered_pct":67.68177,"generator_late_pct":32.31823,"client_gated_pct":0.0,"send_rate":266685.0,"unanswered_pct":0.0},{"goodput":269865.0,"answer_p99_us":823.1705,"timely_offered_pct":68.751351,"generator_late_pct":31.248013,"client_gated_pct":0.0,"send_rate":269867.5,"unanswered_pct":0.000787}],"differences":[{"gain":1.0199999999999987,"tail":674.6925,"wins":12},{"gain":1.2829999999999897,"tail":538.771,"wins":12}]},{"rate":700000,"arms":[{"goodput":369784.25,"answer_p99_us":131.015,"timely_offered_pct":53.634536,"generator_late_pct":46.365464,"client_gated_pct":0.0,"send_rate":369784.25,"unanswered_pct":0.0},{"goodput":371107.5,"answer_p99_us":261.7065,"timely_offered_pct":53.746207,"generator_late_pct":46.253334,"client_gated_pct":0.0,"send_rate":371107.5,"unanswered_pct":0.0},{"goodput":373963.5,"answer_p99_us":736.7355,"timely_offered_pct":54.302032,"generator_late_pct":45.080513,"client_gated_pct":0.0,"send_rate":374132.0,"unanswered_pct":0.000731}],"differences":[{"gain":1.218000000000008,"tail":606.563,"wins":11},{"gain":0.9638000000000035,"tail":470.518,"wins":11}]},{"rate":1000000,"arms":[{"goodput":435967.75,"answer_p99_us":133.4065,"timely_offered_pct":44.33706,"generator_late_pct":55.66294,"client_gated_pct":0.0,"send_rate":435967.75,"unanswered_pct":0.0},{"goodput":439931.75,"answer_p99_us":266.577,"timely_offered_pct":44.599549,"generator_late_pct":55.400451,"client_gated_pct":0.0,"send_rate":439931.75,"unanswered_pct":0.0},{"goodput":447045.75,"answer_p99_us":795.251,"timely_offered_pct":45.310284,"generator_late_pct":54.689539,"client_gated_pct":0.0,"send_rate":447108.0,"unanswered_pct":0.000333}],"differences":[{"gain":2.493400000000001,"tail":657.2715,"wins":12},{"gain":1.6051999999999955,"tail":529.0285,"wins":12}]}],"uniform-read":[{"rate":100000,"arms":[{"goodput":98410.5,"answer_p99_us":137.9015,"timely_offered_pct":99.927436,"generator_late_pct":0.072564,"client_gated_pct":0.0,"send_rate":98428.25,"unanswered_pct":0.000254},{"goodput":98446.0,"answer_p99_us":82.957,"timely_offered_pct":99.894057,"generator_late_pct":0.105943,"client_gated_pct":0.0,"send_rate":98446.0,"unanswered_pct":0.0},{"goodput":98447.5,"answer_p99_us":92.062,"timely_offered_pct":99.893418,"generator_late_pct":0.106582,"client_gated_pct":0.0,"send_rate":98447.5,"unanswered_pct":0.0}],"differences":[{"gain":-0.031999999999998696,"tail":-44.807,"wins":1},{"gain":-0.0008000000000008001,"tail":9.228,"wins":5}]},{"rate":200000,"arms":[{"goodput":168380.25,"answer_p99_us":764.6415,"timely_offered_pct":85.81681,"generator_late_pct":2.001235,"client_gated_pct":12.083902,"send_rate":168762.25,"unanswered_pct":0.201064},{"goodput":182374.0,"answer_p99_us":235.0905,"timely_offered_pct":92.557492,"generator_late_pct":7.437944,"client_gated_pct":0.0,"send_rate":182383.25,"unanswered_pct":0.001798},{"goodput":182818.5,"answer_p99_us":363.845,"timely_offered_pct":92.836206,"generator_late_pct":7.160979,"client_gated_pct":0.0,"send_rate":182818.5,"unanswered_pct":0.001134}],"differences":[{"gain":8.430599999999998,"tail":-414.236,"wins":12},{"gain":0.36329999999999973,"tail":141.213,"wins":12}]},{"rate":400000,"arms":[{"goodput":237433.5,"answer_p99_us":763.5955,"timely_offered_pct":60.912001,"generator_late_pct":5.988787,"client_gated_pct":33.078665,"send_rate":238134.0,"unanswered_pct":0.177073},{"goodput":264986.75,"answer_p99_us":285.6685,"timely_offered_pct":67.291073,"generator_late_pct":32.7081,"client_gated_pct":0.0,"send_rate":264995.25,"unanswered_pct":0.001089},{"goodput":268065.5,"answer_p99_us":683.217,"timely_offered_pct":68.230324,"generator_late_pct":31.765165,"client_gated_pct":0.0,"send_rate":268067.5,"unanswered_pct":0.000546}],"differences":[{"gain":12.330200000000001,"tail":-112.2975,"wins":12},{"gain":0.933000000000006,"tail":391.103,"wins":12}]},{"rate":700000,"arms":[{"goodput":330075.5,"answer_p99_us":752.1035,"timely_offered_pct":47.782986,"generator_late_pct":20.173122,"client_gated_pct":31.876545,"send_rate":331107.75,"unanswered_pct":0.151458},{"goodput":369568.0,"answer_p99_us":275.69,"timely_offered_pct":53.533199,"generator_late_pct":46.466511,"client_gated_pct":0.0,"send_rate":369570.75,"unanswered_pct":0.000714},{"goodput":372967.75,"answer_p99_us":595.246,"timely_offered_pct":54.082537,"generator_late_pct":45.916414,"client_gated_pct":0.0,"send_rate":372985.0,"unanswered_pct":0.001467}],"differences":[{"gain":13.08180000000001,"tail":-147.3955,"wins":12},{"gain":0.8661999999999948,"tail":330.726,"wins":12}]},{"rate":1000000,"arms":[{"goodput":359140.0,"answer_p99_us":771.088,"timely_offered_pct":36.398332,"generator_late_pct":34.172707,"client_gated_pct":29.487383,"send_rate":360224.0,"unanswered_pct":0.111654},{"goodput":436395.5,"answer_p99_us":285.5605,"timely_offered_pct":44.494045,"generator_late_pct":55.505879,"client_gated_pct":0.0,"send_rate":436412.0,"unanswered_pct":0.000652},{"goodput":441768.0,"answer_p99_us":609.197,"timely_offered_pct":44.817227,"generator_late_pct":55.179049,"client_gated_pct":0.0,"send_rate":441774.25,"unanswered_pct":0.000788}],"differences":[{"gain":22.89000000000001,"tail":-157.7985,"wins":12},{"gain":1.2483000000000022,"tail":308.3465,"wins":12}]}],"rotating-reuse":[{"rate":100000,"arms":[{"goodput":98390.25,"answer_p99_us":83.344,"timely_offered_pct":99.84701,"generator_late_pct":0.14192,"client_gated_pct":0.0096,"send_rate":98399.5,"unanswered_pct":0.0},{"goodput":98407.0,"answer_p99_us":86.405,"timely_offered_pct":99.867338,"generator_late_pct":0.132446,"client_gated_pct":0.000697,"send_rate":98407.0,"unanswered_pct":0.0},{"goodput":98462.0,"answer_p99_us":111.221,"timely_offered_pct":99.903668,"generator_late_pct":0.094674,"client_gated_pct":0.002009,"send_rate":98462.0,"unanswered_pct":0.0}],"differences":[{"gain":0.06139999999998924,"tail":27.9375,"wins":12},{"gain":0.043400000000004546,"tail":24.883,"wins":11}]},{"rate":200000,"arms":[{"goodput":182665.0,"answer_p99_us":135.924,"timely_offered_pct":93.11925,"generator_late_pct":6.871814,"client_gated_pct":0.004956,"send_rate":182782.25,"unanswered_pct":0.0},{"goodput":184824.0,"answer_p99_us":152.1395,"timely_offered_pct":93.764467,"generator_late_pct":6.234391,"client_gated_pct":0.000506,"send_rate":184824.25,"unanswered_pct":0.0},{"goodput":186698.25,"answer_p99_us":190.731,"timely_offered_pct":94.751414,"generator_late_pct":5.218364,"client_gated_pct":0.001956,"send_rate":186702.0,"unanswered_pct":0.00039}],"differences":[{"gain":1.774000000000009,"tail":53.8785,"wins":12},{"gain":0.9414000000000033,"tail":38.0065,"wins":12}]},{"rate":400000,"arms":[{"goodput":268624.5,"answer_p99_us":200.97,"timely_offered_pct":68.251392,"generator_late_pct":31.741559,"client_gated_pct":0.007338,"send_rate":268624.5,"unanswered_pct":0.0},{"goodput":270873.75,"answer_p99_us":173.394,"timely_offered_pct":68.908359,"generator_late_pct":31.091641,"client_gated_pct":0.0,"send_rate":270873.75,"unanswered_pct":0.0},{"goodput":273063.25,"answer_p99_us":217.5485,"timely_offered_pct":69.810836,"generator_late_pct":29.808457,"client_gated_pct":0.000751,"send_rate":273065.25,"unanswered_pct":0.000459}],"differences":[{"gain":2.4043999999999954,"tail":15.811,"wins":11},{"gain":1.4413999999999927,"tail":41.4685,"wins":11}]},{"rate":700000,"arms":[{"goodput":368327.0,"answer_p99_us":138.3655,"timely_offered_pct":53.517794,"generator_late_pct":46.482097,"client_gated_pct":0.0,"send_rate":368327.0,"unanswered_pct":0.0},{"goodput":373995.25,"answer_p99_us":164.842,"timely_offered_pct":54.275557,"generator_late_pct":45.724443,"client_gated_pct":0.0,"send_rate":373995.25,"unanswered_pct":0.0},{"goodput":382125.75,"answer_p99_us":210.667,"timely_offered_pct":55.401956,"generator_late_pct":44.597066,"client_gated_pct":0.000366,"send_rate":382129.0,"unanswered_pct":0.000183}],"differences":[{"gain":3.6283999999999983,"tail":72.5965,"wins":12},{"gain":1.9797999999999982,"tail":45.2015,"wins":12}]},{"rate":1000000,"arms":[{"goodput":434556.0,"answer_p99_us":141.795,"timely_offered_pct":44.001111,"generator_late_pct":55.998889,"client_gated_pct":0.0,"send_rate":434556.0,"unanswered_pct":0.0},{"goodput":447609.0,"answer_p99_us":167.585,"timely_offered_pct":45.313332,"generator_late_pct":54.686668,"client_gated_pct":0.0,"send_rate":447609.0,"unanswered_pct":0.0},{"goodput":459924.25,"answer_p99_us":214.6,"timely_offered_pct":46.746299,"generator_late_pct":53.2536,"client_gated_pct":0.000666,"send_rate":459938.25,"unanswered_pct":0.000154}],"differences":[{"gain":5.958799999999997,"tail":71.7875,"wins":12},{"gain":2.8435999999999906,"tail":45.8145,"wins":12}]}],"rotating-read":[{"rate":100000,"arms":[{"goodput":98456.5,"answer_p99_us":151.055,"timely_offered_pct":99.906891,"generator_late_pct":0.085565,"client_gated_pct":0.002976,"send_rate":98458.25,"unanswered_pct":0.002622},{"goodput":98411.5,"answer_p99_us":90.1435,"timely_offered_pct":99.863572,"generator_late_pct":0.135617,"client_gated_pct":0.0005,"send_rate":98411.5,"unanswered_pct":0.0},{"goodput":98445.75,"answer_p99_us":110.9205,"timely_offered_pct":99.904337,"generator_late_pct":0.093656,"client_gated_pct":0.001668,"send_rate":98449.75,"unanswered_pct":0.0}],"differences":[{"gain":-0.005399999999999849,"tail":-39.962,"wins":5},{"gain":0.035399999999996545,"tail":21.4695,"wins":12}]},{"rate":200000,"arms":[{"goodput":164197.75,"answer_p99_us":743.7225,"timely_offered_pct":83.5203,"generator_late_pct":0.776063,"client_gated_pct":15.632002,"send_rate":164316.5,"unanswered_pct":0.057669},{"goodput":184969.25,"answer_p99_us":168.3125,"timely_offered_pct":93.799168,"generator_late_pct":6.193347,"client_gated_pct":0.000651,"send_rate":184995.5,"unanswered_pct":0.00441},{"goodput":186510.0,"answer_p99_us":194.3635,"timely_offered_pct":94.548259,"generator_late_pct":5.443195,"client_gated_pct":0.001149,"send_rate":186511.5,"unanswered_pct":0.001504}],"differences":[{"gain":13.225599999999993,"tail":-551.461,"wins":12},{"gain":0.7635999999999976,"tail":25.7865,"wins":12}]},{"rate":400000,"arms":[{"goodput":239491.0,"answer_p99_us":767.783,"timely_offered_pct":61.165714,"generator_late_pct":4.562179,"client_gated_pct":34.085115,"send_rate":239900.5,"unanswered_pct":0.10533},{"goodput":271685.0,"answer_p99_us":206.107,"timely_offered_pct":69.001433,"generator_late_pct":30.975884,"client_gated_pct":0.003154,"send_rate":271706.0,"unanswered_pct":0.007022},{"goodput":275216.0,"answer_p99_us":225.0525,"timely_offered_pct":69.861645,"generator_late_pct":30.131317,"client_gated_pct":0.002013,"send_rate":275230.0,"unanswered_pct":0.001579}],"differences":[{"gain":14.48179999999999,"tail":-540.198,"wins":12},{"gain":1.2996999999999925,"tail":18.0675,"wins":12}]},{"rate":700000,"arms":[{"goodput":336448.25,"answer_p99_us":753.3045,"timely_offered_pct":48.744067,"generator_late_pct":13.011968,"client_gated_pct":38.50284,"send_rate":337095.25,"unanswered_pct":0.094604},{"goodput":375709.0,"answer_p99_us":190.9565,"timely_offered_pct":54.4824,"generator_late_pct":45.510672,"client_gated_pct":6.3e-05,"send_rate":375741.25,"unanswered_pct":0.000731},{"goodput":381535.25,"answer_p99_us":220.4785,"timely_offered_pct":55.364625,"generator_late_pct":44.634796,"client_gated_pct":0.000649,"send_rate":381535.5,"unanswered_pct":0.00018}],"differences":[{"gain":13.959399999999999,"tail":-531.7265,"wins":12},{"gain":1.4785999999999966,"tail":28.1025,"wins":12}]},{"rate":1000000,"arms":[{"goodput":347643.75,"answer_p99_us":743.9255,"timely_offered_pct":35.374347,"generator_late_pct":24.970729,"client_gated_pct":39.639941,"send_rate":348328.25,"unanswered_pct":0.069323},{"goodput":449712.75,"answer_p99_us":195.539,"timely_offered_pct":45.746499,"generator_late_pct":54.2515,"client_gated_pct":0.000172,"send_rate":449718.25,"unanswered_pct":0.001105},{"goodput":459162.0,"answer_p99_us":224.295,"timely_offered_pct":46.719006,"generator_late_pct":53.279754,"client_gated_pct":0.002815,"send_rate":459261.75,"unanswered_pct":0.000488}],"differences":[{"gain":31.965500000000002,"tail":-515.5245,"wins":12},{"gain":2.1355000000000013,"tail":28.729,"wins":12}]}]}</script>
+<script>
+const byId=id=>document.getElementById(id);
+const data=JSON.parse(byId('data').textContent);
+const traffic=byId('traffic'), records=byId('records'), rate=byId('rate');
+const labels=['Classic','Two','Paired'];
+const number=v=>Math.round(v).toLocaleString('en-US');
+const short=v=>v===1000000?'1M':v===0?'0':v/1000+'k';
+const pct=v=>v.toFixed(2)+'%';
+const signed=(v,n)=> Math.abs(v)<0.5*10**(-n)?'0':(v>0?'+':'')+v.toFixed(n);
+const rows=()=>data[traffic.value+'-'+records.value];
+rate.innerHTML=rows().map(r=>'<option value="'+r.rate+'">'+number(r.rate)+'</option>').join('');
+rate.value='400000';
+
+function chart(id,key,top,title){
+  const svg=byId(id);
+  svg.setAttribute('aria-label',title+' by nominal offers per second. Select a rate for exact values.');
+  let out='';
+  for(let i=0;i<=5;i++){
+    const y=174-32*i, tick=top*i/5;
+    out+='<line x1="36" x2="358" y1="'+y+'" y2="'+y+'" stroke="var(--line)"/>'+
+         '<text x="32" y="'+(y+4)+'" text-anchor="end">'+(id==='good'?short(tick):tick)+'</text>';
+  }
+  rows().forEach((r,i)=>{
+    const x=69+64*i, selected=+rate.value===r.rate;
+    out+='<g data-rate="'+r.rate+'"><rect class="focus" x="'+(x-30)+'" y="6" width="60" height="193" rx="5" fill="'+
+         (selected?'var(--wash)':'transparent')+'"/>';
+    r.arms.forEach((a,j)=>{
+      const h=160*a[key]/top;
+      out+='<rect x="'+(x+16*j-23)+'" y="'+(174-h)+'" width="14" height="'+h+'" rx="1" fill="var(--'+
+           labels[j].toLowerCase()+')"><title>'+labels[j]+' · '+number(a[key])+' '+title+'</title></rect>';
+    });
+    out+='<text x="'+x+'" y="191" text-anchor="middle" style="font-weight:'+(selected?750:450)+'">'+short(r.rate)+'</text></g>';
+  });
+  svg.innerHTML=out;
+}
+const line=(label,values)=>'<tr><th scope="row">'+label+'</th>'+values.map(v=>'<td>'+v+'</td>').join('')+'</tr>';
+function render(){
+  byId('context').textContent=(traffic.value==='uniform'?'Offers spread across all 128 connections. ':
+    'Every 250 ms, 80% of offers switch between two groups of 12 connections. ')+
+    (records.value==='reuse'?'First access populates a record for later mapped reads.':'The server reads the key and value separately through io_uring.');
+  chart('good','goodput',500000,'timely GETs/s');
+  chart('tail','answer_p99_us',1000,'µs p99');
+  const r=rows().find(d=>d.rate===+rate.value);
+  const metrics=[['Timely GETs/s','goodput',number],['Answer p99, µs','answer_p99_us',v=>v.toFixed(1)],
+    ['Coverage','timely_offered_pct',pct],['Sent GETs/s','send_rate',number],
+    ['Generator late','generator_late_pct',pct],['Client gated','client_gated_pct',pct],['Unanswered','unanswered_pct',pct]];
+  byId('metrics').innerHTML=metrics.map(([label,key,fmt])=>line(label,r.arms.map(a=>fmt(a[key])))).join('');
+  byId('delta').innerHTML=r.differences.map((d,i)=>line(labels[i],[signed(d.gain,2)+'%',d.wins+'/12',signed(d.tail,1)+' µs'])).join('');
+  byId('warning').textContent='The generator skips offers when it falls over 50 µs behind schedule. '+
+    'At high loads, generator delays can hide spare server capacity.';
+}
+for(const input of [traffic,records,rate]) input.addEventListener('change',render);
+for(const id of ['good','tail']) byId(id).addEventListener('click',event=>{
+  const group=event.target.closest('[data-rate]');
+  if(group){rate.value=group.dataset.rate;render()}
+});
+render();
+</script>
+</html>

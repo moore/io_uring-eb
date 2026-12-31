@@ -171,7 +171,7 @@ impl Bench {
     }
 
     fn validate_pacing(&self) -> Result<()> {
-        self.demand.validate()?;
+        self.demand.validate(self.connections)?;
         ensure!(
             (1..=MAX_BATCH).contains(&self.batch_size),
             "batch-size must be 1..{MAX_BATCH}"
@@ -991,6 +991,12 @@ pub fn bench(mut cfg: Bench) -> Result<()> {
     });
     if let Some(t) = &trace {
         t.describe(&cfg, &mut report);
+        report["generator_late_per_generator"] = json!(
+            generators
+                .iter()
+                .map(Generator::late_offers)
+                .collect::<Vec<_>>()
+        );
         report["timing"] = json!("scheduled_arrival_to_reply");
     } else {
         report["demand"] = json!("paced");

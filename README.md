@@ -307,6 +307,12 @@ The [benchmark runner](docs/autotuning.md#cpu-placement) pins threads
 by default when it has enough cores. It also accepts explicit layouts.
 Pinning controls where the threads run. NUMA memory policy is separate.
 
+We also tested putting each query worker and its writer on the two
+hardware threads of one physical core. That layout raised answer p99
+in all 240 matched comparisons against two pairs on separate cores.
+We retired the prototype and kept the [SMT study](experiments/pairs/README.md)
+and [offline charts](experiments/pairs/report.html).
+
 ## Measure backpressure
 
 After the ten-connection example, check `ulimit -n` in both terminals.

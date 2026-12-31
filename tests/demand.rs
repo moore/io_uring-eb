@@ -72,6 +72,49 @@ fn deterministic_preview_is_independent_of_workers_windows_and_key_seed() {
 }
 
 #[test]
+fn traffic_profiles_change_only_client_assignment() {
+    let run = |profile: Option<&str>, workers| {
+        let mut args = vec![
+            "--rates",
+            "20000,20000",
+            "--phase-ms",
+            "2000",
+            "--sample-ms",
+            "10",
+            "--connections",
+            "128",
+            "--arrival-seed",
+            "60100",
+            "--generators",
+            workers,
+        ];
+        if let Some(name) = profile {
+            args.extend(["--traffic-profile", name]);
+        }
+        preview("combined", &args)
+    };
+    let uniform = run(None, "1");
+    assert_eq!(uniform, run(Some("uniform"), "6"));
+    assert_eq!(uniform[0]["traffic_profile"], "uniform");
+    // First archived mmap schedule from the combined-demand comparison.
+    assert_eq!(uniform[0]["schedule_id"], "09eba3c040c6277a");
+    for profile in ["rotating", "hot"] {
+        let rows = run(Some(profile), "1");
+        assert_eq!(rows, run(Some(profile), "6"));
+        assert_eq!(rows[0]["traffic_profile"], profile);
+        assert_ne!(rows[0]["schedule_id"], uniform[0]["schedule_id"]);
+        assert_eq!(rows[1..], uniform[1..]);
+        let offers = rows[0]["offered_per_stream"].as_array().unwrap();
+        let total = offers.iter().map(|v| v.as_u64().unwrap()).sum::<u64>();
+        assert!(offers.iter().all(|v| v.as_u64().unwrap() > 0));
+        if profile == "hot" {
+            let hot = offers[0].as_u64().unwrap() as f64 / total as f64;
+            assert!((0.79..0.81).contains(&hot));
+        }
+    }
+}
+
+#[test]
 fn stationary_rates_exponential_gaps_and_count_dispersion() {
     // For a stationary two-state rate with autocovariance V exp(-t/tau),
     // integrating over a bin of length T gives this variance / mean.
@@ -142,6 +185,8 @@ fn empty_intervals_are_counted_without_faking_dispersion() {
 fn invalid_or_irrelevant_parameters_fail_before_connecting() {
     for (model, flag, value) in [
         ("paced", "--arrival-seed", "0"),
+        ("paced", "--traffic-profile", "hot"),
+        ("poisson", "--traffic-profile", "rotating"),
         ("poisson", "--burst-on-us", "1"),
         ("bursty", "--burst-off-us", "0"),
         ("bursty", "--burst-share", "0.5"),
@@ -159,6 +204,37 @@ fn invalid_or_irrelevant_parameters_fail_before_connecting() {
         assert!(
             error.contains(flag) || error.contains("burst durations"),
             "{error}"
+        );
+    }
+}
+
+#[test]
+fn skewed_profiles_require_enough_distinct_clients() {
+    for (profile, short, minimum) in [("rotating", "23", "24"), ("hot", "1", "2")] {
+        let args = |n| {
+            [
+                "--traffic-profile",
+                profile,
+                "--rates",
+                "5000",
+                "--connections",
+                n,
+            ]
+        };
+        let out = Command::new(env!("CARGO_BIN_EXE_uring-kv"))
+            .args(["bench", "--demand-only", "--demand", "poisson"])
+            .args(args(short))
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains(&format!("at least {minimum} connections")),
+            "{error}"
+        );
+        assert_eq!(
+            preview("poisson", &args(minimum))[0]["traffic_profile"],
+            profile
         );
     }
 }

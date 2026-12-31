@@ -63,8 +63,8 @@ which gives the same arrival process as merging independent streams.
 `offered_on` counts all ON arrivals, including the background.
 
 A single state schedule represents a common event such as a traffic surge
-affecting many application instances. Independently assigning each arrival
-uniformly to one client gives each connection its own Poisson stream
+affecting many application instances. By default the generator assigns each
+arrival uniformly to one client, giving each connection its own Poisson stream
 conditional on that schedule. Independent burst clocks per client would
 smooth the aggregate as connections increased. A shared state preserves
 the surge when testing 8 or 4,000 clients. It does not combine their writes,
@@ -75,6 +75,35 @@ are hypotheses, with no production trace used to fit them. They cover
 short-range correlation at one time scale. They leave key popularity,
 record size, reads versus writes, multi-GET dependencies, session behavior
 and correlation between slow keys and arrival peaks for separate studies.
+
+## Choose which connections receive demand
+
+Use `--traffic-profile` with Poisson, bursty or combined demand. It
+changes which virtual client receives each offer. Arrival times and
+burst boundaries stay fixed for a given schedule. The first JSON line
+of a preview or live test records the selected `traffic_profile`.
+Connection IDs below start at zero.
+
+| Profile | Where each offer goes | Minimum connections |
+| --- | --- | ---: |
+| `uniform` (default) | All connections have equal probability. | 1 |
+| `rotating` | With 80% probability, choose uniformly among connections 0–11 for the first 250 ms, then 12–23 for the next 250 ms. Alternate throughout the run. | 24 |
+| `hot` | With 80% probability, choose connection 0 for the entire run. | 2 |
+
+Both skewed profiles distribute the other 20% uniformly over connections
+outside the current active group. In `rotating`, the previous group still
+receives this background demand. The 250 ms clock starts at the first
+phase and runs continuously across phase boundaries. Each group of 12
+contains two clients per generator when using six generators. Changing
+the number of generators leaves the chosen clients unchanged.
+
+For example, add `--traffic-profile rotating` to the preview command above,
+then compare its `offered_per_stream` with the uniform run. The shares are
+probabilities for individual offers. The observed shares vary, especially
+in short runs. The client still applies its own window and backoff, so a
+hot connection can send a much smaller share than it receives. The key
+generator still uses per-client offer ordinals. Changing the traffic
+profile can therefore change the sequence of keys.
 
 ## Replay and dispatch
 
@@ -122,6 +151,11 @@ timeouts   = late + unanswered
 wire budget remained. The 50 µs limit is an experimental choice, 2.5% of
 the default deadline. Tighten it for finer timing studies. A large value
 can compress delayed starts together. A small value discards more starts.
+The live `client` line reports `generator_late_per_generator` in the
+same worker order as `sent_per_generator`. Both arrays cover all phases,
+including any warmup. Compare each worker's late count with its offered
+load by summing `offered_per_stream` over client IDs assigned to that
+worker (client ID modulo the actual generator count).
 
 A full window or active backoff ends that opportunity immediately.
 A failed RTT estimate counts in `local_rejected`. A write that starts

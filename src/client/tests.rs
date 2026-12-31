@@ -940,6 +940,50 @@ fn stochastic_replay_owns_its_client_and_keeps_offers_in_time_order() -> Result<
 }
 
 #[test]
+fn rotating_clients_switch_at_250ms_across_phase_boundaries() -> Result<()> {
+    let cfg = config(&[
+        "--demand",
+        "poisson",
+        "--traffic-profile",
+        "rotating",
+        "--connections",
+        "48",
+        "--generators",
+        "6",
+        "--rates",
+        "100000,100000,100000,100000,100000",
+        "--phase-ms",
+        "200",
+    ]);
+    let trace = Trace::build(&cfg)?;
+    let mut counts = [[0u32; 48]; 4];
+    for (shard, events) in trace.shards.iter().enumerate() {
+        for event in events {
+            let client = event.conn as usize * 6 + shard;
+            counts[(event.at / (250 * MS)) as usize][client] += 1;
+        }
+    }
+    for (period, offers) in counts.iter().enumerate() {
+        let first = 12 * (period % 2);
+        let total = offers.iter().sum::<u32>();
+        let active = offers[first..first + 12].iter().sum::<u32>();
+        assert!((0.78..0.82).contains(&(active as f64 / total as f64)));
+        // Two active clients per generator share the heavy portion, and
+        // clients in the previous active group still get background offers.
+        for (client, &n) in offers.iter().enumerate() {
+            let expected = if (first..first + 12).contains(&client) {
+                0.8 / 12.
+            } else {
+                0.2 / 36.
+            };
+            let share = n as f64 / total as f64;
+            assert!((share / expected - 1.).abs() < 0.4);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn stale_arrivals_stay_in_their_original_bins_and_do_not_catch_up() -> Result<()> {
     let cfg = config(&[
         "--demand",
@@ -973,6 +1017,7 @@ fn stale_arrivals_stay_in_their_original_bins_and_do_not_catch_up() -> Result<()
     assert_eq!(g.local_rejected[&1].generator_late, 1);
     g.discard_before(SEC);
     assert_eq!(g.local_rejected[&9].generator_late, 2);
+    assert_eq!(g.late_offers(), 5);
     assert_eq!(g.arrivals.as_slice()[0].at, SEC);
     assert_eq!(g.arrivals.len(), 2);
     assert!(g.attempts.is_empty() && g.deadlines.is_empty());
