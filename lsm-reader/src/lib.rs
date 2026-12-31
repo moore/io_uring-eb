@@ -69,6 +69,44 @@ impl Search {
         self.action
     }
 
+    /// The current table, including during a suspended candidate read.
+    #[cfg(not(target_arch = "bpf"))]
+    pub fn ordinal(&self) -> usize {
+        self.ordinal as usize
+    }
+
+    /// Supply the validated header and the only candidate page in the
+    /// current table. None skips a table whose key range excludes this
+    /// lookup. Restrict both page bounds, including after a prefix tie.
+    #[cfg(not(target_arch = "bpf"))]
+    pub fn select_page(&mut self, table: Table, candidate: Option<u32>) -> Action {
+        self.action = self.route(table, candidate).unwrap_or(Action::Corrupt);
+        self.action
+    }
+
+    #[cfg(not(target_arch = "bpf"))]
+    fn route(&mut self, table: Table, candidate: Option<u32>) -> Option<Action> {
+        if !matches!(self.action, Action::ReadPage { first: true, .. })
+            || self
+                .base
+                .checked_add(u64::from(pages(table.rows)) * PAGE as u64)?
+                != table.data
+            || table.end > self.file.size
+        {
+            return None;
+        }
+        let Some(page) = candidate else {
+            return self.next_table(table);
+        };
+        if table.page_rows(page)? == 0 {
+            return None;
+        }
+        self.table = Some(table);
+        self.page_lo = page;
+        self.page_hi = page + 1;
+        self.next_page(table)
+    }
+
     /// Resume exactly the requested read. Retain the page while reading key
     /// bytes. The same immutable query must be passed on every resumption.
     pub fn resume(&mut self, key: &[u8], page: &IndexPage, record: &[u8]) -> Action {

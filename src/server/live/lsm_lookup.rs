@@ -29,6 +29,50 @@ fn runs(bytes: u32, options: &[&str]) -> Result<(tempfile::TempDir, Server)> {
     Ok((tmp, stepped(cfg)?))
 }
 
+#[cfg(not(feature = "ebpf"))]
+#[test]
+#[ignore = "requires io_uring memory advice and loopback TCP"]
+fn disconnect_during_shared_fill_only_cancels_that_peer() -> Result<()> {
+    let (_tmp, mut s) = runs(
+        0,
+        &[
+            "--lsm-index",
+            "advisory",
+            "--index-pages",
+            "1",
+            "--initial-limit",
+            "8",
+            "--query-burst",
+            "8",
+            "--depth",
+            "4",
+        ],
+    )?;
+    let _a = connect(&s)?;
+    let _b = connect(&s)?;
+    s.front.accept()?;
+    if s.front.conns.len() < 2 {
+        s.front.accept()?;
+    }
+    s.admit(0, req(0, 0))?; // first use reads into scratch
+    s.admit(0, req(1, 0))?; // one shared population
+    s.admit(1, req(2, 0))?;
+    s.admit(1, req(3, 0))?;
+    s.dispatch()?;
+    assert_eq!(s.worker.reads.pending(), 2);
+    assert_eq!(s.worker.reads.counters.advice_sqes, 1);
+    s.front.disconnect(0, &s.shared)?;
+    reap_all(&mut s)?;
+    s.step_writer()?;
+    assert_eq!(s.worker.reads.counters.advice_cqes, 1);
+    assert_eq!(s.worker.stats.key_reads, 2);
+    assert_eq!(s.front.stats.canceled, 2);
+    assert_eq!(s.front.stats.completed, 2);
+    drained(&s);
+    s.worker.finish(s.front.plan.buffers)?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
 fn disconnect_during_each_dependent_read_releases_credits_once() -> Result<()> {

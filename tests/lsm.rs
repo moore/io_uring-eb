@@ -62,6 +62,98 @@ fn reject_invalid_cli_inputs_before_publish_or_connect() -> Result<()> {
 #[test]
 #[ignore = "requires io_uring and loopback TCP"]
 fn binary_lookups_match_across_runs_and_page_boundaries() -> Result<()> {
+    check_binary(&[])
+}
+
+#[cfg(not(feature = "ebpf"))]
+#[test]
+#[ignore = "requires io_uring, loopback TCP and 20 KiB of lockable memory"]
+fn locked_indexes_preserve_binary_search_across_key_reads() -> Result<()> {
+    for mode in ["first", "locked"] {
+        check_binary(&["--lsm-index", mode])?;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "ebpf"))]
+#[test]
+#[ignore = "requires io_uring memory advice and loopback TCP"]
+fn advisory_cache_preserves_binary_lookup_with_one_or_many_pages() -> Result<()> {
+    for pages in ["1", "5"] {
+        check_binary(&["--lsm-index", "advisory", "--index-pages", pages])?;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "ebpf"))]
+#[test]
+#[ignore = "requires io_uring, loopback TCP and 20 KiB of lockable memory"]
+fn exact_fences_route_shared_prefixes_across_tables() -> Result<()> {
+    for mode in ["buffered", "first", "locked"] {
+        check_binary(&["--lsm-index", mode, "--lsm-fences"])?;
+    }
+    check_binary(&[
+        "--lsm-index",
+        "advisory",
+        "--index-pages",
+        "2",
+        "--lsm-fences",
+    ])
+}
+
+#[cfg(not(feature = "ebpf"))]
+#[test]
+fn failed_lock_prevents_service_before_listening() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    // Privileged guests can bypass RLIMIT_MEMLOCK.
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let file = tmp.path().join("immutable");
+    assert!(
+        Command::new(KV)
+            .arg("lsm-build")
+            .arg(&file)
+            .args(["--records", "16", "--bytes", "0", "--tables", "2"])
+            .status()?
+            .success()
+    );
+    let mut server = Command::new(KV);
+    server
+        .arg("serve")
+        .arg(file)
+        // Also bound execution if this user can bypass the quota. The
+        // unusable response budget is checked after index setup.
+        .args([
+            "--lsm-index",
+            "locked",
+            "--addr",
+            "127.0.0.1:0",
+            "--outbound",
+            "1",
+        ]);
+    // SAFETY: change only the test child's limit using an async-signal-safe syscall.
+    unsafe {
+        server.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 4096,
+                rlim_max: 4096,
+            };
+            if libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = server.output()?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr)?.contains("mlock"));
+    Ok(())
+}
+
+fn check_binary(options: &[&str]) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let file = tmp.path().join("snapshot");
     let mut build = Command::new(KV);
@@ -100,6 +192,7 @@ fn binary_lookups_match_across_runs_and_page_boundaries() -> Result<()> {
         Command::new(KV)
             .arg("serve")
             .arg(&file)
+            .args(options)
             .args([
                 "--addr",
                 "127.0.0.1:0",
@@ -121,6 +214,14 @@ fn binary_lookups_match_across_runs_and_page_boundaries() -> Result<()> {
         "rust"
     };
     assert_eq!(hello["lookup"], engine);
+    let mode = options.get(1).copied().unwrap_or("buffered");
+    assert_eq!(hello["index"]["mode"], mode);
+    let locked = match mode {
+        "first" => 3 * 4096,
+        "locked" => 5 * 4096,
+        _ => 0,
+    };
+    assert_eq!(hello["index"]["locked_bytes"], locked);
     let addr = hello["listen"].as_str().unwrap();
     let mut stream = TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -180,6 +281,15 @@ fn binary_lookups_match_across_runs_and_page_boundaries() -> Result<()> {
     let done: Value = serde_json::from_str(&lines.next().context("final")??)?;
     assert!(server.0.wait()?.success());
     let stats = &done["stats"];
+    let fences = options.contains(&"--lsm-fences");
+    if fences {
+        assert!(hello["index"]["fence_bytes"].as_u64().unwrap() > 0);
+        assert!(stats["range_skips"].as_u64().unwrap() > 0);
+        assert_eq!(
+            stats["index_pages"].as_u64().unwrap() + stats["range_skips"].as_u64().unwrap(),
+            stats["tables_visited"]
+        );
+    }
     assert_eq!(stats["searches"], 12);
     assert_eq!(stats["completed"], 12);
     assert_eq!(stats["tombstones"], 2);
@@ -194,6 +304,34 @@ fn binary_lookups_match_across_runs_and_page_boundaries() -> Result<()> {
     } else {
         assert!(stats.get("bpf_enters").is_none());
         assert!(stats["file_sqes"].as_u64().unwrap() > 12);
+        let mapped = match mode {
+            "first" if fences => {
+                assert!(stats["mapped_pages"].as_u64().unwrap() > 0);
+                assert!(
+                    stats["mapped_pages"].as_u64().unwrap()
+                        < stats["index_pages"].as_u64().unwrap()
+                );
+                stats["mapped_pages"].as_u64().unwrap()
+            }
+            "first" => stats["tables_visited"].as_u64().unwrap(),
+            "locked" => stats["index_pages"].as_u64().unwrap(),
+            "advisory" => {
+                assert_eq!(stats["advice_sqes"], stats["advice_cqes"]);
+                assert_eq!(stats["discard_errors"], 0);
+                assert_eq!(stats["population_errors"], 0);
+                assert!(stats["promotions"].as_u64().unwrap() > 0);
+                assert!(stats["peak_eligible"].as_u64().unwrap() <= options[3].parse()?);
+                stats["mapped_pages"].as_u64().unwrap()
+            }
+            _ => 0,
+        };
+        assert_eq!(stats["mapped_pages"], mapped);
+        assert_eq!(
+            stats["file_sqes"].as_u64().unwrap(),
+            stats["index_pages"].as_u64().unwrap() - mapped
+                + stats["key_reads"].as_u64().unwrap()
+                + 7
+        );
     }
     Ok(())
 }

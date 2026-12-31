@@ -22,7 +22,7 @@ struct Cli {
 enum Command {
     /// Fetch a numeric fixture key or a byte key in hex.
     Get(client::Get),
-    /// Generate verified GETs as send windows allow and emit JSON lines.
+    /// Run verified GETs or preview application demand and emit JSON lines.
     Bench(client::Bench),
     /// Serve TCP GETs on separate receive, query and write threads.
     Serve(server::Config),

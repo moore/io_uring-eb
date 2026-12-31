@@ -54,7 +54,7 @@ fn late_reply_never_releases_a_second_slot_or_becomes_goodput() -> Result<()> {
         let mut a = Attempt {
             ordinal: 0,
             start: 100,
-            paced_ns: 0,
+            pre_write_ns: 0,
             latency: 0,
             conn: 0,
             outcome: state,
@@ -86,7 +86,7 @@ impl Window {
             conn: 0,
             ordinal: 0,
             start,
-            paced_ns: 0,
+            pre_write_ns: 0,
             latency: 0,
             outcome,
         };
@@ -101,7 +101,7 @@ fn floor_pacing_slows_a_sender_even_when_the_nominal_period_has_elapsed() {
         conn: 0,
         ordinal: 0,
         start: MS,
-        paced_ns: 300_000,
+        pre_write_ns: 300_000,
         latency: 0,
         outcome: Outcome::Timeout,
     };
@@ -197,7 +197,7 @@ fn a_fast_probe_accelerates_recovery_only_after_long_backoff() {
             conn: 0,
             ordinal: 0,
             start: now,
-            paced_ns: 0,
+            pre_write_ns: 0,
             latency,
             outcome: Outcome::Hit,
         };
@@ -240,7 +240,7 @@ fn low_rtt_accelerates_only_a_timely_answer_during_backoff() {
         let a = Attempt {
             start: w.earliest,
             latency: 100_000,
-            paced_ns: 0,
+            pre_write_ns: 0,
             outcome: Outcome::Miss,
             ordinal: 1,
             conn: 0,
@@ -752,7 +752,7 @@ fn late_answers_are_separate_from_silence_and_included_in_wire_latency() {
         counts.record(&Attempt {
             ordinal: 0,
             start: 0,
-            paced_ns: 0,
+            pre_write_ns: 0,
             latency,
             conn: 0,
             outcome,
@@ -864,10 +864,10 @@ fn paced_submission_spends_its_original_budget_and_can_expire_first() -> Result<
     assert!(deferred.budget < cfg.deadline_us - 900_000);
     assert_eq!(
         deferred.budget,
-        (g.deadline - g.attempts[1].paced_ns) / 1000
+        (g.deadline - g.attempts[1].pre_write_ns) / 1000
     );
     assert_eq!(deferred.id, 2);
-    assert_eq!(g.attempts[1].start - g.attempts[1].paced_ns, offered);
+    assert_eq!(g.attempts[1].start - g.attempts[1].pre_write_ns, offered);
     // Order on the wire is the reverse of deadline order.
     g.expire(offered + g.deadline);
     assert_eq!(g.attempts[0].outcome, Outcome::Pending);
@@ -889,7 +889,7 @@ fn the_wire_estimator_excludes_pacing_but_the_budget_includes_it() -> Result<()>
     let mut attempt = Attempt {
         ordinal: 0,
         start: 2 * MS,
-        paced_ns: 1_500_000,
+        pre_write_ns: 1_500_000,
         latency: 0,
         conn: 0,
         outcome: Outcome::Pending,
@@ -898,9 +898,167 @@ fn the_wire_estimator_excludes_pacing_but_the_budget_includes_it() -> Result<()>
     assert_eq!(attempt.outcome, Outcome::Late(Status::Miss));
     let mut counts = Counts::default();
     counts.record(&attempt);
-    assert_eq!(counts.paced_gets, 1);
+    assert_eq!(counts.delayed_gets, 1);
     assert_eq!(counts.wire_answers, [500_000]);
     assert_eq!(counts.late_answers, [2 * MS]);
     assert_eq!(counts.misses, 0);
+    Ok(())
+}
+
+#[test]
+fn stochastic_replay_owns_its_client_and_keeps_offers_in_time_order() -> Result<()> {
+    let collect = |workers: &str| -> Result<Vec<Vec<(u64, u32)>>> {
+        let cfg = config(&[
+            "--demand",
+            "combined",
+            "--connections",
+            "11",
+            "--rates",
+            "15000,29000",
+            "--generators",
+            workers,
+            "--seed",
+            "197",
+        ]);
+        let trace = Trace::build(&cfg)?;
+        let mut streams = vec![Vec::new(); cfg.connections];
+        for (shard, events) in trace.shards.iter().enumerate() {
+            assert!(events.windows(2).all(|pair| pair[0].at <= pair[1].at));
+            for a in events {
+                let client = a.conn as usize * cfg.generators + shard;
+                assert!(a.at < 2 * SEC);
+                assert_eq!(a.ordinal as usize, streams[client].len());
+                streams[client].push((a.at, a.ordinal));
+            }
+        }
+        Ok(streams)
+    };
+    let streams = collect("1")?;
+    assert_eq!(streams, collect("3")?);
+    assert_eq!(streams, collect("11")?);
+    Ok(())
+}
+
+#[test]
+fn stale_arrivals_stay_in_their_original_bins_and_do_not_catch_up() -> Result<()> {
+    let cfg = config(&[
+        "--demand",
+        "poisson",
+        "--rates",
+        "1000,1000",
+        "--connections",
+        "1",
+        "--generators",
+        "1",
+        "--sample-ms",
+        "100",
+        "--max-lag-us",
+        "50",
+    ]);
+    let limit = LiveLimit::new(1);
+    let mut g = Generator::new(&cfg, 0, 1, &limit)?;
+    g.arrivals = [0, MS, 100 * MS, 999 * MS, SEC - 1, SEC, SEC + 1]
+        .into_iter()
+        .enumerate()
+        .map(|(i, at)| Arrival {
+            at,
+            conn: 0,
+            ordinal: i as u32,
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    // A stall can span several bins. No need for even a socket to skip them.
+    g.generate(200 * MS)?;
+    assert_eq!(g.local_rejected[&0].generator_late, 2);
+    assert_eq!(g.local_rejected[&1].generator_late, 1);
+    g.discard_before(SEC);
+    assert_eq!(g.local_rejected[&9].generator_late, 2);
+    assert_eq!(g.arrivals.as_slice()[0].at, SEC);
+    assert_eq!(g.arrivals.len(), 2);
+    assert!(g.attempts.is_empty() && g.deadlines.is_empty());
+    assert_eq!(limit.peak_after_drain(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires loopback TCP"]
+fn stochastic_demand_is_consumed_once_at_each_gate() -> Result<()> {
+    let cfg = tcp_config(&[
+        "--demand",
+        "poisson",
+        "--max-lag-us",
+        "1000000",
+        "--connections",
+        "1",
+        "--max-live",
+        "1",
+    ]);
+    let limit = LiveLimit::new(1);
+    let mut g = Generator::new(&cfg, 0, 7, &limit)?;
+    let (peer, mut rx) = socket_pair(&cfg)?;
+    g.peers.push(peer);
+    g.start -= Duration::from_millis(20);
+    g.arrivals = (0..7)
+        .map(|ordinal| Arrival {
+            at: (1 + ordinal as u64) * MS,
+            conn: 0,
+            ordinal,
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    // Run the next opportunity through a different gate each time.
+    assert!(limit.reserve(1));
+    g.generate(g.now())?;
+    limit.release(1);
+    g.peers[0].window.earliest = SEC;
+    g.generate(g.now())?;
+    g.peers[0].window.earliest = 0;
+    g.peers[0].writable = false;
+    g.generate(g.now())?;
+    g.peers[0].writable = true;
+    g.peers[0].latency.answer(0, 11 * SEC, g.deadline);
+    g.generate(g.now())?;
+    g.peers[0].latency = Latency::default();
+    assert!(g.attempts.is_empty() && g.deadlines.is_empty());
+    g.generate(g.now())?;
+    let req = read_get(&mut rx)?;
+    assert_eq!(req.id, 1);
+    let a = &g.attempts[0];
+    assert_eq!(a.ordinal, 4);
+    assert_eq!(a.start - a.pre_write_ns, 5 * MS);
+    assert_eq!(req.budget, (g.deadline - a.pre_write_ns) / 1000);
+    assert_eq!(g.deadlines.peek().unwrap().0.0, 5 * MS + g.deadline);
+    g.generate(g.now())?;
+    assert_eq!(g.attempts.len(), 1);
+    rx.write_all(&wire::header(1, Status::Miss, 0))?;
+    g.receive(0, &mut [0; HEADER])?;
+    g.generate(g.now())?;
+    // The blocked sixth opportunity never gets replayed or assigned an ID.
+    assert_eq!(read_get(&mut rx)?.id, 2);
+    assert_eq!(g.attempts[1].ordinal, 6);
+    assert_eq!(g.arrivals.len(), 0);
+    let mut summary = Local::default();
+    for counts in g.local_rejected.values() {
+        summary.add(*counts);
+    }
+    assert_eq!(
+        (
+            summary.window_full,
+            summary.backoff,
+            summary.shared_full,
+            summary.socket_blocked
+        ),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(
+        (
+            summary.generator_late,
+            summary.rejected,
+            summary.rtt_rejected
+        ),
+        (0, 1, 1)
+    );
+    g.expire(g.now() + g.deadline);
+    assert_eq!(limit.peak_after_drain(), 1);
     Ok(())
 }

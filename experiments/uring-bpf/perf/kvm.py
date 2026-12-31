@@ -205,7 +205,7 @@ def pin(vm, sock):
         return vcpus
 
 
-def run_guest(run, cases, kernel, files, *, progress=None):
+def run_guest(run, cases, kernel, files, *, progress=None, test_image=False):
     libs = TOOLS / "lib/x86_64-linux-gnu"
     env = dict(os.environ, LD_LIBRARY_PATH=f"{libs}:{TOOLS}/lib/llvm-22/lib",
                QEMU_MODULE_DIR=str(libs/"qemu"))
@@ -215,6 +215,13 @@ def run_guest(run, cases, kernel, files, *, progress=None):
             "-serial", "stdio", "-L", TOOLS/"share/qemu",
             "-bios", TOOLS/"share/seabios/bios-256k.bin", "-kernel", kernel,
             "-initrd", run/"initrd", "-append", "console=ttyS0 rdinit=/init panic=1 quiet"]
+    if test_image:
+        # The cold-read experiment creates this private filesystem image.
+        # Never expose a host block device or allow guest writes.
+        image = run / "snapshot.ext4"
+        if image.is_symlink() or not image.is_file() or "," in str(image):
+            raise ValueError("expected a private regular snapshot.ext4 file")
+        qemu.extend(["-drive", f"file={image},format=raw,if=virtio,readonly=on,cache=none,aio=native"])
     siblings = [(Path(f"/sys/devices/system/cpu/cpu{i}/topology/thread_siblings_list")
                  .read_text().strip()) for i in range(16)]
     if siblings != [f"{i&~1}-{i|1}" for i in range(16)]:
@@ -234,6 +241,18 @@ def run_guest(run, cases, kernel, files, *, progress=None):
         try:
             guest.close()
             meta["vcpus"] = pin(vm, host)
+            if test_image:
+                # Confirm the kernel opened the image with O_DIRECT, and
+                # record actual host read bytes at each result boundary.
+                task = Path(f"/proc/{vm.pid}")
+                flags = []
+                for fd in (task / "fd").iterdir():
+                    if fd.resolve() == image.resolve():
+                        info = (task/"fdinfo"/fd.name).read_text().splitlines()
+                        flags.append(int(next(r.split()[1] for r in info if r.startswith("flags:")), 8))
+                if not flags or not all(f & os.O_DIRECT and f & os.O_ACCMODE == os.O_RDONLY for f in flags):
+                    raise RuntimeError(f"unexpected disk flags {flags}")
+                meta["test_disk"] = dict(flags=flags, format="raw", read_only=True, cache="none", aio="native")
             (run/"meta.json").write_text(json.dumps(meta, indent=2))
             sel.register(vm.stdout, selectors.EVENT_READ)
             idx, partial, buf = 0, b"", bytearray()
@@ -255,6 +274,11 @@ def run_guest(run, cases, kernel, files, *, progress=None):
                         record = json.loads(payload)
                         if cases[idx] != record["config"]:
                             raise RuntimeError("wrong result order")
+                        if test_image:
+                            read_bytes = next(int(r.split()[1]) for r in (task/"io").read_text().splitlines()
+                                              if r.startswith("read_bytes:"))
+                            with (run/"host-io.csv").open("a") as sample:
+                                sample.write(f"{idx},{read_bytes}\n")
                         (run/f"trial-{idx:03d}.json.gz").write_bytes(gzip.compress(payload, mtime=0))
                         if progress is not None:
                             progress(idx, record)
@@ -278,6 +302,8 @@ def run_guest(run, cases, kernel, files, *, progress=None):
                         raise RuntimeError(line)
                     elif line.startswith("UKV_FS"):
                         meta["fs"] = line
+                        if test_image:
+                            (run/"meta.json").write_text(json.dumps(meta, indent=2))
                         print(line,flush=True)
                     elif line.startswith("UKV_BOOT"):
                         meta["boot"] = line

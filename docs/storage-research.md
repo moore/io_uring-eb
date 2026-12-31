@@ -1,14 +1,91 @@
 # LSM read path decisions and open questions
 
-**2026-12-30** · [Server design](../DESIGN.md) · [LSM format and readers](lsm.md) ·
-[Seven experiments and offline checks](../experiments/read-path/README.md)
+**2026-12-31** · [Server design](../DESIGN.md) · [LSM format and readers](lsm.md) ·
+[Seven earlier experiments](../experiments/read-path/README.md) ·
+[Index residency and flash results](../experiments/index-residency/README.md)
 
-**Next decision.** How much of the benefit of a memory-resident index
-can we get with a small, fixed set of pages while protecting unrelated
-GETs from stalls? Try locking the first page of each table at startup.
-Compare it with the current buffered reader and with locking the entire
-index. Keep candidate keys and values on `io_uring` in all three cases.
-This is a proposed experiment. The server still uses buffered reads.
+**Decision.** Keep buffered Rust as the default. For this immutable LSM,
+try the full-key page directory when locked memory is scarce. When
+the whole index fits and the snapshot is trustworthy, lock the index at
+startup. Both approaches leave value reads asynchronous. Use the unlocked
+cache as an experiment where an occasional query-thread stall is acceptable.
+
+## Can a second query worker raise timely throughput?
+
+**Proposed experiment, 2026-12-31.** Hold the layout and admission
+policy fixed. Find the demand at which the current server starts losing
+timely replies, then see whether a second query worker shifts that
+point while preserving p99 and service to slower connections.
+
+### What the recent workload actually measured
+
+The [native release suite](../experiments/index-residency/README.md#final-release-comparison)
+used six generator threads, 128 persistent loopback TCP connections and
+one process with one receiver, one query worker and three writers.
+Two seconds of warmup preceded two seconds of measurement. The file
+was warm. Its 4,096 or 65,536 numeric keys had 4 KiB values and were
+distributed by key modulo eight, so table ranges almost fully overlap.
+No writes, compactions or background storage load were generated.
+
+The [pacer](../src/client/pacing.rs) staggers regular slots. At 700k/s
+each client has a nominal slot every 183 µs and sends one GET per write.
+Each window caps unexpired requests at 16. Backoff, window waits and
+generator delays change the realized stream. A stall creates no backlog.
+The [key generator](../src/client.rs) draws approximately
+uniform hits by stream and send ordinal. Every twentieth send, staggered
+per client, requests the same key just past the end. Adjacent seeds shift
+the input to the mixer by one, so they reuse much of each stream's key
+sequence. Treat them as repeated timings on similar demand.
+
+For the median high-load 65,536-key locked + directory run (seed 59101),
+the [archive](../experiments/index-residency/results/measurements.zip)
+contains `release/trial-0048.json.gz`. The second phase reconciles as follows.
+
+| Two-second measurement | Count |
+| --- | ---: |
+| Nominal schedule | 1,400,000 |
+| Unused slots, computed by subtraction | 630,496 |
+| Declined locally | 59,585 |
+| Sent | 709,919 |
+| Of those sent, timely / late / unanswered | 707,642 / 301 / 1,976 |
+
+The [answer p99](../DESIGN.md#what-the-client-measures) of 820 µs
+includes late replies and pacing after submission. It excludes waiting
+for a window slot, local refusals and unanswered requests. The server
+[rejects a zero budget](../src/server/receive.rs#L273-L304) and controls
+admissions toward a shared mean of 700 µs for positive budgets.
+
+Three of the five matched hash runs (seeds 59100, 59102 and 59104)
+sent only 363,057–363,274 GETs/s with zero measured window wait and
+zero local refusals. Seed 59102 had no timeouts in that phase either.
+The [paced generator loop](../src/client.rs) drains replies and
+verifies payloads between writes. Its idle poll also consumes CPU.
+These observations warrant a generator capacity check before inferring
+a server limit from a throughput plateau.
+
+### How to separate server capacity from client feedback
+
+1. **Implemented.** Retain the paced test as a control. The
+   [independent schedules](demand.md) use Poisson arrivals, shared
+   bursts or both. Check [generator fidelity](../experiments/demand/README.md)
+   before comparing workers. Replay identical schedules, keys and table
+   overlap with the same cache state. Count suppressed opportunities
+   and generator lateness separately from protocol timeouts.
+2. Start with the buffered page directory. In the [no-polling diagnostic](../experiments/index-residency/README.md#which-server-thread-is-busiest)
+   the query worker used 99.8% of a core, the receiver 57.6% and each
+   writer 36–50%. This gives more room to detect scaling than the faster
+   locked reader. Repeat on locked + directory and use hash as a control.
+3. Compare one and two query workers with the same writers and client
+   CPU placement. Try fixed connection assignment, private rings and
+   scratch buffers, shared immutable metadata, one owner per socket for
+   sends, and one global admission and memory budget. Check per-worker
+   queue depth, CPU and skew. Separately compare one query + three
+   writers against two queries + two writers at a fixed five server cores.
+4. Sweep demand through saturation. Report scheduled, suppressed,
+   locally refused, sent, admitted and timely rates alongside late and
+   missing replies, per-client service and answer p99. Show generator
+   headroom before interpreting a flat result. Repeat the cold/hot pair
+   with both clients on the same worker and on different workers.
 
 ## What runs today
 
@@ -17,8 +94,9 @@ admit. One [query thread](../src/server/worker.rs) drives the searches
 and value reads. Writers send replies. The server adjusts admission
 toward a mean of 700 µs at drain or every 10,000 retirements by default.
 A late answer is possible. Refusal is silent and the client uses its
-own deadline. The client waits for a free window slot before generating
-a request. See [network decisions](network.md) and [tuning results](tuning-results.md).
+own deadline. Paced clients wait for a free slot. Independent demand
+counts the lost opportunity immediately. Neither creates a waiting GET.
+See [network decisions](network.md) and [tuning results](tuning-results.md).
 
 The resident hash index resolves the location of a value directly. In
 the static LSM, each immutable table has a sorted index of eight-byte
@@ -26,12 +104,13 @@ prefixes and offsets. A matching prefix requires checking the full key.
 A matching tombstone ends the search. The [shared Rust traversal](../lsm-reader/src/lib.rs)
 requests one dependent read at a time. The default [Rust driver](../src/server/worker/runs.rs)
 interleaves searches. The optional [eBPF driver](../src/server/worker/ebpf.rs)
-runs the traversal inside `io_uring`. The mapped index and a hash cache
-in front of the LSM remain proposals.
+runs the traversal inside `io_uring`. The Rust server now offers
+[multiple index policies](lsm.md#rust-index-options). A hash cache in
+front of the LSM remains a proposal.
 
 ## Which results guide the decision?
 
-### Warm throughput
+### Earlier warm throughput
 
 The [integrated KVM comparison](../experiments/uring-bpf/perf/server/README.md#six-second-measurements)
 used 128 connections, 4,096 keys, 4 KiB values, a 700,000 GET/s ceiling
@@ -73,104 +152,195 @@ lookups while storage is busy. Grouping submissions or running eBPF
 can reduce kernel crossings. These address different costs. In one
 [matched warm profile](../experiments/read-path/README.md#search-experiments)
 eBPF reduced crossings by a factor of 23.3 with exactly the same read
-count. Removing unnecessary reads is still worth testing.
+count. The directory experiment below tests removing reads.
 
-## Next experiment in the TCP server
+## Which pages are worth retaining?
 
-The first page holds the table header and up to 254 entries. Every time
-the [search](../lsm-reader/src/lib.rs) enters a table it requests this
-page once. It already marks that request with `first: true`. The worker
-can serve those requests directly from a locked mapping. This needs no
-bitmap, eviction policy or extra thread.
+The new [native TCP experiment](../experiments/index-residency/README.md)
+uses eight equal tables. The first page contains the header and up to
+254 entries. The normal traversal always visits it. Retaining the
+last **full** key on every page lets the server choose the only
+possible page before it touches the index. Prefix collisions still
+require full-key comparisons within that page. See the [implementation](../src/server/worker/fences.rs)
+and [validation tests](../tests/lsm.rs).
 
-| Rust variant | Locked index bytes for 4,096 keys | For 65,536 keys | What stays asynchronous |
+| Rust strategy | Index memory for 4,096 keys | For 65,536 keys | What stays asynchronous |
 | --- | ---: | ---: | --- |
-| Current reader | 0 | 0 | All file reads during lookup |
-| First page per table | 32 KiB | 32 KiB | Other index pages, keys and values |
-| All index pages | 96 KiB | 1,056 KiB | Keys and values |
+| Buffered | No locks | No locks | All reads |
+| First page per table | 32 KiB locked | 32 KiB locked | Other index pages, keys and values |
+| All index pages | 96 KiB locked | 1,056 KiB locked | Keys and values |
+| Buffered + directory | 1,216 B heap | 6,976 B heap | At most one index page per table, keys and values |
 
-These sizes assume eight equally sized tables, 4 KiB pages and the
-[current layout](../lsm-reader/src/format.rs). They exclude the file
-header, data pages and all other process memory.
+The directory sizes assume eight-byte keys and this 64-bit build.
+These counts exclude allocator overhead, scratch buffers, file cache
+outside the locked ranges and other process memory. The retained keys
+are ordinary process data. A future flush or compaction could produce
+the directory with its immutable table.
 
-* The [offline replay](../experiments/read-path/replay.py) counts 2,451,220
-  first pages in 4,914,062 index visits over 524,288 searches. Directly
-  serving those 32 KiB would avoid **49.9%** of index read requests, leaving
-  4.697 per search. This projects work saved. Throughput remains unmeasured.
-* On the larger fixture, [earlier TCP counters](../experiments/mmap-7cddb366/warm.csv)
-  for the main 128-stream Ring 8 runs show 4.67 tables and 24.06 index
-  pages per GET, about **19.4%** first pages. Test both sizes to expose
-  how the benefit changes as individual tables grow.
+The [prior replay](../experiments/read-path/README.md#search-experiments)
+predicted a larger effect from locking the first pages on the smaller
+fixture. The first implementation verified it. At a ceiling of 700k/s,
+locking 32 KiB raised timely throughput from **114k to 186k/s** with
+4,096 records and **51k to 62k/s** with 65,536. The comparable fully
+locked numbers were **365k and 357k/s**. P99 did not consistently
+improve with the smaller lock. A directory offers a different way to
+remove work. It cut the large uniform workload from about 24 to 4.3
+logical index page visits per GET.
 
-### How to decide
+In the [final build](../experiments/index-residency/README.md#final-release-comparison)
+the large snapshot reached 169k timely GET/s with the directory alone.
+Locking the full index reached 332k/s, or 354k/s with the directory.
+The latter beat Redis in five of five high-load throughput pairs, and
+four of five for p99. Redis had lower median p99 at a ceiling of 20k/s.
+The largest lock was only 1,056 KiB. A larger database needs a separate
+memory budget and a new working-set measurement.
 
-1. Keep the existing reader as the default. Use the same traversal and
-   validated offsets in each variant. Populate and lock the chosen ranges
-   before listening. Record actual locked bytes and fail a diagnostic
-   run if its requested lock fails. Preserve the selected page across
-   asynchronous full-key reads. Check binary keys, prefix collisions,
-   tombstones and empty values against the buffered reader.
-2. Repeat the warm 128-connection TCP test with paired seeds, rotated
-   order, identical CPU placement, writer count, client settings and
-   value sizes. Include a matched rate below saturation. Record timely
-   GET/s, submitted and unanswered requests, late answers, query and
-   writer CPU, file reads per GET, device bytes and query-thread faults.
-   Use [`answer_p99_us`](../DESIGN.md#what-the-client-measures) for all
-   replies including late ones. Verify the count against admissions and
-   account separately for cancellations or missing replies.
-3. Repeat the hot/cold pair on disposable copies after startup validation
-   has warmed them. Keep key 0 hot. Evict only **unlocked** index
-   pages of tables two through eight, verify residency outside the timer,
-   then send key 65,536 followed by key 0 on a different connection.
-   Report the actual initial cold-page count and bytes fetched per reader.
-   Fully locked indexes provide a warm control. They cannot undergo the
-   same index eviction. Measure the second client's p99 and deadline misses.
-4. Favor the smallest fixed set that improves timely throughput across
-   paired runs without a repeatable regression in hot-client p99 or
-   deadline misses. If the writers saturate, distinguish that limit from
-   a smaller search cost. If the whole index fits and wins, stop there
-   for that workload. If partial residency leaves substantial cost, try
-   the advisory cache below under the same comparisons.
+In the [native two-client experiment](../experiments/index-residency/results/cold.csv),
+the host kept the first page of each table warm and evicted 224 other
+index pages from tables two through eight. The hot GET finished within
+2 ms in all 100 pairs for both buffered and first-page readers. The
+cold miss itself took 11–12 ms at the median. The important property
+here is that the query worker can keep advancing other searches.
 
 ## When the index is bigger than the memory budget
 
-**Proposed high-hit policy.** Keep cache state on the query thread.
-No extra application thread for locking, no lock changes for each
-replacement, and no promise that a page marked ready is still resident.
-The [page experiments](../experiments/read-path/README.md#managing-mapped-pages)
-found substantial lock churn and a loss to buffered reads on uniform
-traffic. Treat index, candidate and payload residency separately.
+The [unlocked policy](../src/server/worker/cache.rs) keeps its own
+eligibility bits and a count per page. One query worker handles hits,
+fills, shared waiters, withdrawals and failures. There is no per-page
+lock or unlock and no second application thread. The [operating rules](lsm.md#rust-index-options)
+explain how a borrowed page survives a suspended key comparison.
 
-* On first reference use the buffered read. On reuse, try a batched
-  `MADV_POPULATE_READ` through `io_uring`. Share an outstanding fill by
-  snapshot and page. Publish a hint only on success for the current
-  snapshot. Keep a buffered path for failed or unsupported operations.
-* On a hit read the mapping directly. Linux can reclaim the page,
-  so this can block the query thread. A stale hint cannot establish
-  that a key is absent. Keep the file immutable and alive through every
-  borrow and completion. Truncation or an I/O error can cause `SIGBUS`.
-* Start with random victims. Clear the hint, finish outstanding uses
-  and order any `MADV_DONTNEED` before a new fill of that page. Compare
-  discard with simply clearing the hint. Eligibility bounds the number
-  of pages we choose to try. Measure memory separately. A 3 MiB eligible
-  set coincided with 25.5 MiB of mapping RSS in the guest.
-* Test stable and shifting hot sets, uniform access, and controlled
-  reclaim. Repeat the two-client test with both a known cold page and
-  an intentionally stale bit. Sample major faults off the per-GET path.
-  If stalls repeatedly harm unrelated clients, use buffered reads for
-  uncertain pages. Avoid inferring a production fault rate from forced
-  reclaim on a RAM-backed guest device.
+**What changed after testing.** Random replacement on reuse worked
+well with stable popular keys. With uniform traffic it issued about
+14 memory-advice requests per GET at a 96-page budget. Client backoff
+amplified the cost. Four of five runs fell below 25 timely GETs/s
+during measurement. Forgetting without discard reduced the damage
+but still trailed buffered reads. The new policy considers one random
+victim and requires the incoming page to have at least twice the
+recent references. Counts decay by half every 16,384 page visits.
+These are experimental parameters. See the [paired comparison](../experiments/index-residency/README.md#cache-replacement).
 
-**Mostly cold reads.** Compare the Rust and eBPF readers on real flash
-with equal memory budgets, cold states checked after validation, and
-varying concurrency. Count dependent reads, device operations and hot
-and cold client tails separately. A warm eBPF win leaves this open.
+**Why the bit is advisory.** Linux can reclaim a mapped page without
+changing the bit. A subsequent direct load may block the only query
+thread. The KVM fixture deliberately reclaimed exactly 231 index pages
+after priming. The hot client missed 2 ms in **120/120** stale trials
+and **0/120** with a known cold page. Device volume was identical.
+This measures the consequence of a stale hint. Its production
+frequency remains unknown.
+
+## What changed with real storage reads?
+
+The [storage-backed guest](../experiments/index-residency/README.md#cold-storage)
+used a private read-only image, direct host I/O and checked guest
+residency. With cold records, a burst of 16 hits had 7.13 ms p99 for
+buffered Rust and 11.21 ms for the current eBPF driver. The directory
+brought Rust to 3.24 ms. Locked indexes brought it to 1.66 ms. At
+64 concurrent hits the locked reader rose to 2.08 ms p99.
+
+The existing eBPF driver waits for a complete search group before
+handing resolved jobs back to the server. Even without a major fault
+on the query thread, a later hot client can wait behind a slow read.
+In the [arrival-gap test](../experiments/index-residency/README.md#does-sharing-a-batch-explain-the-delay),
+delaying the hot request by 500 µs put it in a separate eBPF call
+116 times. All 116 were still late. Buffered Rust met all 120 hot
+deadlines on the same device work. Try returning control to the
+worker as soon as all active searches are waiting on I/O, admitting
+new work and releasing results individually. Repeat the same test
+and check the cost on warm batches. Another useful test is to measure
+the resident directory on real key distributions and under natural
+memory pressure before changing any defaults.
+
+## What can we borrow from LevelDB?
+
+**2026-12-31** · [Routing experiment and measurements](../experiments/leveldb-routing/README.md)
+
+**Limit overlapping ranges.** Our generator gives every eighth key to
+each table. Even distinct sets of keys then cover almost identical
+ranges. In LevelDB, [overlapping level-zero files are searched newest first](https://github.com/google/leveldb/blob/main/db/version_set.cc#L281-L320).
+At each deeper level a point lookup can select at most one file.
+We can test this inside a single snapshot. Keep the eight-run limit
+for the verifier, but compare one recent run over seven disjoint base
+ranges with the existing eight interleaved runs. The directory already
+knows each range. This fixture needs no new storage format.
+
+**Eliminate unsuccessful probes on hits.** At ten bits per key, one
+LevelDB Bloom filter per table reduced the interleaved fixture from
+4.275 to 0.960 index page visits per GET in an offline enumeration.
+With just one recent run over the base, a filter on that run alone
+needed 10,241 bytes and yielded 0.953 visits. Filtering all eight also
+gave 0.953, but cut in-range misses from 1.004 pages to 0.007. Our
+current timed misses are all outside the file's range. Include both
+kinds next time. A filter must include every **user key**, including
+deletes, or a GET could return an older value. A positive still needs
+an exact check. LevelDB [strips version tags](https://github.com/google/leveldb/blob/main/db/dbformat.cc#L99-L115)
+and [includes each entry](https://github.com/google/leveldb/blob/main/table/table_builder.cc#L93-L119).
+Absent or unusable filter metadata must fall back to normal lookup.
+
+**Reduce dependent reads on the winning table.** LevelDB's
+[block handle](https://github.com/google/leveldb/blob/main/doc/table_format.md)
+gives both position and length. Its data block contains the key and
+value together. Our locked index still needs one read to confirm a
+matching prefix and another to fetch the value. A small experiment
+could collect a flag and length during validation for pages where
+every row is a put with an eight-byte key and the same value length.
+On those pages the prefix is the complete key. A matching eight-byte
+query could go straight to the payload. Other pages retain the general
+path. This is a best-case control for the cost of one dependent read.
+Measure long keys, variable values, tombstones and empty values too.
+
+**Keep long-key comparisons local.** A common eight-byte prefix can
+force our cursor to read several records just to decide which way to
+search. LevelDB [searches restart points](https://github.com/google/leveldb/blob/main/table/block.cc#L165-L221)
+within a block of prefix-compressed keys. A variant for our server
+would store full keys in compressed form with their value handles on
+the index page. Test a bounded number of keys between restarts so an
+eBPF decoder has a clear work limit. Count extra index pages from
+larger entries against the record reads saved. Our numeric fixture
+cannot show the benefit of avoiding long-prefix collisions.
+
+**Persist routing metadata.** Our [startup check](../src/lsm.rs)
+visits every record header and key. With 4 KiB values those reads
+touch most of the file's pages, complicating cold-start experiments.
+LevelDB [opens a sorted table](https://github.com/google/leveldb/blob/main/table/table.cc#L38-L85)
+from a footer, index and optional metadata. For a future format, emit
+the directory and filters during construction and protect them with
+checksums tied to the immutable snapshot. Retain full validation for
+new or untrusted inputs. Test opening a previously validated snapshot
+from metadata alone, verifying [block integrity](https://github.com/google/leveldb/blob/main/table/format.cc#L74-L100)
+as blocks are read. This would change when corruption is detected.
+
+**Make compaction responsive to reads.** When a GET has to try a
+second file, LevelDB [charges the first one](https://github.com/google/leveldb/blob/main/db/version_set.cc#L339-L352).
+A [depleted seek allowance](https://github.com/google/leveldb/blob/main/db/version_set.cc#L402-L413)
+can nominate it for compaction. We could accumulate unnecessary page
+visits per run on the query thread, separating pages skipped by filters,
+mapped accesses and submitted reads. Compare saved work with bytes
+rewritten. LevelDB can also [move a file without rewriting it](https://github.com/google/leveldb/blob/main/db/version_set.cc#L1499-L1507)
+when the next level has no overlap and the following overlap is small.
+That is useful for an allocator that can preserve immutable extents.
+
+**Separate visibility from lifetime.** LevelDB [selects a sequence
+number and holds references to a readable version](https://github.com/google/leveldb/blob/main/db/db_impl.cc#L1121-L1165).
+A future writable server could publish a new immutable directory and
+hold the old one through every in-flight lookup and completion that
+still needs it. Reclaiming an old extent and discarding a tombstone are
+different decisions. The [deletion rule](https://github.com/google/leveldb/blob/main/db/db_impl.cc#L966-L981)
+also protects older snapshots and checks whether a deeper level might
+still expose the deleted value.
+
+When returning to layout, compare the two layouts over TCP with
+filters on and off. Include both locked and buffered
+indexes, equal accounting for resident metadata, and the previous
+cold/hot client test with an **in-range** cold miss. Count page visits,
+full-key reads, CPU, device reads, timely GETs/s and answer p99. Logical
+page savings alone cannot tell us whether hashing saves CPU on a locked
+index or how many storage operations disappear.
 
 ## Ideas to revisit
 
 | Idea | What would make it worthwhile |
 | --- | --- |
-| Page boundary keys | During validation, keep each table's range and the last full key on each index page. Select the first boundary at or above the query. Eight-byte prefixes alone can collide. The `mapped-search` replay projects 9.373 → 4.269 page visits per lookup. Test in-range misses and binary keys before drawing a speed conclusion. A future flush or merge can emit the directory with its immutable snapshot. |
+| Smaller directory | Retain the reliable full-key behavior while compressing shared prefixes and reducing allocations. Test long binary keys and in-range misses separately. |
 | Other index layouts | Measure an index without prefixes, page-oriented tree layouts and fractional cascading across overlapping runs, one change at a time. Compare retained bytes, page visits and candidate reads. |
 | Hash cache over durable sorted tables | Decide whether to cache offsets or values. Measure the actual device work conditional on a cache miss and account for growth, invalidation and the combined RAM budget. Offset hits can still require a value read. |
 | Direct I/O or a kernel change | Revisit a user-owned page cache if reclaim stalls dominate. Reconsider asynchronous lock and unlock operations if measured lock management remains the limiting cost. Keep both outside the first server test. |

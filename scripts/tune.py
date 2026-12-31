@@ -439,22 +439,45 @@ def check_file_reads(config, plan, s, hits):
     check(s["searches"] == (s["completed"] if tables else 0), "search count")
     check(s["key_reads"] == (hits if tables else 0) and s["tombstones"] == 0,
           "numeric key comparisons")
-    check(s["searches"] <= s["tables_visited"] <= tables * s["searches"] and
-          s["tables_visited"] <= s["index_pages"] <= 14 * s["tables_visited"], "page visits")
-    check(int(bool(s["searches"])) <= s["max_searches"] <= min(s["searches"], s["max_reads"]),
+    check(s["searches"] <= s["tables_visited"] <= tables * s["searches"], "table visits")
+    fences = config.get("lsm_fences", False)
+    if fences:
+        check(s["index_pages"] + s["range_skips"] == s["tables_visited"] and
+              s["index_pages"] >= hits, "page selection")
+    else:
+        check(s["tables_visited"] <= s["index_pages"] <= 14 * s["tables_visited"], "page visits")
+    mapped = s.get("mapped_pages", 0)
+    mode = config.get("lsm_index", "buffered")
+    expected = {"buffered": 0, "first": s["tables_visited"], "locked": s["index_pages"]}
+    selective = mode in ("advisory", "forget")
+    if selective:
+        check(0 <= mapped <= s["index_pages"], "direct index access count")
+        fills = s["promotions"] + s["population_errors"]
+        discards = s["replacements"] if mode == "advisory" else 0
+        check(s["advice_sqes"] == s["advice_cqes"] == fills + discards and
+              s["discard_errors"] <= discards and s["replacements"] <= fills and
+              s["promotions"] <= mapped + s["canceled"], "advice accounting")
+    else:
+        if mode == "first" and fences:
+            check(0 <= mapped <= s["index_pages"], "first page mappings")
+        else:
+            check(mode in expected and mapped == expected[mode], "direct index access count")
+        check(s.get("advice_sqes", 0) == s.get("advice_cqes", 0) == 0, "unexpected advice")
+    check(int(bool(s["searches"])) <= s["max_searches"] <= s["searches"] and
+          (selective or mapped or fences or s["max_searches"] <= s["max_reads"]),
           "active searches")
     if tables and config["case"][4] == 1:
         # The generator always misses just above the largest key. After
         # page zero the right-hand search range halves on every step.
         rows, extra = divmod(config["records"], tables)
         page_counts = [((rows + (i < extra)) * 16 + 32 + 4095) // 4096 for i in range(tables)]
-        visits = sum(pages.bit_length() for pages in page_counts)
+        visits = 0 if fences else sum(pages.bit_length() for pages in page_counts)
         check(not hits and s["tables_visited"] == s["completed"] * tables and
               s["index_pages"] == s["completed"] * visits, "all-miss traversal")
-    logical = s["file_reads"] + s["index_pages"] + s["key_reads"]
+    logical = s["file_reads"] + s["index_pages"] - mapped + s["key_reads"]
     check(logical <= s["file_sqes"] == s["file_cqes"] and
-          bool(logical) == bool(s["file_enters"]), "file ring accounting")
-    minimum = s["file_reads"] * config["case"][3] + s["index_pages"] * 4096
+          bool(logical + s.get("advice_sqes", 0)) == bool(s["file_enters"]), "file ring accounting")
+    minimum = s["file_reads"] * config["case"][3] + (s["index_pages"] - mapped) * 4096
     check(minimum + s["key_reads"] * 16 <= s["file_bytes"] <= minimum + s["key_reads"] * 264,
           "file bytes")
 

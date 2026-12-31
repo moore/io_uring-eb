@@ -110,6 +110,16 @@ pub(super) struct Schedule {
 
 impl Schedule {
     pub(super) fn new(cfg: &Bench, phase: usize, shard: usize) -> Self {
+        if cfg.demand.independent() {
+            // The trace supplies all wakeups. Only the congestion controller's
+            // reference period and the phase boundary apply in this mode.
+            return Self {
+                end: (phase + 1) as u64 * cfg.phase_ms * MS,
+                period: (cfg.connections as u64 * SEC).div_ceil(cfg.rates[phase]),
+                pacers: Vec::new(),
+                next: BinaryHeap::new(),
+            };
+        }
         let pacers: Vec<_> = (shard..cfg.connections)
             .step_by(cfg.generators)
             .map(|id| Pacer::new(cfg, phase, id))
@@ -156,6 +166,9 @@ impl Schedule {
     }
 
     pub(super) fn wake(&mut self, conn: usize) {
+        if self.pacers.is_empty() {
+            return;
+        }
         let p = &mut self.pacers[conn];
         if p.parked {
             p.parked = false;

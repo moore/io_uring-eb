@@ -11,7 +11,7 @@ use rustix::event::Timespec;
 use std::io::Read;
 use std::{os::fd::AsFd, time::Duration};
 
-fn readable(socket: impl AsFd) -> Result<()> {
+pub(super) fn readable(socket: impl AsFd) -> Result<()> {
     let reactor = Reactor::new()?;
     reactor.add(socket, 0)?;
     let mut events = Vec::with_capacity(1);

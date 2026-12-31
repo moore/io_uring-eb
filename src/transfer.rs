@@ -22,6 +22,12 @@ struct Read<T> {
     filled: usize,
 }
 
+enum Pending<T> {
+    Read(Read<T>),
+    #[cfg(not(feature = "ebpf"))]
+    Advice(T),
+}
+
 impl<T> Read<T> {
     fn advance(&mut self, result: i32) -> io::Result<bool> {
         if result == -libc::EINTR {
@@ -52,7 +58,7 @@ pub struct Reads<T = usize> {
     #[cfg(feature = "ebpf")]
     file: File,
     depth: usize,
-    pending: Slab<Read<T>>,
+    pending: Slab<Pending<T>>,
     pool: Pool,
     pub counters: Counters,
 }
@@ -63,6 +69,8 @@ pub struct Counters {
     pub file_enters: u64,
     pub file_cqes: u64,
     pub file_bytes: u64,
+    pub advice_sqes: u64,
+    pub advice_cqes: u64,
 }
 
 // A credit may be unallocated, free, in the ring or owned by a writer.
@@ -106,6 +114,13 @@ impl Pool {
     }
 }
 
+#[cfg_attr(
+    feature = "ebpf",
+    expect(
+        clippy::infallible_destructuring_match,
+        reason = "only Rust has advice completions"
+    )
+)]
 impl<T> Reads<T> {
     pub fn new(
         file: File,
@@ -171,12 +186,12 @@ impl<T> Reads<T> {
         debug_assert!(HEADER + record.len as usize <= frame.capacity());
         frame.resize(HEADER + record.len as usize, 0);
         frame[..HEADER].copy_from_slice(&wire::header(id, Status::Hit, record.len));
-        let slot = self.pending.insert(Read {
+        let slot = self.pending.insert(Pending::Read(Read {
             conn,
             frame,
             offset: record.offset,
             filled: HEADER,
-        });
+        }));
         self.enqueue(slot)
     }
 
@@ -188,17 +203,46 @@ impl<T> Reads<T> {
             self.pending.len() < self.depth && !frame.is_empty(),
             "invalid scratch read"
         );
-        let slot = self.pending.insert(Read {
+        let slot = self.pending.insert(Pending::Read(Read {
             conn,
             frame,
             offset,
             filled: 0,
-        });
+        }));
         self.enqueue(slot)
     }
 
+    /// # Safety
+    /// The token must keep the whole range mapped until the CQE, including
+    /// during shutdown. The caller must exclude borrowers before discard.
+    #[cfg(not(feature = "ebpf"))]
+    pub unsafe fn advise(
+        &mut self,
+        token: T,
+        address: *const libc::c_void,
+        len: u32,
+        advice: i32,
+    ) -> Result<()> {
+        ensure!(
+            self.pending.len() < self.depth && len > 0,
+            "invalid advice submission"
+        );
+        let slot = self.pending.insert(Pending::Advice(token));
+        let entry = opcode::Madvise::new(address, len.into(), advice)
+            .build()
+            .user_data(slot as u64);
+        // SAFETY: the owned token keeps this address valid, as required above.
+        unsafe { self.ring.submission().push(&entry) }.context("advice queue full")?;
+        self.counters.advice_sqes += 1;
+        Ok(())
+    }
+
     fn enqueue(&mut self, slot: usize) -> Result<()> {
-        let read = &mut self.pending[slot];
+        let read = match &mut self.pending[slot] {
+            Pending::Read(read) => read,
+            #[cfg(not(feature = "ebpf"))]
+            Pending::Advice(_) => anyhow::bail!("attempted to retry advice as a read"),
+        };
         let dst = &mut read.frame[read.filled..];
         let entry = opcode::Read::new(Fixed(0), dst.as_mut_ptr(), dst.len() as u32)
             .offset(read.offset)
@@ -230,13 +274,33 @@ impl<T> Reads<T> {
             ensure!(cq.overflow() == 0, "completion queue overflow");
             cq.next()
         } {
-            self.counters.file_cqes += 1;
-            self.counters.file_bytes += cqe.result().max(0) as u64;
             let slot = cqe.user_data() as usize;
-            let read = self
+            let pending = self
                 .pending
                 .get_mut(slot)
                 .context("stray read completion")?;
+            let read = match pending {
+                Pending::Read(read) => read,
+                #[cfg(not(feature = "ebpf"))]
+                Pending::Advice(_) => {
+                    self.counters.advice_cqes += 1;
+                    let Pending::Advice(conn) = self.pending.remove(slot) else {
+                        unreachable!()
+                    };
+                    let result = match cqe.result() {
+                        0 => Ok(()),
+                        n if n < 0 => Err(io::Error::from_raw_os_error(-n)),
+                        _ => Err(io::Error::other("unexpected advice result")),
+                    };
+                    return Ok(Some(Completion {
+                        conn,
+                        frame: Vec::new(),
+                        result,
+                    }));
+                }
+            };
+            self.counters.file_cqes += 1;
+            self.counters.file_bytes += cqe.result().max(0) as u64;
             let result = match read.advance(cqe.result()) {
                 Ok(false) => {
                     self.enqueue(slot)?;
@@ -245,7 +309,11 @@ impl<T> Reads<T> {
                 Ok(true) => Ok(()),
                 Err(e) => Err(e),
             };
-            let Read { conn, frame, .. } = self.pending.remove(slot);
+            let Read { conn, frame, .. } = match self.pending.remove(slot) {
+                Pending::Read(read) => read,
+                #[cfg(not(feature = "ebpf"))]
+                Pending::Advice(_) => unreachable!(),
+            };
             return Ok(Some(Completion {
                 conn,
                 frame,
@@ -260,8 +328,12 @@ impl<T> Drop for Reads<T> {
     fn drop(&mut self) {
         // Only possible on a fatal reactor failure. Ring teardown may finish
         // asynchronously, so never free memory the kernel could still write.
-        for read in self.pending.drain() {
-            std::mem::forget(read.frame);
+        for op in self.pending.drain() {
+            match op {
+                Pending::Read(read) => std::mem::forget(read.frame),
+                #[cfg(not(feature = "ebpf"))]
+                Pending::Advice(token) => std::mem::forget(token),
+            }
         }
     }
 }

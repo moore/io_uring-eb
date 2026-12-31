@@ -1,4 +1,4 @@
-//! Offline construction and one streaming validation pass. No index stored in RAM at serve time.
+//! Offline construction and one streaming validation pass over immutable tables.
 use std::{
     fs::File,
     io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
@@ -204,8 +204,16 @@ pub fn build(cfg: Build) -> Result<()> {
 }
 
 /// Reject corrupt ordering, pointers or record framing before accepting a GET.
-/// Keep only the file header. Queries read even the first index page via the ring.
+/// The buffered reader needs only the file header.
 pub fn open(path: &Path) -> Result<(File, Header)> {
+    inspect(path, |_, _, _, _, _| {})
+}
+
+/// Optional index metadata comes from the same descriptor and checked chain.
+pub fn inspect(
+    path: &Path,
+    mut index_page: impl FnMut(u64, Table, u32, &[u8], &[u8]),
+) -> Result<(File, Header)> {
     let file = File::open(path)?;
     let mut page = [0; PAGE];
     file.read_exact_at(&mut page[..HEADER], 0)?;
@@ -220,6 +228,7 @@ pub fn open(path: &Path) -> Result<(File, Header)> {
             Table::parse(header, base, ordinal, &page).context("invalid table header or chain")?;
         let mut next = table.data;
         let mut previous = Vec::with_capacity(KEY_LIMIT);
+        let mut first = Vec::new();
         for p in 0..pages(table.rows) {
             if p != 0 {
                 file.read_exact_at(&mut page, base + u64::from(p) * PAGE as u64)?;
@@ -232,12 +241,16 @@ pub fn open(path: &Path) -> Result<(File, Header)> {
                     .parse(&scratch, table, header.max_value)
                     .context("invalid record")?;
                 ensure!(previous.as_slice() < key, "duplicate or unsorted key");
+                if p == 0 && i == 0 {
+                    first.extend_from_slice(key);
+                }
                 previous.clear();
                 previous.extend_from_slice(key);
                 let len = value.map_or(0, |r| r.len);
                 max_value = max_value.max(len);
                 next += (META + key.len()) as u64 + u64::from(len);
             }
+            index_page(base, table, p, &first, &previous);
         }
         ensure!(next == table.end, "table length mismatch");
         base = table.next;

@@ -3,6 +3,39 @@
 
 use std::process::Command;
 
+#[cfg(not(feature = "ebpf"))]
+#[test]
+fn invalid_index_options_fail_before_listening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("unused");
+    std::fs::write(&file, []).unwrap();
+    for (path, opts, message) in [
+        (&*file, vec!["--lsm-index", "advisory"], "--index-pages"),
+        (
+            &*file,
+            vec!["--lsm-index", "locked", "--index-pages", "2"],
+            "--index-pages",
+        ),
+        (&*file, vec!["--index-pages", "0"], "--index-pages"),
+        (tmp.path(), vec!["--lsm-fences"], "require an LSM file"),
+        (
+            tmp.path(),
+            vec!["--lsm-index", "first"],
+            "require an LSM file",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_uring-kv"))
+            .arg("serve")
+            .arg(path)
+            .args(opts)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(message));
+    }
+}
+
 #[test]
 fn serve_exposes_contracts_and_explains_obsolete_flags() {
     let serve = || {
@@ -25,6 +58,12 @@ fn serve_exposes_contracts_and_explains_obsolete_flags() {
             "--clients",
             "--cpu-map",
             "--help",
+            #[cfg(not(feature = "ebpf"))]
+            "--index-pages",
+            #[cfg(not(feature = "ebpf"))]
+            "--lsm-fences",
+            #[cfg(not(feature = "ebpf"))]
+            "--lsm-index",
             "--max-connections",
             "--outbound",
             "--retire-every",

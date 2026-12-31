@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Index residency and GET latency · uring-kv</title>
+<style>
+:root {color-scheme:light; --ink:#122d35; --sub:#46616a; --line:#d2deda; --blue:#405d8c;
+  --sea:#00766b; --tea:#d7f0e9; --red:#a44123; --cloud:#f2f6f4; --paper:#fff}
+*{box-sizing:border-box}
+body{margin:0; font-family:system-ui,sans-serif; line-height:1.5; color:var(--ink);
+  background:var(--cloud); font-size:15px}
+main{max-width:1192px; padding:26px 32px 40px; margin:auto}
+header{padding-bottom:20px}
+.brand{display:flex; align-items:center; font-size:13px; letter-spacing:.04em; color:var(--sub); gap:10px}
+.brand strong{font:700 16px ui-monospace,monospace;color:var(--ink)}
+.brand span{margin-left:auto; font-size:12px}
+h1,h2,p{margin:0}
+h1{font:normal clamp(32px,4.6vw,55px)/1.12 Georgia,serif;letter-spacing:-.035em;margin:22px 0 10px}
+h2{font-weight:650; font-size:clamp(20px,2.35vw,27px);line-height:1.25;letter-spacing:-.025em;margin:6px 0 8px}
+p{color:var(--sub);max-width:88ch}
+header p{font-size:16px}
+nav{display:flex;gap:2px;flex-wrap:wrap;margin:10px 0 16px;border-bottom:1px solid #bccdc7}
+button,select{color:var(--ink);font:inherit;font-size:14px;cursor:pointer}
+button{border:0; background:none; padding:12px 16px; font-weight:620;color:var(--sub);
+  border-bottom:3px solid transparent;margin:0 0 -1px}
+button:hover{background:#e4ede9}
+button[aria-pressed=true]{color:var(--sea);border-bottom-color:var(--sea)}
+:focus-visible{outline:3px solid #bc7425;outline-offset:2px}
+.toolbar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+label{font-weight:620; font-size:14px}
+select{min-width:210px;border-radius:7px;background:white;padding:9px 12px;margin-left:8px;border:1px solid #afc3bf}
+#count{font-size:13px;color:var(--sub)}
+section{margin-top:15px;padding:25px 28px 20px;background:var(--paper);border:1px solid var(--line);
+  border-radius:14px;box-shadow:0 3px 10px #11352c06}
+.eyebrow{color:var(--sea);font-size:12px;text-transform:uppercase;letter-spacing:.075em;font-weight:740}
+.scroll{overflow:auto; margin-top:23px}
+table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right;
+  font-size:14px;font-variant-numeric:tabular-nums lining-nums}
+th,td{border-bottom:1px solid #e5ebe9; padding:11px 12px}
+tbody tr:last-child>*{border:none}
+th:first-child{text-align:left; padding-left:0;position:sticky;left:0;background:var(--paper);z-index:1}
+th{font-weight:610}
+thead th{border-color:#bdcecb;color:var(--sub);font-size:12.5px;line-height:1.4}
+tbody tr:hover>*{background:#f6faf8}
+.bar{display:grid;grid-template-columns:minmax(0,1fr) 4.6em;align-items:center;gap:9px;
+  min-width:184px;text-align:right;padding:4px 0;line-height:1.35}
+.bar span{height:15px;border-radius:3px;min-width:1px;
+  background:var(--tea);border-right:2px solid var(--sea)}
+.bar.ref span{background:#e1e8f4;border-color:var(--blue)}
+.bar.over span{background:#fbe2d7;border-color:#c6582e}
+.bar b{font-weight:670}
+.late,.over b{color:var(--red)}
+.note{font-size:13px;line-height:1.6;max-width:none;padding-top:14px;margin-top:7px;border-top:1px solid var(--line)}
+footer{font-size:13px;color:var(--sub);margin:20px 3px 0}
+summary{color:var(--ink);font-weight:620;cursor:pointer}
+section details{font-size:13px;background:var(--cloud);padding:12px 14px;border-radius:6px;margin:8px 0 14px}
+section details .scroll{margin-top:10px;background:white;padding:0 12px}
+footer p{margin:9px 0}
+[hidden]{display:none!important}
+@media(max-width:760px){
+  main{padding:17px 12px 32px}header{padding:0 4px 12px}header p{font-size:14px}
+  .brand{font-size:12px}.brand span{display:none}section{padding:19px 14px 13px}h1{margin-top:20px}
+  nav{display:grid;grid-template-columns:repeat(3,1fr);gap:2px;margin-bottom:12px}
+  button{padding:9px 2px;font-size:12px}label{display:grid;gap:6px;width:100%}select{width:100%;margin:0}
+  .toolbar{gap:8px}table{font-size:13px}th,td{padding:9px 8px}
+  th:first-child{white-space:normal;min-width:116px;max-width:135px}
+  th:first-child:after{content:"";position:absolute;right:0;top:0;height:100%;border-right:1px solid var(--line)}
+  .bar{min-width:118px} .scroll{margin-top:14px}
+  section>p:first-of-type:after{display:block;content:"Scroll the table for more columns →";
+    margin-top:9px;font-size:12px;color:var(--sea)}
+}
+@media print{body{background:white}nav,.toolbar,footer{display:none}section{break-inside:avoid;padding:0;border:0;box-shadow:none}
+  td,th{padding:6px}table{font-size:11px}.bar{min-width:100px}.scroll{overflow:visible}main{padding:0}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="brand">
+<svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
+<rect x="0" y="0" width="26" height="26" rx="6" fill="#0d655d"/>
+<path d="M6 7h14M6 13h9M6 19h5" stroke="#e2fff3" stroke-width="2.5" stroke-linecap="round"/>
+<circle cx="19" cy="18" r="2.4" fill="#ffc47a"/>
+</svg><strong>uring-kv</strong> / Storage experiments <span>30 Dec 2026 · Linux 7.3 · Ryzen 9 5900HX</span>
+</div>
+<h1>How fast can the LSM answer a GET?</h1>
+<p>Eight sorted tables, 4 KiB values and a 2 ms deadline. Compare warm throughput, cold reads and the delay one client can cause another.</p>
+</header>
+<div id="controls" hidden>
+<nav aria-label="Experiment">%%NAV%%</nav>
+<div class="toolbar"><label for="scenario">Workload <select id="scenario"></select></label>
+<div id="count" aria-live="polite"></div></div>
+</div>
+<div id="panels">
+%%PANELS%%
+</div>
+<footer>
+<details><summary>How to read these results</summary>
+<p>Warm tests ran over native loopback with one receiver, one query worker and three writers. Five percent of requests ask for a missing key. The offered rate is an upper bound. Each connection waits for room in its own send window.</p>
+<p>A directory stores the full minimum key of each table and the full maximum key of every page. Locking covers index pages only. An unlocked hint can become stale if Linux reclaims the page.</p>
+<p>Cold tests used a read-only virtio disk in an isolated KVM guest. The two-client tests use a missing key and a separate hot hit. GET/s counts timely hits and misses. Latencies are in microseconds. Bar lengths are relative to the largest value in the visible table. Red marks latency above 2 ms or a row with late hot replies.</p>
+<p>All tables are embedded in this file. No network or local data files are needed. On narrow screens scroll the table horizontally.</p>
+</details>
+</footer>
+</main>
+<script>
+const panels = Array.from(document.querySelectorAll("section[data-view]"));
+const buttons = Array.from(document.querySelectorAll("nav button"));
+const picker = document.querySelector("#scenario");
+const count = document.querySelector("#count");
+const last = new Map();
+function show(view,index=0){
+  const subset=panels.filter(panel=>panel.dataset.view===view);
+  const active=subset[index];
+  if (!active) return;
+  last.set(view,index);
+  for(const button of buttons) button.setAttribute("aria-pressed", String(button.value===view));
+  picker.replaceChildren(...subset.map((panel,i)=>new Option(panel.dataset.label,String(i))));
+  picker.value=String(index);
+  picker.onchange=()=>show(view,Number(picker.value));
+  count.textContent=panels.length+" workload views · All data embedded";
+  for(const panel of panels) panel.hidden=panel!==active;
+}
+for(const button of buttons) button.onclick=()=>show(button.value,last.get(button.value)||0);
+show("warm");
+document.querySelector("#controls").hidden=false;
+</script>
+</body>
+</html>

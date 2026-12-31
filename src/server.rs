@@ -49,6 +49,18 @@ pub struct Config {
     /// Hash fixture directory or immutable LSM file.
     #[arg(value_name = "SNAPSHOT")]
     pub dir: PathBuf,
+    /// LSM index access. Mapped modes require an immutable snapshot.
+    #[cfg(not(feature = "ebpf"))]
+    #[arg(long, value_enum, default_value_t = worker::IndexMode::Buffered)]
+    lsm_index: worker::IndexMode,
+    /// Eligibility limit in 4 KiB pages for the unlocked advisory cache. Required for advisory.
+    #[cfg(not(feature = "ebpf"))]
+    #[arg(long)]
+    index_pages: Option<std::num::NonZeroUsize>,
+    /// Retain full page boundary keys at validation to select at most one page per table.
+    #[cfg(not(feature = "ebpf"))]
+    #[arg(long)]
+    lsm_fences: bool,
     #[arg(long, default_value = "127.0.0.1:7070")]
     addr: SocketAddr,
     /// Exit once this many accepted connections have disconnected and drained.
@@ -200,9 +212,16 @@ impl Server {
             map.prepare()?;
         }
         let (data, index, largest, tables) = if cfg.dir.is_file() {
-            let (file, h) = crate::lsm::open(&cfg.dir)?;
-            (file, Index::lsm(h), h.max_value as usize, h.tables)
+            let (file, h, index) = Index::lsm(&cfg)?;
+            (file, index, h.max_value as usize, h.tables)
         } else {
+            #[cfg(not(feature = "ebpf"))]
+            ensure!(
+                cfg.lsm_index == worker::IndexMode::Buffered
+                    && cfg.index_pages.is_none()
+                    && !cfg.lsm_fences,
+                "index options require an LSM file"
+            );
             let Snapshot { data, index } = Snapshot::open(&cfg.dir)?;
             let largest = index.values().map(|r| r.len as usize).max().unwrap_or(0);
             (data, Index::Hash(index), largest, 0)
@@ -267,6 +286,7 @@ impl Server {
 
     fn run(mut self) -> Result<Stats> {
         let shared = &self.shared;
+        let index_info = self.worker.index.info();
         thread::scope(|scope| -> Result<()> {
             let stop = StopOnExit(shared);
             let count = self.writers.len() + 1;
@@ -318,6 +338,7 @@ impl Server {
                 let hello = serde_json::json!({
                     "listen": self.front.listener.local_addr()?,
                     "lookup": if self.front.plan.lsm_tables == 0 { "hash" } else { worker::ENGINE },
+                    "index": index_info,
                     "fixed_file": true,
                     "tuning": self.front.plan
                 });

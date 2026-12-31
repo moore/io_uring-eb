@@ -1,12 +1,14 @@
 # Evidence from seven read-path experiments
 
-[Design decisions and next test](../../docs/storage-research.md) ·
+[Design decisions](../../docs/storage-research.md) ·
+[TCP cache and flash results](../index-residency/README.md) ·
 [Full TCP measurements](../uring-bpf/perf/server/README.md) ·
 [Two-client fault experiment](../mmap-7cddb366/RESULTS.md#one-cold-lookup-can-hold-up-another-client)
 
 The [archive](evidence.zip) contains one folder per study. Each has its
 own report, source, raw measurements and checks. These were diagnostic
-programs. The TCP server does not run these cache policies.
+programs. The [current Rust server](../../docs/lsm.md#rust-index-options)
+now implements selected policies and a different replacement rule.
 
 ## Check the recorded results
 

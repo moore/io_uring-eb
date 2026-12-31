@@ -66,7 +66,7 @@ unchanged while serving it. Both formats use the Linux page cache.
 * **Directory** — At startup the server loads `index.bin` into a hash map
   of offsets and lengths. Values stay in `records.bin`.
 * **LSM file** — Startup validates the table chain, ordering and record
-  boundaries. The server retains only the file header. For each GET it
+  boundaries. By default the server retains only the file header. For each GET it
   searches newest to oldest, comparing eight-byte key prefixes in 4 KiB
   pages. A prefix match triggers a full key check. A matching tombstone
   stops the search and returns a miss.
@@ -143,7 +143,8 @@ server never rechecks the deadline of a running GET.
 ### Client backoff
 
 Each benchmark connection has its own send window. A full window stops
-generation, so unsent requests never form a backlog. The client skips
+GET creation. In the independent demand modes the generator counts each
+opportunity missed during that time. Unsent requests never form a backlog. The client skips
 a submission if its expected pacing delay plus round trip would exhaust
 the **2 ms deadline**. A reply or timeout frees a slot once. Timeouts
 shrink the window, then slow the send rate at one slot. Timely replies
@@ -193,6 +194,29 @@ terminal. They verify the same values. The new file distributes key
 `key_reads`, `file_reads` (payloads) and `file_enters` in the final
 server report. The [LSM experiment](docs/lsm.md) compares one, two,
 four and eight tables with the hash index.
+
+The Rust server can also retain page boundary keys, lock just the first
+index page of each table, lock the whole index or try an unlocked cache.
+For example, after the last server exits, try one of these with the same
+file and clients.
+
+```sh
+target/release/uring-kv serve "$work/menu.lsm" --clients 10 --lsm-fences
+target/release/uring-kv serve "$work/menu.lsm" --clients 10 --lsm-index locked
+```
+
+The first option narrows a search to at most one index page per table.
+The second requires enough locked memory for the index. Both still use
+`io_uring` to read candidate keys and values. See [index options](docs/lsm.md#rust-index-options)
+for memory requirements and [TCP and storage results](experiments/index-residency/README.md)
+for how much these choices changed latency and throughput.
+
+On a warm 65,536-key snapshot with eight tables and 128 TCP connections,
+`--lsm-index locked --lsm-fences` delivered 354k replies/s within 2 ms
+with 820 µs answer p99. Redis delivered 271k/s with 1,739 µs p99 on the
+same host. At 20k/s Redis had lower p99 (160 vs 403 µs). The
+[offline comparison](experiments/index-residency/results/index.html)
+separates those native runs from cold storage tests inside KVM.
 
 Choose the LSM engine when compiling the server. The ordinary build
 needs no BPF tools. For the experimental build, first prepare the
@@ -284,18 +308,49 @@ a write or borrow one another's demand. `--batch-size` and `--max-live`
 both default to 16 per client. Only `--max-live-total` adds a shared
 limit. By default, one in 20 requests asks for a missing key.
 
+### Generate independent demand
+
+The default `--demand paced` treats `--rates` as a ceiling and pauses
+generation when a window fills. To count what the application would
+have asked for during a slowdown, choose an independent schedule.
+Here `--rates` sets the long-run mean across all connections.
+
+| `--demand` | Traffic at a mean of 100,000 GETs/s with default settings |
+| --- | --- |
+| `poisson` | Independent arrivals at a constant mean rate of 100,000/s. |
+| `bursty` | Alternates between silence and a Poisson rate of 400,000/s. |
+| `combined` | A Poisson background of 50,000/s rises to 250,000/s during surges. |
+
+Preview an entire run without a server. Each sample covers 1 ms.
+
+```sh
+target/release/uring-kv bench --demand combined --rates 100000 \
+  --connections 128 --generators 6 --phase-ms 2000 --sample-ms 1 \
+  --arrival-seed 60100 --demand-only > demand.jsonl
+```
+
+Omit `--demand-only` to replay the same schedule against a running
+server with room for 128 connections. Compare `schedule_id` between
+runs. Each eligible arrival sends one GET. A blocked client skips that
+opportunity permanently. Check `generator_late` before interpreting
+the server results, then compare `timely_offered_pct` with
+`timely_sent_pct`. A large gap means that many opportunities never
+reached the server. See the [traffic model](docs/demand.md) and
+[loopback measurements](experiments/demand/README.md).
+
 ### Read a benchmark result
 
-Each `phase` row summarizes one requested rate. Latency from submission
-includes congestion pacing. The generator tracks waiting for a free
-slot separately in `window_wait_pct`, which also includes backoff.
+Each `phase` row summarizes one requested rate. Paced latency starts at
+submission and includes congestion pacing. `window_wait_pct` measures
+time blocked in that mode. Independent demand measures latency from
+the scheduled arrival and reports each reason a GET was never sent.
 
 | Field | What it counts or measures |
 | --- | --- |
-| `load` / `send_rate` | Requested ceiling and actual GETs sent per second. |
+| `load` / `send_rate` | Configured rate and actual GETs sent per second. |
 | `local_rejected` | Submissions the generator predicted would miss the budget. These never get a wire ID. |
 | `goodput` | Verified hits and confirmed misses received on time per second. |
-| `p99_us` | Submission to complete reply for timely answers only. |
+| `p99_us` | Submission or scheduled arrival to complete reply for timely answers only. |
 | `answer_p50_us`, `answer_p99_us`, `answer_p999_us` | Median, p99 and p99.9 for all verified answers, including late replies. |
 | `wire_answer_p99_us` | First write to complete reply for those same answers. |
 | `timeouts` | Late replies plus GETs still unanswered after the final drain. |
@@ -399,7 +454,7 @@ python3 scripts/slow_streams.py --connections 4096 --busy 8 --independent
 * [Network experiments](docs/network.md) cover slow clients, reactor
   choices and the tradeoff between explicit and silent refusals.
 * [LSM read path decisions](docs/storage-research.md) connect the TCP
-  measurements and page-cache experiments to the next proposed test.
+  measurements, page-cache experiments and remaining questions.
 
 <details>
 <summary>Updating commands from earlier experiments</summary>

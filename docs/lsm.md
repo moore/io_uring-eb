@@ -66,6 +66,7 @@ separate from registering fixed I/O buffers.
 | Server output | Interpretation |
 | --- | --- |
 | `lookup`, `fixed_file` | Startup engine and snapshot registration |
+| `index` | Rust LSM mode, mapped bytes, requested locked bytes, page eligibility limit and directory bytes. Null for the hash index. |
 | `searches`, `index_pages`, `key_reads` | Traversals and logical search reads on either engine |
 | `file_reads` | Nonempty payload reads |
 | `file_sqes`, `file_enters`, `file_cqes` | Shared ring only. Rust includes search I/O here, eBPF uses it for values. |
@@ -79,6 +80,74 @@ counter as zero in the Rust build. A submission helper call inside
 the kernel does not require another userspace entry. These counters
 cover the server's lifetime, including warmup. See the
 [request path](../DESIGN.md) for how results reach the same writers.
+
+## Rust index options
+
+Use these with `serve FILE` in the ordinary Rust build. None requires a
+change to the snapshot or to clients. Full-key probes and value reads
+always use the file ring. The eBPF build uses its own buffered traversal.
+The hash backend rejects these options when they request an LSM feature.
+
+| Option | Per-table behavior | Locked bytes for 65,536 keys in eight equal tables |
+| --- | --- | ---: |
+| `--lsm-index buffered` (default) | Read index pages into scratch buffers with `io_uring`. | 0 |
+| `--lsm-index first` | Map and lock the first 4 KiB. Read other pages through the ring. | 32 KiB |
+| `--lsm-index locked` | Map and lock the complete index at startup. | 1,056 KiB |
+| `--lsm-index advisory --index-pages 96` | Map every index. Allow direct accesses to up to 96 pages in the whole snapshot. | 0 |
+
+The [mapping code](../src/server/worker/mapped.rs) requires a 4 KiB
+system page size and a trusted immutable file. Never modify its contents
+while serving it. Truncation or a backing I/O failure can cause
+[`SIGBUS`](https://man7.org/linux/man-pages/man2/mmap.2.html).
+Both locked modes must successfully [lock](https://man7.org/linux/man-pages/man2/mlock.2.html)
+every selected range before listening. Check `ulimit -l` and the
+process's `VmLck`. This says nothing about residency of records, socket
+buffers or other allocations.
+
+**Page directory.** Add `--lsm-fences` to any Rust mode. During validation
+the [directory](../src/server/worker/fences.rs) saves the table header,
+minimum key and last full key on each page. A binary search on those
+keys picks at most one page, even when many keys share the same prefix.
+A gap between pages can still require a probe. A key outside the table
+range skips it entirely. This also means `first` may lock a header page
+that a lookup never needs. `fence_bytes` is the requested heap space for
+the vectors and keys, excluding allocator overhead. The directory is
+rebuilt on startup and uses no additional on-disk format.
+
+**Unlocked cache.** The [policy](../src/server/worker/cache.rs) counts
+logical page visits, halving the per-page counters every 16,384 visits.
+The first visit uses a buffered read. A second can request
+`MADV_POPULATE_READ` through
+[`io_uring`](https://man7.org/linux/man-pages/man3/io_uring_prep_madvise.3.html).
+The query worker shares that
+request among concurrent lookups of the page and sets its ready bit
+only after success. Once full, it considers one random resident. If
+that page is in use or the candidate has fewer than twice as many
+recent visits, the worker reads the candidate into scratch instead.
+Otherwise it clears the victim bit, requests `MADV_DONTNEED` and waits
+for that completion before issuing the replacement fill. Other
+lookups can advance in the meantime. There is no application thread
+for lock management and no clock read in the policy.
+
+`--index-pages` must be positive and is capped at the number of index
+pages. It limits eligibility. Physical memory use can differ in either
+direction. For example, with 384 KiB eligible, the ten samples on our
+larger fixture showed 720–936 KiB of resident index mappings. Linux
+can also reclaim a ready page, causing a later direct load to stall
+the query worker.
+Conversely, [discarding a mapping](https://man7.org/linux/man-pages/man2/madvise.2.html)
+can leave data in the page cache. Even a successful population is only
+a hint. Failed populations use buffered reads. A failed discard leaves
+the victim ineligible. The experiment-only `tuning-lab` build also
+offers `forget` to clear eligibility without the discard request.
+
+The policy also allocates two bitmaps, two 16-bit counters per index
+page, a list of selected pages and storage for pending fills. The
+periodic decay scans all reference counts on the query thread. Measure
+that cost before applying these settings to a much larger snapshot.
+
+[Measured throughput, tail latency and reclaim tests](../experiments/index-residency/README.md)
+cover these options separately from the older baseline below.
 
 ## Results
 
@@ -307,8 +376,8 @@ the same key and scratch buffers on each resumption. The result is
 a page or record read request, a value location, a miss, a tombstone
 or a corruption error. The [worker](../src/server/worker/runs.rs)
 keeps one 4 KiB page and up to 264 bytes of record data per active
-traversal. It reuses storage across lookups without retaining cached
-index entries. Linux can cache file pages across requests.
+traversal. The default mode reuses scratch storage across lookups without
+retaining cached index entries. Linux can cache file pages across requests.
 
 * A table holds at most 1,048,575 records. After page zero there are
   at most 4,096 pages to binary search. This requires at most 13 more
@@ -393,11 +462,16 @@ tombstones are exercised separately in the correctness tests.
 | Counter | Meaning |
 | --- | --- |
 | `searches`, `max_searches` | LSM searches started and peak simultaneous traversals before payload dispatch |
-| `tables_visited`, `index_pages` | First pages and all index pages requested, respectively |
+| `tables_visited`, `index_pages` | Tables considered, then logical page visits including mapped accesses |
+| `range_skips`, `mapped_pages` | Tables excluded by the directory, then page visits served directly including successful fills |
+| `advice_sqes`, `advice_cqes` | Memory advice requests and completions counted separately from reads |
+| `promotions`, `replacements`, `shared_fills` | Successful populations, withdrawn victims and additional waiters on existing fills |
+| `busy_fallbacks`, `frequency_fallbacks` | Buffered accesses due to reservations or popularity checks |
+| `population_errors`, `discard_errors`, `peak_eligible` | Failed advice operations and peak number of ready pages |
 | `key_reads`, `tombstones` | Full-key probes and exact deletion matches |
 | `file_reads` | Nonempty payload reads for either backend |
 | `file_sqes`, `file_cqes` | File read operations queued and completions reaped, including retries |
-| `file_enters` | Calls to submit work on the file ring, including retries |
+| `file_enters` | Calls to submit work on the file ring, including retries and memory advice |
 | `file_bytes` | Bytes returned in successful file read completions, including page-cache hits |
 
 One file-ring submission can cover multiple reads. A single read can

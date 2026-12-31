@@ -4,7 +4,15 @@ mod ebpf;
 #[cfg(feature = "ebpf")]
 use ebpf as runs;
 #[cfg(not(feature = "ebpf"))]
+mod cache;
+#[cfg(not(feature = "ebpf"))]
+mod fences;
+#[cfg(not(feature = "ebpf"))]
+mod mapped;
+#[cfg(not(feature = "ebpf"))]
 mod runs;
+#[cfg(not(feature = "ebpf"))]
+pub(super) use mapped::IndexMode;
 
 use runs::Runs;
 pub(super) const ENGINE: &str = if cfg!(feature = "ebpf") {
@@ -39,8 +47,29 @@ pub(super) enum Index {
 }
 
 impl Index {
-    pub(super) fn lsm(header: lsm_reader::Header) -> Self {
-        Self::Lsm(Box::new(Runs::new(header)))
+    pub(super) fn lsm(cfg: &super::Config) -> Result<(std::fs::File, lsm_reader::Header, Self)> {
+        #[cfg(feature = "ebpf")]
+        let (file, h, runs) = {
+            let (file, h) = crate::lsm::open(&cfg.dir)?;
+            (file, h, Runs::new(h))
+        };
+        #[cfg(not(feature = "ebpf"))]
+        let (file, h, runs) = {
+            let (file, h, mapping) =
+                mapped::Pages::open(&cfg.dir, cfg.lsm_index, cfg.index_pages, cfg.lsm_fences)?;
+            (file, h, Runs::new(h, mapping))
+        };
+        Ok((file, h, Self::Lsm(Box::new(runs))))
+    }
+
+    pub(super) fn info(&self) -> serde_json::Value {
+        match self {
+            Self::Hash(_) => serde_json::Value::Null,
+            #[cfg(feature = "ebpf")]
+            Self::Lsm(_) => serde_json::json!({"mode":"buffered","locked_bytes":0}),
+            #[cfg(not(feature = "ebpf"))]
+            Self::Lsm(runs) => runs.pages.info(),
+        }
     }
 }
 
@@ -48,6 +77,8 @@ pub(super) enum Token {
     Value(Arc<Peer>),
     #[cfg(not(feature = "ebpf"))]
     Lookup(usize),
+    #[cfg(not(feature = "ebpf"))]
+    Advice(mapped::Advice),
 }
 
 enum End {
@@ -69,6 +100,11 @@ pub(super) struct Stats {
     pub max_searches: usize,
     pub tables_visited: u64,
     pub index_pages: u64,
+    pub mapped_pages: u64,
+    pub range_skips: u64,
+    #[cfg(not(feature = "ebpf"))]
+    #[serde(flatten)]
+    cache: cache::Counts,
     pub key_reads: u64,
     pub tombstones: u64,
     pub max_reads: usize,
@@ -160,6 +196,18 @@ impl Worker {
             #[cfg(not(feature = "ebpf"))]
             let peer = match done.conn {
                 Token::Value(peer) => peer,
+                Token::Advice(op) => {
+                    let Index::Lsm(runs) = &mut self.index else {
+                        anyhow::bail!("unexpected advice completion")
+                    };
+                    let finished =
+                        runs.advised(op, done.result, &mut self.reads, &mut self.stats)?;
+                    self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
+                    for (job, outcome) in finished {
+                        self.answer(job, outcome)?;
+                    }
+                    continue;
+                }
                 Token::Lookup(slot) => {
                     let Index::Lsm(runs) = &mut self.index else {
                         anyhow::bail!("unexpected index completion")
@@ -301,7 +349,11 @@ impl Worker {
                         }
                         #[cfg(not(feature = "ebpf"))]
                         {
-                            runs.start(job, &mut self.reads, &mut self.stats)?;
+                            if let Some((job, outcome)) =
+                                runs.start(job, &mut self.reads, &mut self.stats)?
+                            {
+                                self.answer(job, outcome)?;
+                            }
                             self.stats.max_reads = self.stats.max_reads.max(self.reads.pending());
                         }
                         #[cfg(feature = "ebpf")]
@@ -389,8 +441,12 @@ impl Worker {
 
     pub(super) fn finish(&mut self, buffers: usize) -> Result<()> {
         self.recycle();
-        if let Index::Lsm(runs) = &self.index {
+        if let Index::Lsm(runs) = &mut self.index {
             ensure!(runs.drained(), "search slots left at shutdown");
+            #[cfg(not(feature = "ebpf"))]
+            if let Some(cache) = &mut runs.pages.cache {
+                self.stats.cache = std::mem::take(&mut cache.counts);
+            }
         }
         self.stats.io = std::mem::take(&mut self.reads.counters);
         self.stats.allocated_buffers = self.reads.allocated();

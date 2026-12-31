@@ -51,6 +51,8 @@ There is still **one job and one receipt per GET**. Both builds use
 the same [Rust search](lsm-reader/src/lib.rs). Each read ring registers
 the immutable snapshot once, then addresses it as fixed file 0.
 
+With the default settings both engines follow this sequence.
+
 1. Start at the newest table. Read its first 4 KiB index page through
    the file ring. It includes the pointer to the next table.
 2. Compare the query with the first and last keys on the page. If the
@@ -65,7 +67,7 @@ the immutable snapshot once, then addresses it as fixed file 0.
    buffers are busy, keep the resolved offset and length until a
    buffer returns. An empty hit or a miss needs only a reply header.
 
-Every completion advances one search. Independent searches submit
+Every ordinary file read advances one search. Independent searches submit
 their next reads together. A single search has at most one read in
 flight and never rereads a discarded index page.
 
@@ -77,6 +79,22 @@ separate from the response pool. Only the buffer for the current
 read moves into the ring. Disconnects stop further work on that GET
 when observed. An outstanding read still owns its buffer through its
 last completion.
+
+The Rust driver also supports [optional index policies](docs/lsm.md#rust-index-options).
+A directory built during validation provides table headers, minimum
+keys and full page maxima. The first maximum at least as large as the
+query identifies the only possible page. A miss there continues with
+the next table. Completely excluded ranges cost no page visit.
+This changes the search bounds without changing how ties are resolved.
+
+A mapped page can satisfy a step immediately. A lookup keeps the page
+identity across candidate reads and releases it on every exit path.
+When a cache fill is in flight, the worker joins other lookups for that
+page. Each extra waiter reserves one unit of ring capacity for its
+continuation. Completion makes every waiter a borrower before any can
+advance and trigger replacement. One lookup disconnecting cannot cancel
+another's fill. Advice tokens retain the mapping until completion. A
+failed population retries with independent buffered reads.
 
 The [eBPF driver](src/server/worker/ebpf.rs) uses a second, single-issuer
 ring for traversal. The pinned query thread attaches the embedded
@@ -375,7 +393,25 @@ send window and [latency estimate](src/client/adaptive.rs). A generator
 thread multiplexes sockets. It cannot move requests, unused demand
 or congestion signals from one client to another.
 
-### Demand and batching
+### Independent application demand
+
+With `--demand poisson`, `bursty` or `combined`, the
+[schedule builder](src/client/demand.rs) draws times and assigns
+clients before connecting. Each client gets `R / N` GETs/s in expectation.
+All share the configured burst periods. The trace holds only time,
+client and per-client ordinal. Suppressed arrivals retain their place
+in the key sequence. No client can send future arrivals to fill a batch.
+
+At an arrival, a blocked client counts one missed opportunity and
+moves on. The generator also discards arrivals that exceed the lag limit
+or cross the end of their phase. An eligible GET spends dispatch delay from its
+deadline. Each turn can handle a scheduled arrival and a ready socket,
+so a batch of replies does not monopolize the generator. Reads remain
+level-triggered. The existing send window, reply checks, deadline heap
+and timeout feedback apply. See [demand generation](docs/demand.md)
+for the distributions, replay controls and exact counting rules.
+
+### Paced demand and batching
 
 For an aggregate rate `R` and `N` connections, each client gets
 `R / N` GETs/s. Nominal starts are staggered in connection order.
@@ -397,7 +433,7 @@ one GET every 5.71 ms. At the same aggregate rate across eight clients,
 each can generate a 16-GET write from its own demand. The former
 worker-wide benchmark modeled a different source of demand.
 
-### Before a GET goes on the wire
+### Before a paced GET goes on the wire
 
 1. A client needs space for its next write. A full window or partial
    frame parks that client until a reply, timeout or writable event.
@@ -483,7 +519,14 @@ any reply misses the shared deadline.
 
 ## What the client measures
 
-The generator assigns each sent GET to the time bin of the first write
+For independent demand, each scheduled arrival stays in its original
+time bin through completion. `offered = generator_late + suppressed +
+local_rejected + sent`. `wire_starts` bins those same sends by dispatch
+time. `answer_p99_us` starts at scheduled arrival and `wire_answer_p99_us`
+at dispatch. The [independent counters](docs/demand.md#accounting)
+explain why the two distributions can differ.
+
+In the default paced mode the generator assigns each sent GET to the time bin of the first write
 that touched it. Local refusals belong to the bin of the decision.
 Pacing after submission counts toward latency. Waiting for a free
 window before a submission is possible is measured separately.
@@ -503,7 +546,7 @@ window before a submission is possible is measured separately.
 | `paced_gets`, `pacing_ns` | Sent GETs delayed by pacing and their combined delay. |
 | `window_wait_pct` | Share of virtual-client time waiting for room or a scheduled backoff to finish. |
 
-For each phase, `sent = hits + misses + timeouts` and
+For each paced phase, `sent = hits + misses + timeouts` and
 `sent + local_rejected ≤ target`. Any gap includes unissued demand
 when windows or the generator could not keep up. `window_wait_ns`
 sums observed waits across clients. Its percentage denominator is the

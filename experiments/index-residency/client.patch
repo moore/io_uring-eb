@@ -1,0 +1,58 @@
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -114,6 +114,8 @@
+ 
+ #[derive(Args, Debug)]
+ pub struct Bench {
++    #[arg(long, value_parser=["uniform","stable","shift","skew"], default_value="uniform")]
++    pattern: String,
+     #[arg(long, default_value = "127.0.0.1:7070")]
+     addr: SocketAddr,
+     /// Maximum unexpired GETs per virtual client.
+@@ -177,7 +179,7 @@
+         Ok(())
+     }
+ 
+-    fn key(&self, client: usize, ordinal: usize) -> u64 {
++    fn key(&self, client: usize, ordinal: usize, sent_at: u64) -> u64 {
+         // The sender may share a worker with thousands of other clients.
+         // Neither its key sequence nor its miss ratio depends on their pace.
+         let sequence = ordinal as u64 + 1;
+@@ -185,7 +187,18 @@
+             return self.records;
+         }
+         let id = ((client as u64) << 32) | sequence;
+-        mix(id.wrapping_add(self.seed)) % self.records
++        let x = mix(id.wrapping_add(self.seed));
++        if self.pattern == "uniform" {
++            return x % self.records;
++        }
++        assert_eq!(self.records, 65536);
++        // Each band covers two complete interior pages of each of eight
++        // tables. Both occupy the same positions in opposite subtrees.
++        if self.pattern == "skew" && (x >> 32) % 16 == 0 {
++            return x % self.records;
++        }
++        let page = if self.pattern == "shift" && sent_at >= self.phase_ms * MS {20} else {4};
++        (page * 256 - 2) * 8 + x % 4096
+     }
+ }
+ 
+@@ -474,7 +487,7 @@
+             let data = &mut frames[..reserved];
+             for (i, out) in data.iter_mut().enumerate() {
+                 let id = id_for(first + i);
+-                *out = wire::query(id, left / 1000, self.cfg.key(p.index, base + i));
++                *out = wire::query(id, left / 1000, self.cfg.key(p.index, base + i, sent_at));
+             }
+             let result = p.output.send(&mut p.stream, data.as_flattened());
+             self.limit
+@@ -579,7 +592,7 @@
+                 .get_mut((id - 1) as usize / self.cfg.generators)
+                 .context("unknown response ID")?;
+             ensure!(conn == a.conn, "response on wrong connection");
+-            let key = self.cfg.key(peer.index, a.ordinal as usize);
++            let key = self.cfg.key(peer.index, a.ordinal as usize, a.start);
+             verify(self.cfg, key, &reply, &mut self.expected)
+                 .with_context(|| format!("incorrect reply for request {id}"))?;
+             self.verified_hits += u64::from(reply.status == Status::Hit);

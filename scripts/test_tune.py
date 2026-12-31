@@ -110,6 +110,17 @@ class Comparison(unittest.TestCase):
                    index_pages=3, key_reads=1, file_reads=1, file_enters=3, file_sqes=5,
                    file_cqes=5, file_bytes=4*4096+264, tombstones=0)
         check_file_reads(config, plan, row, 1)
+        direct = dict(row, mapped_pages=3, file_sqes=2, file_cqes=2, file_bytes=4096+264)
+        check_file_reads(dict(config, lsm_index="locked"), plan, direct, 1)
+        with self.assertRaisesRegex(ValueError, "direct index"):
+            check_file_reads(config, plan, direct, 1)
+        partial = dict(row, mapped_pages=1, file_sqes=4, file_cqes=4, file_bytes=3*4096+264,
+                       advice_sqes=1, advice_cqes=1, promotions=1, replacements=0, canceled=0,
+                       population_errors=0, discard_errors=0)
+        check_file_reads(dict(config, lsm_index="advisory"), plan, partial, 1)
+        with self.assertRaisesRegex(ValueError, "advice"):
+            check_file_reads(dict(config, lsm_index="advisory"), plan,
+                             dict(partial, advice_cqes=0), 1)
         for field, value in [("searches", 1), ("tables_visited", 5), ("key_reads", 2),
                              ("max_searches", 3), ("file_cqes", 4), ("file_bytes", 0)]:
             with self.subTest(field=field), self.assertRaises(ValueError):

@@ -1,0 +1,45 @@
+{
+  "kernel": "7.3.0-27-generic",
+  "arch": "x86_64",
+  "processor": "AMD Ryzen 9 5900HX with Radeon Graphics",
+  "cpu_groups": [
+    [
+      0,
+      1
+    ],
+    [
+      2,
+      3
+    ],
+    [
+      4,
+      5
+    ],
+    [
+      6,
+      7
+    ],
+    [
+      8,
+      9
+    ],
+    [
+      10,
+      11
+    ],
+    [
+      12,
+      13
+    ],
+    [
+      14,
+      15
+    ]
+  ],
+  "page_bytes": 4096,
+  "timing": {
+    "clocksource": "hpet",
+    "governor": "powersave",
+    "driver": "amd-pstate-epp"
+  }
+}

@@ -17,6 +17,11 @@ format and wire semantics below. Engine selection happens at build time.
 Clients do not negotiate a reader. The hash directory always uses the
 resident index.
 
+The Rust server's [index residency and boundary key options](docs/lsm.md#rust-index-options)
+change only how it accesses a validated LSM. They add no on-disk or wire
+fields. A mapped snapshot must remain immutable and accessible through
+shutdown. Replacing or truncating the bytes in place violates this contract.
+
 ### Hash fixture directory
 
 The [loader](src/fixture.rs) reads the index into memory and keeps
@@ -129,6 +134,12 @@ expected pacing delay plus round-trip time before sending. A local
 rejection creates no wire ID. If a GET waits for a backoff interval,
 the sender deducts that time from its budget before writing. The
 Python example shares one deadline across the entire batch.
+
+For [independent benchmark demand](docs/demand.md), each scheduled
+opportunity has one decision. A full window or active backoff consumes
+the opportunity without a GET. Dispatch delay reduces the original
+budget, and a stale opportunity is recorded as generator lateness.
+These choices leave the wire format and server policy unchanged.
 
 An incomplete frame holds no admission slot. As soon as a GET is
 complete, the server checks its budget, global and per-stream capacity
