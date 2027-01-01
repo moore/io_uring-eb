@@ -13,8 +13,9 @@ of the socket write and adjusts how many GETs it admits based on how
 quickly they finish. A load generator measures what reaches each client
 before its deadline.
 
-The server reads one immutable snapshot. A directory uses a resident
-hash index for 64-bit keys. A single **static LSM file** holds sorted
+The server reads one [immutable snapshot](docs/snapshot-format.md).
+A directory uses a resident hash index for 64-bit keys.
+A single **static LSM file** holds sorted
 runs of binary keys up to 256 bytes. At open time, choose one
 [table policy](#compare-the-same-keys-in-sorted-tables) for all the
 runs in the file. `mlock` and `warm` search in userspace Rust.
@@ -513,6 +514,8 @@ python3 scripts/slow_streams.py --connections 4096 --busy 8 --independent
 
 * [How a GET moves through the server](DESIGN.md) covers bounded
   channels, wakeups, the admission estimate and client backoff.
+* [Database file format](docs/snapshot-format.md) walks through the
+  bytes of a two-run snapshot and explains the row and memory limits.
 * [Snapshot and TCP specification](SPEC.md) defines every field and
   the handling of partial frames, late replies and disconnects.
 * [Automatic tuning](docs/autotuning.md) explains how to reproduce

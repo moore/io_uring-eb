@@ -4,7 +4,8 @@
 [Choose the LSM reader](#choose-the-lsm-reader) ·
 [Read path decisions and open questions](storage-research.md) ·
 [Compare the servers with Redis](../experiments/uring-bpf/perf/server/README.md) ·
-[File format](../SPEC.md#static-lsm-file) ·
+[File layout and capacity](snapshot-format.md) ·
+[Format specification](../SPEC.md#static-lsm-file) ·
 [Explore the measurements](../experiments/lsm-be04efcc/results.html) ·
 [Summary CSV](../experiments/lsm-be04efcc/summary.csv)
 

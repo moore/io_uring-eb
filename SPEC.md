@@ -8,6 +8,9 @@ big-endian. TCP has no message boundaries.
 
 ## Snapshot
 
+The [database format guide](docs/snapshot-format.md) includes a layout
+diagram, a byte-for-byte example and capacity calculations.
+
 Pass a hash fixture directory or a single static LSM file to `serve`.
 Keep the snapshot unchanged for the lifetime of the server. Both formats
 allow zero-byte values and values up to 16 MiB. The server checks the
