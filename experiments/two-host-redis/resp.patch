@@ -1,0 +1,109 @@
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -17,9 +17,11 @@
+ use crate::{
+     fixture::pattern,
+     net::{Interest, MAX_CONNECTIONS, Reactor},
+-    wire::{self, HEADER, Reply, Status},
++    wire::{self, Reply, Status},
+ };
+ 
++#[cfg(test)]
++use crate::wire::HEADER;
+ mod adaptive;
+ mod demand;
+ mod devices;
+@@ -211,6 +213,7 @@
+ struct Peer {
+     index: usize,
+     stream: TcpStream,
++    redis_ids: std::collections::VecDeque<u64>,
+     send_mss: usize,
+     input: Vec<u8>,
+     window: Window,
+@@ -227,6 +230,7 @@
+         Ok(Self {
+             index,
+             stream,
++            redis_ids: Default::default(),
+             send_mss,
+             input: Vec::new(),
+             window: Window::new(
+@@ -564,13 +568,11 @@
+         pre_write_ns: u64,
+     ) -> Result<usize> {
+         let p = &mut self.peers[conn];
+-        let left = self.deadline - pre_write_ns;
+         let first = self.attempts.len();
+         let id_for = |i: usize| (i * self.cfg.generators + self.shard + 1) as u64;
+         let data = &mut self.frames[..reserved];
+         for (i, out) in data.iter_mut().enumerate() {
+-            let id = id_for(first + i);
+-            *out = wire::query(id, left / 1000, self.cfg.key(p.index, base + i));
++            *out = crate::resp::get(self.cfg.key(p.index, base + i));
+         }
+         let result = p.output.send(&mut p.stream, data.as_flattened());
+         self.limit
+@@ -592,6 +594,7 @@
+                 first + started,
+             )));
+         }
++        p.redis_ids.extend((first..first + started).map(id_for));
+         p.window.sent(id_for(first + started - 1));
+         self.attempts.extend((0..started).map(|i| Attempt {
+             ordinal: (base + i) as u32,
+@@ -696,8 +699,8 @@
+         };
+         let mut pos = 0;
+         let before = self.pending;
+-        while let Some(reply) = wire::reply(&bytes[pos..])? {
+-            pos += HEADER + reply.body.len();
++        while let Some((reply, used)) = crate::resp::reply(&bytes[pos..], &mut peer.redis_ids)? {
++            pos += used;
+             let id = reply.id;
+             ensure!(
+                 id > 0 && (id - 1) as usize % self.cfg.generators == self.shard,
+@@ -965,14 +968,17 @@
+             Ok(worker)
+         })
+         .collect::<Result<_>>()?;
++    let auth = crate::resp::auth_frame(io::stdin().lock())?;
+     for i in 0..cfg.connections {
+-        let stream = devices::connect(&cfg, i)?;
++        let mut stream = devices::connect(&cfg, i)?;
++        crate::resp::authenticate(&mut stream, &auth)?;
+         stream.set_nonblocking(true)?;
+         stream.set_nodelay(true)?;
+         let worker = &mut generators[i % cfg.generators];
+         worker.reactor.add(&stream, worker.peers.len())?;
+         worker.peers.push(Peer::new(stream, &cfg, i)?);
+     }
++    drop(auth);
+     let before = devices::sample(&cfg.bind_devices)?;
+     let host_before = devices::cpu_ticks(&cfg.bind_devices)?;
+     let setup_cpu_us = crate::net::cpu_us();
+--- a/src/client/pacing.rs
++++ b/src/client/pacing.rs
+@@ -7,10 +7,10 @@
+ 
+ use anyhow::{Result, ensure};
+ 
+-use super::{Bench, MS, SEC, wire};
++use super::{Bench, MS, SEC};
+ 
+ pub(super) const MAX_BATCH: usize = 64;
+-pub(super) const FRAME: usize = wire::QUERY;
++pub(super) const FRAME: usize = crate::resp::QUERY;
+ 
+ /// One virtual client owns one TCP stream and its own share of the phase.
+ /// No unused allowance can be transferred to a more responsive neighbor.
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -3,6 +3,7 @@
+ mod fixture;
+ mod lsm;
+ mod net;
++mod resp;
+ mod server;
+ mod transfer;
+ mod wire;

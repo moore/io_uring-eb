@@ -126,6 +126,16 @@ profile can therefore change the sequence of keys.
   uses the send ordinal. Each stochastic send starts one GET. No future
   arrival is pulled forward to fill a packet. The existing initial window
   sizing and feedback period continue to use nominal per-client demand.
+- When a second arrival is already due, the generator may handle it
+  before returning to the next socket read. It checks time, expiry and
+  the client's gates again for that arrival. Each turn handles at most
+  two opportunities after discarding stale arrivals. The worker never
+  combines writes across connections.
+- Each worker consumes the trace in time order. With a common deadline
+  budget, the sent attempts are also in expiry order. A cursor advances
+  over them once, skipping completed requests. The paced schedule keeps
+  a deadline heap because a deferred request can start after a newer
+  request and still expire first.
 - The benchmark validates its nominal and realized counts before connecting.
   Each can be at most 10 million per run. The same bound applies to sample
   bins and burst intervals. Split oversized runs or reduce the rate.

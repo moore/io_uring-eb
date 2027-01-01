@@ -225,6 +225,15 @@ impl LiveLimit {
     // This counter is independent of the generator-local attempt records.
     // Reserve once per batch, even when several generators refill together.
     pub(super) fn reserve(&self, n: usize) -> bool {
+        // Without a shared cap we still report the exact peak. The global
+        // attempt bound makes overflow impossible, so no CAS loop is needed.
+        if self.cap == usize::MAX {
+            let live = self.used.fetch_add(n, Relaxed) + n;
+            if live > self.peak.load(Relaxed) {
+                self.peak.fetch_max(live, Relaxed);
+            }
+            return true;
+        }
         let mut used = self.used.load(Relaxed);
         loop {
             if n > self.cap - used {

@@ -26,7 +26,7 @@ Use a trusted network. There are no online updates, replication,
 authentication or TLS.
 
 [Quick start](#try-it-locally) · [Request path](#follow-one-get) ·
-[Run a benchmark](#measure-backpressure) · [Results](docs/tuning-results.md) ·
+[Run a benchmark](#measure-backpressure) · [Use two hosts](#generate-traffic-on-a-second-machine) · [Results](docs/tuning-results.md) ·
 [Static LSM baseline](docs/lsm.md) · [Test the eBPF search](experiments/uring-bpf/README.md) ·
 [Benchmark Rust and eBPF search](experiments/uring-bpf/perf/search/README.md) ·
 [Compare Rust, eBPF and Redis over TCP](experiments/uring-bpf/perf/server/README.md) ·
@@ -398,7 +398,9 @@ the server results, then compare `timely_offered_pct` with
 `timely_sent_pct`. A large gap means that many opportunities never
 reached the server. See the [traffic model](docs/demand.md), the
 [generator measurements](experiments/demand/README.md), the
-[native comparison of warm uring-kv and Redis](experiments/demand/compare/warm-redis/README.md)
+[native comparison of warm uring-kv and Redis](experiments/demand/compare/warm-redis/README.md),
+the [two-host comparison of warm, fully locked and Redis](experiments/two-host-redis/README.md),
+the [warm mmap and Redis comparison from 8 to 4,000 connections](experiments/two-host-redis/connections/README.md)
 and the [earlier KVM comparison](experiments/demand/compare/README.md).
 
 Run Rust reader comparisons on the native host. The
@@ -436,6 +438,70 @@ two exceeded 2 ms and **1.36%** of all sent GETs missed their deadline.
 The [full study](docs/tuning-results.md) used six generator threads and
 1.2 s measurement phases for that case. The example above uses four
 generator threads, three-second phases and the caller's CPU affinity.
+
+### Generate traffic on a second machine
+
+Run [the two-host driver](scripts/remote_bench.py) on the server.
+Use a reachable local IP address on a trusted link and an SSH hostname
+for the generator. For example, replace the address and hostname below
+with your own.
+
+```sh
+cargo build --release --locked --bin uring-kv
+python3 scripts/remote_bench.py --server-ip 192.0.2.10 --generator client-host \
+  --demand poisson --rates 8000 24000 40000 --bytes 4096 --repeats 3 \
+  --out target/remote-4k
+```
+
+The generator needs a compatible Linux CPU and runtime, noninteractive
+SSH access with a known host key, `sha256sum` and `timeout`. The driver
+caches the matching release binary in `~/.cache/uring-kv/<sha256>/` on
+the generator. SSH starts the client and returns the counters. The
+client connects directly to the server on an ephemeral TCP port.
+Each trial serves a temporary eight-run snapshot. The defaults are
+`--table-policy warm --records 65536`. Use `--table-policy mlock`
+to lock the whole snapshot and choose a record count that fits the
+server's memory lock limit. The server exits when the connections drain.
+
+Use a new output directory per run. The summary CSV covers the second
+of two equal phases at each rate. The first warms the reader and client.
+Compressed JSON records preserve both phases and server counters.
+The client measures latency on its own clock. Server CPU samples
+cover roughly the middle 80% of the second phase and include polling.
+Use `--receiver-cpu`, `--query-cpus` and `--writer-cpus` to pin roles
+on the server. To sample the network interface during the same
+interval, add `--interface` with the server's device name. The byte
+counters include other traffic on that interface.
+
+The Rust `bench` command generates the traffic, manages the TCP streams
+and verifies every reply. Python handles setup and reporting. To compare
+two clients against the same server, pass the server executable as
+`--binary` and the client executable as `--generator-binary`.
+
+To give every answer a **128-byte value**, use `--bytes 128` with
+`--miss-every 0`. The server still sends a 13-byte header, so a complete
+reply is 141 bytes before TCP framing. Admission refusals still get
+no reply. The [128-byte tests](experiments/two-host-128/README.md)
+compare steady and bursty traffic over a 1 Gbit/s switch.
+
+On a four-core generator where CPU 0 handles the wired NIC's interrupts,
+try `--generators 3 --generator-cpus 1-3`. This applies a CPU mask to
+the remote client with `taskset`. Linux can move workers within that
+mask. Check `/proc/interrupts` on the generator before choosing CPUs.
+The [generator experiment](experiments/generator-cpu/README.md) measures
+how placement and the Rust dispatch loop affect missed arrivals.
+
+Use `--generator-devices enp3s0,enp2s0` to split persistent connections
+between two Linux interfaces on the generator. The driver passes this
+to Rust as `bench --bind-devices enp3s0,enp2s0`. Each socket stays bound
+to its device. Every worker distributes its own connections across the
+devices. Without the option, normal routing applies. For a one-port
+control, supply only one device name.
+
+The client reports per-device connection and send counts, interface byte
+deltas and per-CPU host ticks over both phases. Check both RX and TX
+before interpreting results, especially when the ports share a subnet.
+See the [two-port comparison](experiments/two-port/README.md).
 
 ## Serve your own values
 

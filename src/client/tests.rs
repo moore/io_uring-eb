@@ -24,6 +24,54 @@ fn reject_invalid_worker_counts_before_connecting() {
 }
 
 #[test]
+fn device_assignment_balances_each_worker_and_the_full_run() -> Result<()> {
+    let mut cfg = config(&["--rates", "1000", "--bind-devices", "a,b"]);
+    for connections in [7, 127, 128] {
+        cfg.connections = connections;
+        for workers in 1..=7 {
+            cfg.generators = workers;
+            let mut totals = [0_usize; 2];
+            for worker in 0..workers {
+                let mut assigned = [0_usize; 2];
+                for stream in (worker..connections).step_by(workers) {
+                    let dev = devices::device_index(&cfg, stream);
+                    assigned[dev] += 1;
+                    totals[dev] += 1;
+                }
+                assert!(assigned[0].abs_diff(assigned[1]) <= 1);
+            }
+            assert_eq!(totals, [connections.div_ceil(2), connections / 2]);
+        }
+    }
+    devices::validate(&cfg.bind_devices, 2)?;
+    assert!(devices::validate(&cfg.bind_devices, 1).is_err());
+    assert!(devices::validate(&["a".into(), "a".into()], 2).is_err());
+    for name in ["", "../x", ".", "..", "0123456789abcdef"] {
+        assert!(devices::validate(&[name.into()], 1).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires loopback TCP and SO_BINDTODEVICE"]
+fn client_binds_the_requested_device_and_never_falls_back() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut cfg = config(&["--rates", "1000", "--bind-devices", "lo"]);
+    cfg.addr = listener.local_addr()?;
+    let stream = devices::connect(&cfg, 0)?;
+    let (socket, addr) = listener.accept()?;
+    assert_eq!(addr, stream.local_addr()?);
+    assert_eq!(
+        socket2::SockRef::from(&stream).device()?.as_deref(),
+        Some(&b"lo"[..])
+    );
+    drop(socket);
+    cfg.bind_devices[0] = "no-such-nic".into();
+    assert!(devices::connect(&cfg, 0).is_err());
+    Ok(())
+}
+
+#[test]
 fn uneven_worker_assignments_preserve_each_clients_allowance() {
     for workers in ["1", "2", "3", "7"] {
         let cfg = config(&[
@@ -267,6 +315,23 @@ fn quote_current_pacing_and_only_fresh_network_samples() {
     assert_eq!(estimate.estimate(SEC, 4 * MS), 0);
     estimate.answer(SEC, 100_000, 2 * MS);
     assert_eq!(estimate.estimate(SEC, 0), 100_000);
+}
+
+#[test]
+fn unlimited_reservations_still_count_the_concurrent_peak() {
+    let limit = LiveLimit::new(usize::MAX);
+    let barrier = Barrier::new(4);
+    thread::scope(|scope| {
+        let (limit, barrier) = (&limit, &barrier);
+        for count in 1..=4 {
+            scope.spawn(move || {
+                assert!(limit.reserve(count));
+                barrier.wait();
+                limit.release(count);
+            });
+        }
+    });
+    assert_eq!(limit.peak_after_drain(), 10);
 }
 
 #[test]
@@ -791,7 +856,7 @@ fn reject_an_impossible_submission_before_allocating_an_id_or_writing() -> Resul
             .sum::<usize>(),
         1
     );
-    assert!(g.deadlines.is_empty() && g.attempts.is_empty());
+    assert!(g.paced_deadlines.is_empty() && g.attempts.is_empty());
     assert_eq!(g.peers[0].output.writes, 0);
     assert_eq!(limit.peak_after_drain(), 0);
     // A stale over-budget estimate cannot prevent future probes.
@@ -1020,8 +1085,96 @@ fn stale_arrivals_stay_in_their_original_bins_and_do_not_catch_up() -> Result<()
     assert_eq!(g.late_offers(), 5);
     assert_eq!(g.arrivals.as_slice()[0].at, SEC);
     assert_eq!(g.arrivals.len(), 2);
-    assert!(g.attempts.is_empty() && g.deadlines.is_empty());
+    assert!(g.attempts.is_empty() && g.paced_deadlines.is_empty());
     assert_eq!(limit.peak_after_drain(), 0);
+    Ok(())
+}
+
+#[test]
+fn skipping_a_long_stall_preserves_the_exact_cutoff() -> Result<()> {
+    let cfg = config(&[
+        "--demand",
+        "poisson",
+        "--rates",
+        "1000",
+        "--generators",
+        "1",
+    ]);
+    let limit = LiveLimit::new(usize::MAX);
+    let mut g = Generator::new(&cfg, 0, 0, &limit)?;
+    g.arrivals = (0..1000)
+        .map(|ordinal| Arrival {
+            at: ordinal as u64 * MS,
+            conn: 0,
+            ordinal,
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    g.discard_before(308 * MS);
+    assert_eq!(g.late_offers(), 308);
+    assert_eq!(g.local_rejected[&2].generator_late, 100);
+    assert_eq!(g.local_rejected[&3].generator_late, 8);
+    assert_eq!(g.arrivals.as_slice()[0].ordinal, 308);
+    g.discard_before(SEC);
+    assert_eq!(g.late_offers(), 1000);
+    assert_eq!(g.arrivals.len(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires loopback TCP"]
+fn trace_expiry_handles_ties_partial_replies_and_late_answers() -> Result<()> {
+    let cfg = tcp_config(&[
+        "--connections",
+        "1",
+        "--demand",
+        "poisson",
+        "--max-lag-us",
+        "1000000",
+    ]);
+    let limit = LiveLimit::new(cfg.live_cap());
+    let mut g = Generator::new(&cfg, 0, 4, &limit)?;
+    let (peer, mut rx) = socket_pair(&cfg)?;
+    g.peers.push(peer);
+    g.start -= Duration::from_millis(10);
+    g.arrivals = [MS, MS, 2 * MS, 3 * MS]
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, at)| Arrival {
+            at,
+            conn: 0,
+            ordinal: ordinal as u32,
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    for i in 1..=4 {
+        g.generate(4 * MS + i)?;
+        assert_eq!(read_get(&mut rx)?.id, i);
+    }
+    // Reply to #2 and part of #4 before #1's timeout. TCP can split this
+    // write further, so keep reading until the partial frame is buffered.
+    let fourth = wire::header(4, Status::Miss, 0);
+    rx.write_all(&[&wire::header(2, Status::Miss, 0)[..], &fourth[..5]].concat())?;
+    let mut buf = [0; 2 * HEADER];
+    while g.pending == 4 || g.peers[0].input.len() < 5 {
+        g.receive(0, &mut buf)?;
+    }
+    assert!(!g.expire(MS + g.deadline - 1));
+    assert!(g.expire(MS + g.deadline));
+    assert_eq!((g.next_expiry, g.pending), (2, 2));
+    assert_eq!(g.attempts[0].outcome, Outcome::Timeout);
+    assert_eq!(g.attempts[1].outcome, Outcome::Miss);
+    assert!(!g.expire(MS + g.deadline));
+    rx.write_all(&[&fourth[5..], &wire::header(1, Status::Miss, 0)].concat())?;
+    while g.unanswered > 1 {
+        g.receive(0, &mut buf)?;
+    }
+    assert!(g.peers[0].input.is_empty());
+    assert_eq!(g.attempts[0].outcome, Outcome::Late(Status::Miss));
+    assert_eq!(g.pending, 1);
+    assert!(g.expire(3 * MS + g.deadline));
+    assert_eq!((g.next_expiry, g.pending), (4, 0));
+    assert_eq!(limit.peak_after_drain(), 4);
     Ok(())
 }
 
@@ -1064,7 +1217,7 @@ fn stochastic_demand_is_consumed_once_at_each_gate() -> Result<()> {
     g.peers[0].latency.answer(0, 11 * SEC, g.deadline);
     g.generate(g.now())?;
     g.peers[0].latency = Latency::default();
-    assert!(g.attempts.is_empty() && g.deadlines.is_empty());
+    assert!(g.attempts.is_empty() && g.paced_deadlines.is_empty());
     g.generate(g.now())?;
     let req = read_get(&mut rx)?;
     assert_eq!(req.id, 1);
@@ -1072,7 +1225,8 @@ fn stochastic_demand_is_consumed_once_at_each_gate() -> Result<()> {
     assert_eq!(a.ordinal, 4);
     assert_eq!(a.start - a.pre_write_ns, 5 * MS);
     assert_eq!(req.budget, (g.deadline - a.pre_write_ns) / 1000);
-    assert_eq!(g.deadlines.peek().unwrap().0.0, 5 * MS + g.deadline);
+    assert!(g.paced_deadlines.is_empty());
+    assert!(!g.expire(5 * MS + g.deadline - 1));
     g.generate(g.now())?;
     assert_eq!(g.attempts.len(), 1);
     rx.write_all(&wire::header(1, Status::Miss, 0))?;

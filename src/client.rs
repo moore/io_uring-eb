@@ -22,6 +22,7 @@ use crate::{
 
 mod adaptive;
 mod demand;
+mod devices;
 mod pacing;
 use adaptive::{Latency, Window};
 use demand::{Arrival, Trace};
@@ -118,6 +119,9 @@ pub fn get(args: Get) -> Result<()> {
 pub struct Bench {
     #[arg(long, default_value = "127.0.0.1:7070")]
     addr: SocketAddr,
+    /// Spread connections across these Linux network devices within each worker.
+    #[arg(long, value_delimiter = ',')]
+    bind_devices: Vec<String>,
     /// Maximum unexpired GETs per virtual client.
     #[arg(long, default_value_t = 16)]
     max_live: u64,
@@ -430,7 +434,9 @@ struct Generator<'a> {
     reactor: Reactor,
     attempts: Vec<Attempt>,
     arrivals: std::vec::IntoIter<Arrival>,
-    deadlines: BinaryHeap<Reverse<(u64, usize, usize)>>,
+    paced_deadlines: BinaryHeap<Reverse<(u64, usize, usize)>>,
+    next_expiry: usize,
+    frames: [[u8; FRAME]; MAX_BATCH],
     local_rejected: BTreeMap<u64, Local>,
     limit: &'a LiveLimit,
     window_wait_ns: Vec<u64>,
@@ -456,7 +462,9 @@ impl<'a> Generator<'a> {
             reactor: Reactor::new()?,
             attempts: Vec::with_capacity(capacity),
             arrivals: Vec::new().into_iter(),
-            deadlines: BinaryHeap::new(),
+            paced_deadlines: BinaryHeap::new(),
+            next_expiry: 0,
+            frames: [[0; FRAME]; MAX_BATCH],
             local_rejected: BTreeMap::new(),
             limit,
             window_wait_ns: Vec::with_capacity(cfg.rates.len()),
@@ -559,8 +567,7 @@ impl<'a> Generator<'a> {
         let left = self.deadline - pre_write_ns;
         let first = self.attempts.len();
         let id_for = |i: usize| (i * self.cfg.generators + self.shard + 1) as u64;
-        let mut frames = [[0; FRAME]; MAX_BATCH];
-        let data = &mut frames[..reserved];
+        let data = &mut self.frames[..reserved];
         for (i, out) in data.iter_mut().enumerate() {
             let id = id_for(first + i);
             *out = wire::query(id, left / 1000, self.cfg.key(p.index, base + i));
@@ -578,11 +585,13 @@ impl<'a> Generator<'a> {
             }
             self.partial += 1;
         }
-        self.deadlines.push(Reverse((
-            sent_at + self.deadline - pre_write_ns,
-            first,
-            first + started,
-        )));
+        if !self.cfg.demand.independent() {
+            self.paced_deadlines.push(Reverse((
+                sent_at + self.deadline - pre_write_ns,
+                first,
+                first + started,
+            )));
+        }
         p.window.sent(id_for(first + started - 1));
         self.attempts.extend((0..started).map(|i| Attempt {
             ordinal: (base + i) as u32,
@@ -615,29 +624,56 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
-    fn expire(&mut self, now: u64) {
+    // Independent arrivals stay in trace order, including when a client
+    // skips an opportunity. All have the same budget, so the attempt log
+    // is already in expiry order. Paced clients can defer out of order.
+    // Return whether timers advanced, even if all replies already arrived.
+    fn expire(&mut self, now: u64) -> bool {
         let before = self.pending;
-        while let Some(&Reverse((expires, first, end))) = self.deadlines.peek() {
-            if expires > now {
-                break;
-            }
-            self.deadlines.pop();
-            for index in first..end {
-                let a = &mut self.attempts[index];
-                if a.outcome != Outcome::Pending {
-                    continue;
+        if self.cfg.demand.independent() {
+            let first = self.next_expiry;
+            while let Some(a) = self.attempts.get(self.next_expiry) {
+                if a.start - a.pre_write_ns + self.deadline > now {
+                    break;
                 }
-                let id = (index * self.cfg.generators + self.shard + 1) as u64;
-                let peer = &mut self.peers[a.conn];
-                peer.outstanding -= 1;
-                self.pending -= 1;
-                a.outcome = Outcome::Timeout;
-                peer.window
-                    .observe(id, a, self.schedule.period, self.deadline, false);
-                self.schedule.wake(a.conn);
+                self.next_expiry += 1;
+            }
+            if first == self.next_expiry {
+                return false;
+            }
+            self.expire_range(first, self.next_expiry);
+        } else {
+            let previous = self.paced_deadlines.len();
+            while let Some(&Reverse((expires, first, end))) = self.paced_deadlines.peek() {
+                if expires > now {
+                    break;
+                }
+                self.paced_deadlines.pop();
+                self.expire_range(first, end);
+            }
+            if previous == self.paced_deadlines.len() {
+                return false;
             }
         }
         self.limit.release(before - self.pending);
+        true
+    }
+
+    fn expire_range(&mut self, first: usize, end: usize) {
+        for index in first..end {
+            let a = &mut self.attempts[index];
+            if a.outcome != Outcome::Pending {
+                continue;
+            }
+            let id = (index * self.cfg.generators + self.shard + 1) as u64;
+            let peer = &mut self.peers[a.conn];
+            peer.outstanding -= 1;
+            self.pending -= 1;
+            a.outcome = Outcome::Timeout;
+            peer.window
+                .observe(id, a, self.schedule.period, self.deadline, false);
+            self.schedule.wake(a.conn);
+        }
     }
 
     fn receive(&mut self, conn: usize, scratch: &mut [u8]) -> Result<bool> {
@@ -649,10 +685,18 @@ impl<'a> Generator<'a> {
             Err(e) => return Err(e.into()),
         };
         let now = self.start.elapsed().as_nanos() as u64;
-        peer.input.extend_from_slice(&scratch[..n]);
+        // Most reads contain complete frames. Only buffer a split frame
+        // across calls, including any incomplete tail after a full reply.
+        let direct = peer.input.is_empty();
+        let bytes = if direct {
+            &scratch[..n]
+        } else {
+            peer.input.extend_from_slice(&scratch[..n]);
+            &peer.input[..]
+        };
         let mut pos = 0;
         let before = self.pending;
-        while let Some(reply) = wire::reply(&peer.input[pos..])? {
+        while let Some(reply) = wire::reply(&bytes[pos..])? {
             pos += HEADER + reply.body.len();
             let id = reply.id;
             ensure!(
@@ -680,7 +724,11 @@ impl<'a> Generator<'a> {
             }
             self.unanswered -= 1;
         }
-        peer.input.drain(..pos);
+        if direct {
+            peer.input.extend_from_slice(&scratch[pos..n]);
+        } else {
+            peer.input.drain(..pos);
+        }
         self.limit.release(before - self.pending);
         // Expired IDs may never get an answer. Level-triggered epoll still
         // reports any late bytes, even on a stream with no live requests.
@@ -694,6 +742,7 @@ impl<'a> Generator<'a> {
         let duration = phase_ns * loads.len() as u64;
         let mut events = Vec::with_capacity(self.peers.len().min(256));
         let mut next_event = 0;
+        let mut extra_send = false;
         let mut scratch = vec![0; 65536];
         let mut drain_start = None;
         ready.wait();
@@ -703,9 +752,7 @@ impl<'a> Generator<'a> {
             // A trace dispatch can reuse this timestamp on the common path.
             // Refresh after timer work or a phase change, which can take
             // arbitrarily longer than deciding whether one arrival can send.
-            let timers = self.deadlines.len();
-            self.expire(now);
-            if cfg.demand.independent() && timers != self.deadlines.len() {
+            if self.expire(now) && cfg.demand.independent() {
                 now = self.now();
             }
             while self.window_wait_ns.len() < loads.len() && now >= self.schedule.end {
@@ -735,8 +782,23 @@ impl<'a> Generator<'a> {
                     break;
                 }
             }
-            // Use a dedicated generator CPU. While blocked we continue
-            // to consume replies and release slots for completed requests.
+            // If a second trace arrival was already due, decide it before
+            // the next read. Re-enter at the clock and expiry checks so it
+            // gets its own budget. Bound this to one extra turn even when
+            // a continuous backlog of blocked arrivals costs no writes.
+            if cfg.demand.independent() && now < duration {
+                if !extra_send
+                    && self
+                        .arrivals
+                        .as_slice()
+                        .first()
+                        .is_some_and(|a| a.at <= now)
+                {
+                    extra_send = true;
+                    continue;
+                }
+                extra_send = false;
+            }
             let timeout = rustix::event::Timespec {
                 tv_sec: 0,
                 tv_nsec: if drain_start.is_some() { MS as _ } else { 0 },
@@ -872,6 +934,7 @@ pub fn bench(mut cfg: Bench) -> Result<()> {
         "generators must be 1..128"
     );
     cfg.generators = cfg.generators.min(cfg.connections);
+    devices::validate(&cfg.bind_devices, cfg.connections)?;
     let starts = (0..cfg.rates.len()).map(|i| cfg.starts(i)).sum::<usize>();
     ensure!(
         starts <= MAX_ATTEMPTS,
@@ -903,13 +966,15 @@ pub fn bench(mut cfg: Bench) -> Result<()> {
         })
         .collect::<Result<_>>()?;
     for i in 0..cfg.connections {
-        let stream = TcpStream::connect(cfg.addr)?;
+        let stream = devices::connect(&cfg, i)?;
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
         let worker = &mut generators[i % cfg.generators];
         worker.reactor.add(&stream, worker.peers.len())?;
         worker.peers.push(Peer::new(stream, &cfg, i)?);
     }
+    let before = devices::sample(&cfg.bind_devices)?;
+    let host_before = devices::cpu_ticks(&cfg.bind_devices)?;
     let setup_cpu_us = crate::net::cpu_us();
     let ready = Barrier::new(cfg.generators);
     let epoch = OnceLock::new();
@@ -932,6 +997,8 @@ pub fn bench(mut cfg: Bench) -> Result<()> {
     // Collect timing before scanning the trace or sorting latency samples.
     let elapsed_us = generators[0].now() / 1000;
     let cpu_us = crate::net::cpu_us();
+    let host_after = devices::cpu_ticks(&cfg.bind_devices)?;
+    let after = devices::sample(&cfg.bind_devices)?;
     let mut min_send_mss = usize::MAX;
     let mut max_send_mss = 0;
     let mut outputs = Vec::with_capacity(cfg.connections);
@@ -989,6 +1056,10 @@ pub fn bench(mut cfg: Bench) -> Result<()> {
         "verified_misses": generators.iter().map(|c| c.verified_misses).sum::<u64>(),
         "unanswered": generators.iter().map(|c| c.unanswered).sum::<usize>()
     });
+    if !cfg.bind_devices.is_empty() {
+        report["devices"] = devices::report(&cfg, before, after, &sent_per_stream)?;
+        report["host_cpu_ticks"] = devices::cpu_report(host_before, host_after);
+    }
     if let Some(t) = &trace {
         t.describe(&cfg, &mut report);
         report["generator_late_per_generator"] = json!(

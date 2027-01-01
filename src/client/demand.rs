@@ -448,7 +448,15 @@ impl super::Generator<'_> {
             }
             let bin = first.at / width;
             let stop = cutoff.min((bin + 1) * width);
-            let n = self.arrivals.as_slice().partition_point(|a| a.at < stop);
+            // A slight delay usually loses only one or two opportunities.
+            // Keep those checks on the current cache lines, but still skip
+            // large gaps without scanning the entire expired interval.
+            let arrivals = self.arrivals.as_slice();
+            let n = arrivals
+                .iter()
+                .take(8)
+                .position(|a| a.at >= stop)
+                .unwrap_or_else(|| arrivals.partition_point(|a| a.at < stop));
             self.local_rejected.entry(bin).or_default().generator_late += n;
             self.arrivals.nth(n - 1);
         }
